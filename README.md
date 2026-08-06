@@ -33,6 +33,18 @@ The active SaaS application lives in [`signalrank/`](signalrank/). The original 
 - Per-match explanations, matched skills, score dimensions, concerns, source links, and CSV export.
 - Application tracking across saved, applied, interviewing, offered, rejected, and withdrawn states.
 
+## Web app preview
+
+The local SaaS web app guides candidates from private resume intake to an explainable shortlist. These screenshots were captured from the running Next.js app with an empty local workspace, so the dashboard shows the clear first-search state without exposing personal data.
+
+![Onboarding: private resume intake](docs/screenshots/onboarding.jpg)
+
+*Onboarding starts with a resume upload and explains how SignalRank turns experience into ranking signal.*
+
+![Dashboard: shortlist overview](docs/screenshots/dashboard.jpg)
+
+*The dashboard brings ranked roles, strong matches, search status, and the first-shortlist action into one focused workspace.*
+
 ### AI-driven company reputation
 
 The **Top reputed** filter is powered by free OpenRouter models rather than a hard-coded company list.
