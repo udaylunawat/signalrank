@@ -4,6 +4,14 @@ SignalRank is a resume- and role-agnostic job discovery, ranking, and match-trac
 
 The active application lives in [`signalrank/`](signalrank/). Historical Job Ranker implementations and archived artifacts are preserved on `backup/main-2026-07-15` instead of being carried in the production branch.
 
+## AutoApply 2027
+
+The **AutoApply 2027** Playwright CDP automation system lives at the repository root (`autoapply/`) on the [`feat/autoapply-2027`](https://github.com/udaylunawat/signalrank/tree/feat/autoapply-2027) branch:
+
+- Branch: [`feat/autoapply-2027`](https://github.com/udaylunawat/signalrank/tree/feat/autoapply-2027)
+- Workspace directory: [`autoapply/` on `feat/autoapply-2027`](https://github.com/udaylunawat/signalrank/tree/feat/autoapply-2027/autoapply)
+- Scope: Guarded Chromium CDP application automation for **Hirist**, **Naukri** (multi-round chatbot deterministic resolution, OpenRouter schema-only fallback, and live Antigravity / Codex `handover_required` → `op: "answer"` pause/resume), and **Cutshort** (multi-screen verification modal + Direct Apply Dialog), with **Instahyre** OTP-gated and strict non-bypass of CAPTCHA/Turnstile/OTP checks.
+
 ## Product principles
 
 - Any resume and any free-text role title must work; there is no fixed role catalog.
@@ -184,6 +192,7 @@ Tests use isolated dependencies where appropriate. The backend suite also verifi
 
 ## Project documentation
 
+- [AutoApply 2027 (`autoapply/` on `feat/autoapply-2027`)](https://github.com/udaylunawat/signalrank/tree/feat/autoapply-2027/autoapply)
 - [Changelog](CHANGELOG.md)
 - [Recall, relevance, and robustness roadmap](docs/2026-07-15-saas-recall-relevance-roadmap.md)
 - [Engineering guidance](AGENTS.md)
