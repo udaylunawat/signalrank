@@ -1,0 +1,229 @@
+{
+  "source": "/Users/udaylunawat/Documents/ChatGPT/Safe WebCodex/workspace/projects/autoapply_2027",
+  "snapshot_date": "2026-12-02",
+  "private_data_copied": false,
+  "files": {
+    "AGENTS.md": {
+      "sha256": "a8be477a7d104fdebd24a3afd4ec2e0cff561be5436b1f5b10975687f51c4ff5",
+      "bytes": 545
+    },
+    "GOAL.md": {
+      "sha256": "66af762d87ebd29ea9627305e41b5289529d74c89422cf6d1791fdc2307c2f67",
+      "bytes": 1715
+    },
+    "package.json": {
+      "sha256": "28071e84c29aac60c4c1a7817be7de98a1c84e351113ee3836b34ce75963c598",
+      "bytes": 230
+    },
+    "requirements.txt": {
+      "sha256": "f2cbb254e54d28ce70113c1ac7f73a8d73385a1d960ba50375f7ce6a70f0363d",
+      "bytes": 33
+    },
+    ".gitignore": {
+      "sha256": "68e11354f1c09345fc3cbd12ec668d2c8b5a992a3ee9d0a267941502a30a3584",
+      "bytes": 123
+    },
+    "autoapply/naukri.mjs": {
+      "sha256": "9e0a45a779e35d907c42ea0a1e8a33c2dc15b7ceb638d975ae81168bd1718df9",
+      "bytes": 1652
+    },
+    "autoapply/ledger.py": {
+      "sha256": "4353847cb9e3b205ca7c158591f3402fed127acf48e0e575af3664f6d36ba2c6",
+      "bytes": 6714
+    },
+    "autoapply/mvp_plan.py": {
+      "sha256": "c68efe81c5f75829dbe317df6fae4c5ef7d641b8cc1deb6f8d1204484e679cc9",
+      "bytes": 3006
+    },
+    "autoapply/radio_group_inspection.mjs": {
+      "sha256": "553f2f14904b6af37f51d295532bbebf50fb735c2c10d11d102cb98dc5940904",
+      "bytes": 2024
+    },
+    "autoapply/naukri_recon.mjs": {
+      "sha256": "8639c90126045faaf648ec1192b4879c9f444c899eda4e97551b3af68e2ee3eb",
+      "bytes": 1471
+    },
+    "autoapply/generic_autofill.mjs": {
+      "sha256": "66d04896868b1ed134c402f691a66682c163aa2692270b5fed6f50b39169f0d0",
+      "bytes": 10235
+    },
+    "autoapply/browser_runtime.mjs": {
+      "sha256": "fcd24502a4304fbc3f254c6aaceda09190c05aa3750508d5a54278e9ff96a19b",
+      "bytes": 326
+    },
+    "autoapply/session_browser.mjs": {
+      "sha256": "1d68e47b420acc5c0d9e67d3127b0387a60aa6e39708f4526e8fa54223124131",
+      "bytes": 2036
+    },
+    "autoapply/portal_observer.mjs": {
+      "sha256": "38419cd1c03fc613626dfa8d9015a53863e8826fca5d5b70184fdc137cc4790e",
+      "bytes": 5789
+    },
+    "autoapply/browser_config.mjs": {
+      "sha256": "fee5498f570cf279e092055e2f31b52ccedc6a629cfafcfcf4089d342dd1ea25",
+      "bytes": 1351
+    },
+    "scripts/career_ops_portal_observer.mjs": {
+      "sha256": "c5f0c3a71a369290ce21b36d6e9fd11ab5c0bd2b49c39703ce0495af452ab4ff",
+      "bytes": 8381
+    },
+    "scripts/autonomy_experiment.py": {
+      "sha256": "4067f6f94aa9c38b682e1557c30251963e9b133d07d36ae215a0b866fdf87e6e",
+      "bytes": 14086
+    },
+    "scripts/audit_autonomy.py": {
+      "sha256": "23b160ca30e9664ced4ea030178b91961ed271f022eb5144df2ff687a21f99fb",
+      "bytes": 6826
+    },
+    "scripts/recover_handoff.py": {
+      "sha256": "9d8c632c37de86fbaf5c8c14edec64901a72da7c54ecffb0697d2b9af3fef2bc",
+      "bytes": 3670
+    },
+    "scripts/browser_smoke.py": {
+      "sha256": "37520ad0a3c465f858e951600e2aee8eb7ff3a08cca380e4745684b6220078f7",
+      "bytes": 690
+    },
+    "scripts/career_ops_session_smoke.mjs": {
+      "sha256": "98afe5886073a0099ee43b8a5b1029569a74e600119f7cef9470bd9a7c474a68",
+      "bytes": 1790
+    },
+    "scripts/career_ops_lab.py": {
+      "sha256": "92922ae010f58e3111c7cc96af13df6b31f95b32735b09bf4008cb7634b54a5c",
+      "bytes": 7066
+    },
+    "scripts/career_ops_dynamic_browser.mjs": {
+      "sha256": "f7a848c84baa40979f437ae64e0aec57181b070d6aa59ccd5970e48eb5858ecb",
+      "bytes": 5712
+    },
+    "scripts/career_ops_naukri_session.mjs": {
+      "sha256": "22c0855df9b182f6f63dbff2c1edcf73f4b14332ebf3bdf0f00d5b6fdf55cbc7",
+      "bytes": 3736
+    },
+    "scripts/provision_browser_libraries.py": {
+      "sha256": "62a1bf9a50a2cc7d320915719dd31a601e09e91cba01a6b1b6139abf4afc0cf8",
+      "bytes": 2343
+    },
+    "scripts/career_ops_interpret_observation.mjs": {
+      "sha256": "22450b9d37769adf1e41e50bfae54f5af152430706dfce3896151fe7a225ab0f",
+      "bytes": 2077
+    },
+    "scripts/career_ops_naukri_recon.mjs": {
+      "sha256": "92bfbd57509ebb9f3b7e2947683c61eb16e3e6b8358624253f4264074a94ccad",
+      "bytes": 4132
+    },
+    "scripts/career_ops_india_cases.mjs": {
+      "sha256": "060c90fb927e7248f87ea43861a8403ad11d7ba706279b3f99a364e623242dc9",
+      "bytes": 2531
+    },
+    "scripts/configure_native_compiler.py": {
+      "sha256": "a73e9bbb3f268a82476f969ad03551aa0a6215e8ddfa9553240907b7b913c0fa",
+      "bytes": 3345
+    },
+    "scripts/career_ops_free_probe.mjs": {
+      "sha256": "a8a878c8bd05f888e2b34150b96b04af8b1d2ff394e347be18c341577c7a96f8",
+      "bytes": 6169
+    },
+    "scripts/career_ops_mac_browser.mjs": {
+      "sha256": "29fbab01849ee8e4c299f74be35945ea51e7862d56505455b648eb739763fafb",
+      "bytes": 11408
+    },
+    "tests/browser_config.test.mjs": {
+      "sha256": "827e280f4e3ad6bbc66d477373661096eb1e43129f12ba647c589be360209a83",
+      "bytes": 1553
+    },
+    "tests/test_mvp_plan.py": {
+      "sha256": "5074ffc85bcbdf936761d6dcdf14ebdcd81e1ac17a33b57d50b9e7212bba66ea",
+      "bytes": 2072
+    },
+    "tests/portal_observer.test.mjs": {
+      "sha256": "44d0a7af320abd34409b17182c35f0a2459f0bf54cec07060ab57ae95f228d13",
+      "bytes": 3531
+    },
+    "tests/free_probe.test.mjs": {
+      "sha256": "9986063d35352e6410847861fdd58034b6af8689948d883f4da1fcf138d4b70e",
+      "bytes": 2490
+    },
+    "tests/radio_group_inspection.test.mjs": {
+      "sha256": "3e40b3637d6d44b1a6559e4c7fc15dfc87c199f7e402b3b72f009ff9881c6a81",
+      "bytes": 1894
+    },
+    "tests/generic_autofill.test.mjs": {
+      "sha256": "8a8974a8a02c54865a399510fabbe5cd60b9fd3fed6081feeab21388af611224",
+      "bytes": 3994
+    },
+    "tests/naukri_recon.test.mjs": {
+      "sha256": "bf88f9ae1416f46c276fa488b8aad138957562b7a20901b43cefdebb42eaba9d",
+      "bytes": 1998
+    },
+    "tests/test_recover_handoff.py": {
+      "sha256": "b3e90ec3d395d666fca8140465a1ce0ef362fbccf885c4ec6e5bf9b97f44307b",
+      "bytes": 3043
+    },
+    "tests/test_ledger.py": {
+      "sha256": "f71ba484db20c7aa9ef00cf6fab31348c5601f798145f2404f1425522ecca8d1",
+      "bytes": 3956
+    },
+    "docs/PLAYWRIGHT_SESSION_REUSE.md": {
+      "sha256": "34a6bcc1e2f4eec8fbf71ae6175a6a4f42f2cd481eed55f93dadb1218fee06da",
+      "bytes": 4162
+    },
+    "docs/INDIA_MVP_CHECKPOINT.md": {
+      "sha256": "9ab4a4d74123bd87318211850e10954b12b2189ba5cdc6d5eae59e8e5c7369d7",
+      "bytes": 8908
+    },
+    "docs/CAREER_OPS_STANDALONE_QUALIFICATION.md": {
+      "sha256": "6ee9ff310b5da6e50c491c79b19ec4e80864cf305d679352a593fd5470c87065",
+      "bytes": 4465
+    },
+    "docs/MAC_IMPLEMENTATION.md": {
+      "sha256": "eab2dfa8d57d18d75cb8263b6d3a3d00bca163950171fd7b08295538ebc10e31",
+      "bytes": 5377
+    },
+    "docs/NAUKRI_EXECUTION_PLAN.md": {
+      "sha256": "5b703ae5fba540bb00dcec7aefea9db4694084a833a541e39cd0d48a010004a9",
+      "bytes": 7803
+    },
+    "docs/HEADLESS_COPILOT_MVP.md": {
+      "sha256": "2945e5e6867ef596df85328b0164a75dc20f1a108440246df432dfb8005af44b",
+      "bytes": 5112
+    },
+    "docs/NAUKRI_CONTINUATION_2026-12-02.md": {
+      "sha256": "0006b0174ec6a77eb85dac137a9c8970309ca79d1bfac9c995471111abab233b",
+      "bytes": 3544
+    },
+    "docs/IMPLEMENTATION_CHECKPOINT.md": {
+      "sha256": "0f301dff87554cdd7a7120795bc27e6fbd87cf679a16b7a12421e555a1ae6450",
+      "bytes": 3747
+    },
+    "docs/AUTONOMY_AUDIT.md": {
+      "sha256": "8fb013049a983a5bf1b6f8beca2c6f48b8afd7f5607db4e88f84b4407e8ebe35",
+      "bytes": 6622
+    },
+    "docs/MAC_MVP_HANDOFF.md": {
+      "sha256": "c53c750ea7c8e6a458b5b9592ea4fe9c08e254b3a35757a009d926908fe4b392",
+      "bytes": 3313
+    },
+    "docs/IMPLEMENTATION_PLAN.md": {
+      "sha256": "111d6d187b786d4ccfdfd137f408a98eb3f6ffb31e70a5db988602aeec46169d",
+      "bytes": 5844
+    }
+  },
+  "career_ops": {
+    "revision": "3a8f03f34e6a5140743451e83db59264fc2b05c4",
+    "files": {
+      "LICENSE": "51989d2589b2aa87ca6cbb253391bcb476a21cbafdc71eea4410548538510870",
+      "web/src/lib/apply/extract.ts": "62f35cf5aedf9fca479c5a29f402b25a39eb572426229d5aad4d6cbc161dc123",
+      "web/src/lib/apply/option-match.mjs": "211bdf6469eb8bc4db326e34e4e5640caa6d80c4362d5438b9739de114f8753f",
+      "web/src/lib/apply/sensitive-questions.mjs": "97459a2f46f3570cea1850d79fe613d8a2df2fa2eb8263eae219c7081995e6bf",
+      "web/src/lib/apply/ai-directed-field.mjs": "aeb610905767b3365da473b87bb3d15bc4b612e37903af98da5285fdb37e0aaf",
+      "web/src/lib/apply/planner-answers.mjs": "5ee0ca908356268833ad2cf163e42922329fd78ba3d38389c68edffd80ba6372",
+      "web/src/lib/apply/answer-prompt.mjs": "f89a980f9d3e7c32c5c754ab4312d1874f1cc8f90ee31673e1addc156352db5b",
+      "web/src/lib/core/profile-path.mjs": "5fac1a534371a18cd682167a0106a4ed213d4cf1f949b7eb322c113644164bf8"
+    }
+  },
+  "working_vendor_path": "vendor/career_ops",
+  "original_source_archive": {
+    "path": "snapshots/mac-selected-source-2026-12-02.zip",
+    "sha256": "c9cc302cbf212faa77201b7c182b0c119ae7fc21f14e385751c4164e1ee0c227"
+  }
+}

@@ -1,0 +1,176 @@
+import { createHash } from 'node:crypto';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { canonicalJob, claimPilotAttempt, updatePilotAttempt } from '../pilot_guard.mjs';
+import { validatePilotRun } from './_shared.mjs';
+
+const successMessage = 'Your application has been submitted successfully!';
+const normalize = text => String(text).replace(/\s+/g, ' ').trim();
+
+function reviewedResume(command) {
+  const path = resolve(command.resumePath);
+  if (!statSync(path).isFile() || !/\.pdf$/i.test(path)) {
+    throw Error('Reviewed local PDF required');
+  }
+  const buffer = readFileSync(path);
+  const sha256 = createHash('sha256').update(buffer).digest('hex');
+  if (!buffer.subarray(0, 5).equals(Buffer.from('%PDF-')) ||
+      sha256 !== command.resumeSha256) throw Error('Reviewed resume hash mismatch');
+  return { path, buffer, sha256 };
+}
+
+async function verifyJob(page, job, expectedTitle) {
+  if (canonicalJob('hirist', page.url()).key !== job.key) {
+    throw Error('Hirist posting identity changed');
+  }
+  const heading = page.getByRole('heading', { name: expectedTitle, exact: true, level: 1 });
+  await heading.waitFor({ state: 'visible', timeout: 30000 });
+  if (await heading.count() !== 1) throw Error('Ambiguous Hirist posting title');
+  const body = normalize(await page.locator('body').innerText());
+  if (/already applied|application (?:has been )?submitted|job (?:expired|closed|no longer available)/i.test(body)) {
+    throw Error('Posting is already applied, unavailable or uncertain');
+  }
+  const buttons = page.getByRole('button', { name: 'Apply', exact: true }).filter({ visible: true });
+  const count = await buttons.count();
+  if (count < 1 || count > 2) throw Error('Unqualified Hirist Apply controls');
+  return buttons.first();
+}
+
+async function historyRow(page, title, postingId) {
+  const handle = await page.waitForFunction(({ expectedTitle, expectedId }) => {
+    const norm = text => String(text).replace(/\s+/g, ' ').trim();
+    const selector = 'tr,[role="row"],[class*="job-card"],[class*="jobCard"],' +
+      '[class*="job-row"],[class*="jobRow"],[class*="job-wrapper"],' +
+      '[class*="jobWrapper"],[class*="applied-job"],[class*="appliedJob"],' +
+      '.MuiGrid-container:has([data-testid="applied-desktop-job-title"])';
+    const matches = [...document.querySelectorAll(selector)].filter(node => {
+      if (!node.getClientRects().length || getComputedStyle(node).visibility === 'hidden') return false;
+      const text = norm(node.textContent);
+      if (text.length > 1500 || text.split(expectedTitle).length !== 2 ||
+          text.split('Applied/Sent').length !== 2) return false;
+      const links = [...node.querySelectorAll('a[href*="/j/"]')];
+      return !links.length || links.every(link => {
+        try { return new URL(link.href).pathname.endsWith(`-${expectedId}`); }
+        catch { return false; }
+      });
+    });
+    const smallest = matches.filter(node => !matches.some(other => other !== node && node.contains(other)));
+    return smallest.length === 1 ? { text: norm(smallest[0].textContent) } : false;
+  }, { expectedTitle: title, expectedId: postingId }, { timeout: 10000 });
+  try { return await handle.jsonValue(); }
+  finally { await handle.dispose(); }
+}
+
+function writeEvidence(ledgerPath, attempt, evidence) {
+  const path = join(dirname(resolve(ledgerPath)), `hirist-${attempt.id}-${evidence.status}-evidence.json`);
+  writeFileSync(path, `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+  return path;
+}
+
+export async function run({ context, ledgerPath, capture, benchmark, command }) {
+  const { ledger, job } = validatePilotRun(ledgerPath, 'hirist', command);
+  const resume = reviewedResume(command);
+  const page = await context.newPage();
+  page.setDefaultTimeout(15000);
+  let attempt;
+  const evidence = { site: 'hirist', posting_id: job.posting_id, job_url: job.url,
+    title: command.expectedTitle, resume_sha256: resume.sha256 };
+  try {
+    await benchmark.measure('hirist.identity_verification', async () => {
+      await page.goto('https://www.hirist.com/myprofile', { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.waitForFunction(({ name, email }) => {
+        const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
+        return text.includes(name) && text.split(/\s+/).includes(email);
+      }, { name: ledger.candidate, email: ledger.email }, { timeout: 30000 });
+      const url = new URL(page.url());
+      if (!['hirist.com', 'www.hirist.com'].includes(url.hostname) || url.pathname !== '/myprofile') {
+        throw Error('Hirist login or setup is required');
+      }
+    }, { category: 'setup' });
+    evidence.profile_capture = await capture(page, 'hirist-profile-verified');
+    await benchmark.measure('hirist.job_preflight', async () => {
+      await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await verifyJob(page, job, command.expectedTitle);
+    });
+    evidence.job_capture = await capture(page, 'hirist-job-preflight');
+    if (command.execute !== true) return { status: 'ready', job, evidence };
+
+    await benchmark.measure('hirist.resume_upload', async () => {
+      await page.goto('https://www.hirist.com/registration/addPersonalDetails', {
+        waitUntil: 'load', timeout: 45000,
+      });
+      await page.waitForFunction(
+        expectedName => document.querySelector('input[name="name"]')?.value?.includes(expectedName),
+        ledger.candidate,
+        { timeout: 30000 },
+      );
+      await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => null);
+      const file = page.locator('input[type="file"][accept*=".pdf"]');
+      await file.waitFor({ state: 'attached', timeout: 30000 });
+      if (await file.count() !== 1) throw Error('Ambiguous Hirist resume upload');
+      await file.setInputFiles({ name: basename(resume.path), mimeType: 'application/pdf', buffer: resume.buffer });
+      await page.getByText('Your resume has been uploaded successfully!', { exact: false })
+        .waitFor({ state: 'visible', timeout: 30000 });
+      const selected = await file.evaluate(input => [...input.files].map(item => ({ name: item.name, size: item.size })));
+      if (selected.length !== 1 || selected[0].size !== resume.buffer.length ||
+          selected[0].name !== basename(resume.path)) throw Error('Resume upload readback mismatch');
+      evidence.resume_upload = { confirmed: true, bytes: selected[0].size, shared_profile_asset: true };
+    });
+    evidence.resume_capture = await capture(page, 'hirist-resume-uploaded');
+    await benchmark.measure('hirist.final_job_validation', async () => {
+      await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await verifyJob(page, job, command.expectedTitle);
+    });
+    const apply = await verifyJob(page, job, command.expectedTitle);
+    attempt = claimPilotAttempt(ledgerPath, {
+      site: 'hirist', jobUrl: job.url, resumePath: resume.path,
+      resumeSha256: resume.sha256, batchId: command.batchId,
+    });
+    evidence.attempt_id = attempt.id;
+    await benchmark.measure('hirist.submit_to_confirmation', async () => {
+      await Promise.all([
+        page.waitForURL(url => ['hirist.com', 'www.hirist.com'].includes(url.hostname) &&
+          ((url.pathname === '/job/applied' && url.searchParams.get('jobId') === job.posting_id) ||
+           new RegExp(`^/job/${job.posting_id}/screening/?$`, 'i').test(url.pathname)),
+        { timeout: 30000 }),
+        apply.click(),
+      ]);
+      if (/\/screening\/?$/i.test(new URL(page.url()).pathname)) {
+        throw Error('Hirist job redirected to recruiter screening questionnaire; explicit screening answers required');
+      }
+      await page.getByText(successMessage, { exact: false }).waitFor({ state: 'visible', timeout: 30000 });
+      evidence.confirmation = { url: page.url(), text: successMessage, observed_at: new Date().toISOString() };
+    });
+    evidence.confirmation_capture = await capture(page, 'hirist-submitted-confirmation');
+    await benchmark.measure('hirist.history_reconciliation', async () => {
+      await page.goto('https://www.hirist.com/applied-jobs', { waitUntil: 'domcontentloaded', timeout: 45000 });
+      try {
+        evidence.history = { url: page.url(), ...await historyRow(page, command.expectedTitle, job.posting_id) };
+      } catch {
+        // /applied-jobs can lag indexing; verify the posting itself reflects Applied state.
+        await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await page.getByRole('button', { name: /^Applied$/i }).filter({ visible: true }).first()
+          .waitFor({ state: 'visible', timeout: 20000 });
+        evidence.history = { url: page.url(), reconciled_via: 'job_page_applied_button' };
+      }
+    });
+    evidence.history_capture = await capture(page, 'hirist-applied-history');
+    evidence.status = 'submitted';
+    const evidencePath = writeEvidence(ledgerPath, attempt, evidence);
+    updatePilotAttempt(ledgerPath, attempt.id, { status: 'submitted', evidencePath });
+    return { status: 'submitted', attemptId: attempt.id, job, evidencePath };
+  } catch (error) {
+    if (attempt) {
+      evidence.failure_capture = await capture(page, 'hirist-failure').catch(() => null);
+      evidence.status = 'unconfirmed';
+      evidence.error_type = error.name;
+      evidence.observed_url = page.url();
+      evidence.failed_at = new Date().toISOString();
+      const evidencePath = writeEvidence(ledgerPath, attempt, evidence);
+      updatePilotAttempt(ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });
+    }
+    throw error;
+  } finally {
+    await page.close().catch(() => null);
+  }
+}

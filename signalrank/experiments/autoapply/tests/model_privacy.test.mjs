@@ -1,0 +1,94 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {mapUnfamiliar} from '../autoapply/generic_autofill.mjs';
+
+const model={id:'fixture/privacy:free',architecture:{output_modalities:['text']},supported_parameters:['response_format'],pricing:{prompt:'0',completion:'0'}};
+const field=(id,label,type='text')=>({id,label,type,required:true});
+
+async function mappingCase(fields,facts,mapping,assertPayload,options={}){
+ const root=mkdtempSync(join(tmpdir(),'model-privacy-'));
+ const requests=[];
+ try{
+  const fetcher=async(url,request)=>{
+   requests.push(url);
+   if(url.endsWith('/models'))return new Response(JSON.stringify({data:[model]}));
+   const body=JSON.parse(request.body);
+   assertPayload(body);
+   return new Response(JSON.stringify({model:model.id,usage:{cost:0},choices:[{message:{content:JSON.stringify(mapping)}}]}));
+  };
+  const result=await mapUnfamiliar(fields,facts,{key:'SYNTHETIC_ONLY',modelId:model.id,statePath:join(root,'cooldown.json'),fetcher,...options});
+  return {result,requests};
+ }finally{rmSync(root,{recursive:true,force:true});}
+}
+
+test('fact mapping sends schema only and preserves local values',async()=>{
+ const sentinel='DO_NOT_TRANSMIT_CANDIDATE_SENTINEL_349ef5';
+ const facts={name:sentinel,email:sentinel+'@example.invalid',city:sentinel,experience:9,notice_days:30,nested:{answer:sentinel}};
+ const before=structuredClone(facts);
+ const {result,requests}=await mappingCase([field('q1','Which city do you presently call home?')],facts,{q1:'city'},body=>{
+  assert.ok(!JSON.stringify(body).includes(sentinel));
+  const content=JSON.parse(body.messages[1].content);
+  assert.equal(content.facts,undefined);
+  assert.deepEqual(content.fact_schema.city,{type:'string',description:'Verified current city of residence.'});
+  assert.equal(content.fact_schema.experience.type,'number');
+  assert.equal(content.fact_schema.nested.type,'unsupported');
+  assert.ok(!JSON.stringify(content.fact_schema).includes('349ef5'));
+ });
+ assert.equal(result.status,'passed');
+ assert.deepEqual(result.mapping,{q1:'city'});
+ assert.equal(requests.length,2);
+ assert.deepEqual(facts,before);
+});
+
+test('known and protected facts do not invoke a model',async()=>{
+ const result=await mapUnfamiliar([
+  field('name','Full name'),field('email','Email address','email'),
+  field('salary','Expected annual CTC'),field('resume','Upload resume','file'),
+  field('missing','Notice period')
+ ],{name:'Synthetic Candidate',email:'candidate@example.invalid'},{fetcher:()=>assert.fail('Known fields must stay local')});
+ assert.equal(result.status,'passed');
+ assert.equal(result.inference_requests,0);
+ assert.deepEqual(result.mapping,{name:'name',email:'email',salary:null,resume:null,missing:null});
+});
+
+test('mixed facts send only unfamiliar fields and merge deterministic answers',async()=>{
+ const {result}=await mappingCase([field('known','Full name'),field('unknown','Which city do you presently call home?')],{name:'PRIVATE_NAME_SENTINEL',city:'PRIVATE_CITY_SENTINEL'},{unknown:'city'},body=>{
+  const content=JSON.parse(body.messages[1].content);
+  assert.deepEqual(content.fields.map(item=>item.id),['unknown']);
+  assert.ok(!JSON.stringify(body).includes('PRIVATE_'));
+ });
+ assert.deepEqual(result.mapping,{known:'name',unknown:'city'});
+});
+
+test('requirements expose structural category descriptions rather than caller values',async()=>{
+ const sentinel='DO_NOT_TRANSMIT_REQUIREMENT_SENTINEL';
+ const {result}=await mappingCase([field('edit','Edit basic details')],{profile_update:sentinel,experience:{answer:sentinel}},{edit:'profile_update'},body=>{
+  assert.ok(body.messages[0].content.startsWith('Classify each observed field'));
+  const content=JSON.parse(body.messages[1].content);
+  assert.equal(content.fact_schema,undefined);
+  assert.equal(content.facts,undefined);
+  assert.equal(content.category_schema.profile_update.type,'requirement_category');
+  assert.match(content.category_schema.profile_update.description,/Edit or save candidate profile/);
+  assert.ok(!JSON.stringify(body).includes(sentinel));
+ },{purpose:'requirements'});
+ assert.equal(result.status,'passed');
+ assert.equal(result.mapping.edit,'profile_update');
+});
+
+test('mapping rejects invented references and missing or extra pending keys',async()=>{
+ for(const mapping of [{q1:'invented'},{},{q1:'city',extra:'city'}]){
+  const {result}=await mappingCase([field('q1','Where do you reside?')],{city:'LOCAL_VALUE'},mapping,()=>{});
+  assert.equal(result.status,'blocked');
+  assert.ok(['invalid_mapping_references','wrong_mapping_keys'].includes(result.reason));
+ }
+});
+
+test('empty fact registry and invalid registry IDs send no model traffic',async()=>{
+ const noNetwork={key:'SYNTHETIC_ONLY',fetcher:()=>assert.fail('No model request expected')};
+ assert.deepEqual((await mapUnfamiliar([field('q1','Unknown certification')],{},noNetwork)).mapping,{q1:null});
+ assert.equal((await mapUnfamiliar([field('q1','Unknown')],{'not a schema ID':'PRIVATE'},noNetwork)).reason,'invalid_fact_id');
+ assert.equal((await mapUnfamiliar([field('q1','Unknown')],{},{...noNetwork,purpose:'execute'})).reason,'unsupported_purpose');
+});

@@ -1,17 +1,92 @@
-# AutoApply experiment workspace
+# Career-Ops native Mac continuation
 
-This is an isolated experimental vertical slice. No production route, dependency, worker or migration is wired into SignalRank. Only synthetic loopback HTTP submission is implemented here. Do not point the experiment at real employers.
+This is an isolated recovery and continuation of the actual Mac source, not the
+older portable/cloud archive. The original project and its private browser/auth
+files remain in place. `SOURCE_SNAPSHOT.json` records exact source hashes and the
+Career-Ops revision `3a8f03f34e6a5140743451e83db59264fc2b05c4`.
 
-From this directory with Python 3.11+:
+Read [CONTINUATION_PLAN.md](CONTINUATION_PLAN.md) and
+[the fresh checkpoint](docs/CONTINUATION_CHECKPOINT_2026-12-02.md) first.
+See [the remaining-issues fixes](docs/REMAINING_ISSUES_FIXES_2026-12-02.md) for the latest validation. Other
+copied historical documents describe earlier environments and may be stale.
+The separate `job_applications` and SignalRank projects were not integrated.
+
+## What changed
+
+- Recovered source with a pinned standard Playwright dependency and included
+  selected MIT upstream files under `vendor/career_ops/`.
+- Groups split radios only using explicit ARIA groups, preserves original DOM
+  handles, and distinguishes the same-label region/city controls through narrow
+  structural evidence. Unrelated duplicate labels still block.
+- Controlled radio filling verifies exactly one selected option, even when native
+  names differ. Linked autocomplete requires exact selection and semantic readback;
+  plain typed text is insufficient.
+- Generic discovery/proposal/fill now uses that structure and fresh fingerprints.
+- Model mapping sends only fact IDs/types/static descriptions, not candidate
+  values. Known/protected fields avoid inference. No live inference was run here.
+- Observation permits the exact profile-configuration POST once per context.
+  Other writes and the unqualified cached variants remain blocked.
+- Added a guarded, read-only headed replay probe for existing Naukri-only state.
+- Bounded delayed autocomplete readiness, rejected disabled/readonly controls, and
+  rechecked selected-node identity and radio question labels before proceeding.
+- Added independently fetched, immutable SQLite receipts for loopback fixtures,
+  bound to the persisted attempt and exact application package.
+- Blocked observed application-workflow routes and activation/redirect queries.
+  An observed Applied state requires reconciliation and does not prove a receipt.
+
+## Setup and checks
+
+Requires Node 26+, Python 3.11+ for the stdlib checks, and an approved browser host.
+On this Mac the browser configuration uses installed native Chrome and keeps
+Chromium sandboxing enabled. No remote-debugging port or personal profile copy
+is needed.
 
 ```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install pypdf==6.21.4
-.venv/bin/python -m unittest discover -s tests -v
-.venv/bin/python -m scripts.autonomy_experiment --count 20
-.venv/bin/python -m scripts.autonomy_experiment --count 100
+npm ci --ignore-scripts --no-audit --no-fund --cache ./private/npm-cache
+just check
+just browser-check
 ```
 
-The planner validates exact answers against a scan and binds an approved file hash; it does not parse/review the PDF or authorize submission. The experiment creates a temporary synthetic PDF, a separate local receipt database, and supervised worker processes. It simulates login, rate limits and field errors; no Chromium, actual email, external portal or LLM is used. For Computer Use, first qualify a controlled browser and Mailpit fixture; do not attempt real signup or submission without scope.
+The browser checks contact only local synthetic fixtures. They may need narrowly
+scoped outside-command-sandbox execution on this host; do not disable the browser
+sandbox. The Python requirements file is historical; these stdlib tests do not
+require installing Python Playwright.
 
-See [the implementation plan](../../../docs/autoapply-2027-plan.md). Keep profile, resume, cookies, traces, credentials and runtime files in ignored local storage; this repository is public.
+## Read-only Naukri state replay
+
+The current exported-state probe succeeded in a fresh **headed Mac** context,
+including profile/editor observation. It did not fill, save, upload or apply.
+This is not headless/Linux qualification or a production submission result.
+
+```sh
+node scripts/naukri_readonly_probe.mjs \
+  --state /absolute/private/path/to/naukri-state.json \
+  --inspect-basic-details
+```
+
+The state file must be private and Naukri-scoped. It is consumed locally in memory
+by Playwright, not copied into this source directory or re-exported. The probe
+does not perform login, create an account or start model inference. Reports and
+screenshots go to ignored `private/career-ops-lab/` and may contain private page
+information; do not distribute them or print their full contents.
+
+No authentication state is included in the source bundle. Copying/extracting code
+does not establish a logged-in browser. Never place the original full Chrome
+profile inside an export. Prior headless Mac access returned 403; no headless
+retry or Linux state transfer was performed in this continuation.
+
+## Qualification boundary
+
+Actual radio grouping, distinct region/city identity and a delayed linked-listbox
+association were observed live. Actual Naukri radio changes, city selection,
+profile saving, employer uploads/submissions and real receipt reconciliation
+remain unqualified. Public job-page source confirms native Apply can immediately
+POST an application workflow and trigger Follow company; it is not a preview.
+Only controlled loopback receipts are qualified. Both generic filling and structured filling
+still reject real origins before interaction. This preserves the fictional test
+account; it is not an application identity for Nikita or another genuine candidate.
+
+The portable source export includes the active modules, selected scripts, tests,
+upstream notices and current docs. Legacy experiments that depend on original
+private fixture assets are preserved only in the local selected-source snapshot;
+they are not required or advertised as portable runnable examples.
