@@ -9,9 +9,9 @@ The active SignalRank application lives in [`signalrank/`](signalrank/). Histori
 On this `feat/autoapply-2027` branch, the standalone AutoApply 2027 workspace lives at the repository root in [`autoapply/`](autoapply/). See the step-by-step **[Setup, Signup, Login & Usage Guide (`autoapply/SETUP_GUIDE.md`)](autoapply/SETUP_GUIDE.md)** and [`autoapply/README.md`](autoapply/README.md) to get started.
 
 - **Portals & CDP Automation**: Guarded Chromium CDP adapters (`autoapply/pilot_adapters/`) for **Hirist**, **Naukri**, and **Cutshort**, with **Instahyre** intentionally gated/deferred on mobile OTP.
-- **Naukri Questionnaire & Live Handover**: Three-tier handling in `autoapply/pilot_adapters/naukri.mjs` — deterministic candidate-fact resolution, OpenRouter schema-only field mapping (`autoapply/generic_autofill.mjs`), and live `handover_required` → `op: "answer"` pause/resume back to Antigravity / Codex (`scripts/nikita_playwright_pilot.mjs`).
-- **Cutshort & Safety Guarantees**: Verified multi-step verification modal, Direct Apply Dialog, single-executor file-locked ledger + reconciled retry guard (`autoapply/pilot_guard.mjs`), and strict non-bypass of CAPTCHA/Turnstile/OTP checks.
-- **Benchmarking & Verification**: Aggregate post-run metrics with `node autoapply/scripts/benchmark_summary.mjs` (validated across 5×3 = 15 live portal submissions: 5 Hirist, 5 Naukri, 5 Cutshort) and verify tests via:
+- **Naukri Questionnaire & Live Handover**: Three-tier handling in `autoapply/pilot_adapters/naukri.mjs` — deterministic candidate-fact resolution, OpenRouter schema-only field mapping (`autoapply/generic_autofill.mjs`), and live `handover_required` → `op: "answer"` pause/resume back to Antigravity / Codex (`scripts/playwright_pilot.mjs`).
+- **Cutshort, Ledger CLI & Safety Guarantees**: Verified multi-step verification modal (CSP-safe & CSS-hash-free), Direct Apply Dialog, single-executor file-locked ledger + atomic batch/reconciliation CLI (`autoapply/pilot_guard.mjs`, `scripts/pilot_ledger.mjs`), SHA-256 shared-profile resume upload caching, and strict non-bypass of CAPTCHA/Turnstile/OTP checks.
+- **Benchmarking & Verification**: Aggregate deterministic post-run metrics with `node autoapply/scripts/benchmark_summary.mjs --dir <pilot-dir>` (validated across 5×3 = 15 live portal submissions: 5 Hirist, 5 Naukri, 5 Cutshort) and verify tests via:
 
 ```bash
 cd autoapply

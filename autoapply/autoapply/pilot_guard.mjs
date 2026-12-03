@@ -18,6 +18,7 @@ const paths = {
   naukri: /^\/job-listings-[A-Za-z0-9][A-Za-z0-9-]*-(\d{12})\/?$/,
 };
 const statuses = new Set(['submit_intent', 'submitted', 'unconfirmed']);
+const reconciliationStatuses = new Set(['not_applied_observed', 'submitted_observed', 'closed_observed']);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
 export function canonicalJob(site, rawUrl) {
@@ -194,5 +195,103 @@ export function updatePilotAttempt(ledgerPath, attemptId, { status, evidencePath
       status, evidence_path, evidence_sha256, updated_at: new Date().toISOString(),
     });
     return { ...attempt };
+  });
+}
+
+export function advancePilotBatch(ledgerPath, {
+  id, limits, deferred = ['instahyre'], authorization, now = new Date().toISOString(),
+}) {
+  if (typeof id !== 'string' || !id.trim()) throw Error('Batch ID required');
+  if (typeof authorization !== 'string' || !authorization.trim()) {
+    throw Error('Batch authorization required');
+  }
+  if (!limits || typeof limits !== 'object' || Array.isArray(limits) || Object.keys(limits).length === 0) {
+    throw Error('Valid batch limits required');
+  }
+  const normalizedLimits = {};
+  for (const [site, limit] of Object.entries(limits)) {
+    if (!Object.hasOwn(hosts, site)) throw Error(`Unsupported site in limits: ${site}`);
+    if (!Number.isInteger(limit) || limit < 0) {
+      throw Error(`Invalid limit for ${site}; non-negative integer required`);
+    }
+    normalizedLimits[site] = limit;
+  }
+  if (!Array.isArray(deferred) || deferred.some(site => typeof site !== 'string' || !Object.hasOwn(hosts, site))) {
+    throw Error('Invalid deferred site list');
+  }
+  const normalizedDeferred = [...new Set(deferred)];
+
+  return mutate(ledgerPath, ledger => {
+    if (ledger.playwright_batch?.id === id) {
+      throw Error(`Batch ID already active: ${id}`);
+    }
+    const history = Array.isArray(ledger.playwright_batch_history) ? ledger.playwright_batch_history : [];
+    if (history.some(entry => entry && entry.id === id)) {
+      throw Error(`Batch ID already exists in history: ${id}`);
+    }
+    if (ledger.playwright_batch !== undefined) {
+      if (!Array.isArray(ledger.playwright_batch_history)) ledger.playwright_batch_history = [];
+      ledger.playwright_batch_history.push(ledger.playwright_batch);
+    }
+    ledger.playwright_batch = {
+      id,
+      limits: normalizedLimits,
+      deferred: normalizedDeferred,
+      authorization,
+      updated_at: now,
+    };
+    return {
+      ...ledger.playwright_batch,
+      limits: { ...ledger.playwright_batch.limits },
+      deferred: [...ledger.playwright_batch.deferred],
+    };
+  });
+}
+
+export function recordReconciliation(ledgerPath, {
+  attemptId, key, statusObserved, evidencePath, note, now = new Date().toISOString(),
+}) {
+  if (!reconciliationStatuses.has(statusObserved)) {
+    throw Error('Unsupported reconciliation status');
+  }
+  if (typeof attemptId !== 'string' || !attemptId.trim()) {
+    throw Error('Attempt ID required');
+  }
+  const keyMatch = typeof key === 'string' ? /^([a-z]+):([A-Za-z0-9_-]+)$/.exec(key) : null;
+  if (!keyMatch || !Object.hasOwn(hosts, keyMatch[1])) {
+    throw Error('Invalid attempt key format; expected <site>:<id>');
+  }
+  if (typeof evidencePath !== 'string' || !evidencePath.trim()) {
+    throw Error('Local evidence file required');
+  }
+  const evidence_path = resolve(evidencePath);
+  if (!statSync(evidence_path).isFile()) {
+    throw Error('Local evidence file required');
+  }
+
+  return mutate(ledgerPath, ledger => {
+    const attempt = attemptsOf(ledger).find(item => item.id === attemptId);
+    if (!attempt) throw Error('Unknown application attempt');
+    if (attempt.key !== key) throw Error('Attempt key mismatch');
+    if (!Array.isArray(ledger.reconciliations)) ledger.reconciliations = [];
+    const existing = ledger.reconciliations.find(rec =>
+      rec &&
+      rec.attempt_id === attemptId &&
+      rec.key === key &&
+      rec.status_observed === statusObserved &&
+      rec.evidence_path === evidence_path,
+    );
+    if (existing) return { ...existing };
+
+    const entry = {
+      attempt_id: attemptId,
+      key,
+      status_observed: statusObserved,
+      reconciled_at: now,
+      evidence_path,
+      ...(note ? { note: String(note) } : {}),
+    };
+    ledger.reconciliations.push(entry);
+    return { ...entry };
   });
 }

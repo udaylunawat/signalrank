@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
-  canonicalJob, claimPilotAttempt, hashProfileIdentity,
-  isSharedProfileResumeCurrent, recordSharedProfileResumeUpload, updatePilotAttempt,
+  advancePilotBatch, canonicalJob, claimPilotAttempt, hashProfileIdentity,
+  isSharedProfileResumeCurrent, recordReconciliation, recordSharedProfileResumeUpload,
+  updatePilotAttempt,
 } from '../autoapply/pilot_guard.mjs';
 
 const hirist = 'https://www.hirist.com/j/qa-lead-automation-1686002';
@@ -183,4 +185,217 @@ test('shared-profile resume cache validates SHA-256 and account identity across 
     () => recordSharedProfileResumeUpload(f.ledgerPath, 'naukri', { resumeSha256: 'bad' }),
     /Exact resume SHA-256 required/,
   );
+});
+
+test('advancePilotBatch archives prior batch and rejects duplicate batch IDs', t => {
+  const f = fixture(t);
+  const batch2 = advancePilotBatch(f.ledgerPath, {
+    id: 'batch-2',
+    limits: { cutshort: 1, hirist: 1, naukri: 1 },
+    authorization: 'Synthetic unit test batch 2',
+    now: '2026-12-03T10:00:00.000Z',
+  });
+  assert.equal(batch2.id, 'batch-2');
+  assert.deepEqual(batch2.deferred, ['instahyre']);
+  assert.equal(batch2.updated_at, '2026-12-03T10:00:00.000Z');
+
+  const savedAfter2 = JSON.parse(readFileSync(f.ledgerPath, 'utf8'));
+  assert.equal(savedAfter2.playwright_batch.id, 'batch-2');
+  assert.equal(savedAfter2.playwright_batch_history.length, 1);
+  assert.equal(savedAfter2.playwright_batch_history[0].id, 'batch-1');
+
+  assert.throws(
+    () => advancePilotBatch(f.ledgerPath, {
+      id: 'batch-2',
+      limits: { cutshort: 1 },
+      authorization: 'Duplicate active',
+    }),
+    /already active/,
+  );
+  assert.throws(
+    () => advancePilotBatch(f.ledgerPath, {
+      id: 'batch-1',
+      limits: { cutshort: 1 },
+      authorization: 'Duplicate history',
+    }),
+    /already exists in history/,
+  );
+  assert.equal(existsSync(`${f.ledgerPath}.lock`), false);
+});
+
+test('advancePilotBatch rejects invalid limits, unsupported sites, and missing authorization', t => {
+  const f = fixture(t);
+  for (const [opts, pattern] of [
+    [{ id: '', limits: { cutshort: 1 }, authorization: 'ok' }, /Batch ID required/],
+    [{ id: 'b2', limits: { cutshort: 1 }, authorization: '  ' }, /authorization required/],
+    [{ id: 'b2', limits: {}, authorization: 'ok' }, /Valid batch limits/],
+    [{ id: 'b2', limits: { unknown_site: 1 }, authorization: 'ok' }, /Unsupported site/],
+    [{ id: 'b2', limits: { cutshort: -1 }, authorization: 'ok' }, /Invalid limit/],
+    [{ id: 'b2', limits: { cutshort: 1.5 }, authorization: 'ok' }, /Invalid limit/],
+    [{ id: 'b2', limits: { cutshort: 1 }, deferred: ['bad_site'], authorization: 'ok' }, /Invalid deferred/],
+  ]) {
+    assert.throws(() => advancePilotBatch(f.ledgerPath, opts), pattern);
+  }
+  assert.equal(JSON.parse(readFileSync(f.ledgerPath, 'utf8')).playwright_batch.id, 'batch-1');
+});
+
+test('recordReconciliation validates evidence, key/attempt match, status, and idempotency', t => {
+  const f = fixture(t);
+  const attempt = claimPilotAttempt(f.ledgerPath, f.opts);
+  const unconfirmedPath = join(f.dir, 'unconfirmed.json');
+  writeFileSync(unconfirmedPath, '{"status":"unconfirmed"}');
+  updatePilotAttempt(f.ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath: unconfirmedPath });
+
+  const recEvidence = join(f.dir, 'reconcile-evidence.json');
+  writeFileSync(recEvidence, '{"observed":"not_applied"}');
+
+  assert.throws(
+    () => recordReconciliation(f.ledgerPath, {
+      attemptId: attempt.id,
+      key: attempt.key,
+      statusObserved: 'invalid_status',
+      evidencePath: recEvidence,
+    }),
+    /Unsupported reconciliation status/,
+  );
+  assert.throws(
+    () => recordReconciliation(f.ledgerPath, {
+      attemptId: attempt.id,
+      key: 'bad-key-format',
+      statusObserved: 'not_applied_observed',
+      evidencePath: recEvidence,
+    }),
+    /Invalid attempt key format/,
+  );
+  assert.throws(
+    () => recordReconciliation(f.ledgerPath, {
+      attemptId: attempt.id,
+      key: attempt.key,
+      statusObserved: 'not_applied_observed',
+      evidencePath: join(f.dir, 'missing-file.json'),
+    }),
+    /ENOENT|Local evidence file required/,
+  );
+  assert.throws(
+    () => recordReconciliation(f.ledgerPath, {
+      attemptId: attempt.id,
+      key: attempt.key,
+      statusObserved: 'not_applied_observed',
+      evidencePath: f.dir,
+    }),
+    /Local evidence file required/,
+  );
+  assert.throws(
+    () => recordReconciliation(f.ledgerPath, {
+      attemptId: '00000000-0000-4000-8000-000000000000',
+      key: attempt.key,
+      statusObserved: 'not_applied_observed',
+      evidencePath: recEvidence,
+    }),
+    /Unknown application attempt/,
+  );
+  assert.throws(
+    () => recordReconciliation(f.ledgerPath, {
+      attemptId: attempt.id,
+      key: 'hirist:9999999',
+      statusObserved: 'not_applied_observed',
+      evidencePath: recEvidence,
+    }),
+    /Attempt key mismatch/,
+  );
+
+  const first = recordReconciliation(f.ledgerPath, {
+    attemptId: attempt.id,
+    key: attempt.key,
+    statusObserved: 'not_applied_observed',
+    evidencePath: recEvidence,
+    note: 'Verified absent in applied list',
+    now: '2026-12-03T11:00:00.000Z',
+  });
+  assert.equal(first.attempt_id, attempt.id);
+  assert.equal(first.evidence_path, resolve(recEvidence));
+  assert.equal(first.note, 'Verified absent in applied list');
+
+  const second = recordReconciliation(f.ledgerPath, {
+    attemptId: attempt.id,
+    key: attempt.key,
+    statusObserved: 'not_applied_observed',
+    evidencePath: recEvidence,
+    now: '2026-12-03T12:00:00.000Z',
+  });
+  assert.deepEqual(second, first);
+  const ledgerAfter = JSON.parse(readFileSync(f.ledgerPath, 'utf8'));
+  assert.equal(ledgerAfter.reconciliations.length, 1);
+
+  advancePilotBatch(f.ledgerPath, {
+    id: 'batch-2',
+    limits: { hirist: 1 },
+    authorization: 'Retry after reconciliation',
+  });
+  const retried = claimPilotAttempt(f.ledgerPath, { ...f.opts, batchId: 'batch-2' });
+  assert.notEqual(retried.id, attempt.id);
+});
+
+test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallback', t => {
+  const f = fixture(t);
+  const cliPath = resolve('scripts/pilot_ledger.mjs');
+  const attempt = claimPilotAttempt(f.ledgerPath, f.opts);
+  const unconfirmedEvidence = join(f.dir, 'cli-unconfirmed.json');
+  writeFileSync(unconfirmedEvidence, '{"status":"unconfirmed"}');
+  updatePilotAttempt(f.ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath: unconfirmedEvidence });
+
+  const statusOut = execFileSync(process.execPath, [cliPath, 'status', '--ledger', f.ledgerPath], {
+    encoding: 'utf8',
+  });
+  const statusJson = JSON.parse(statusOut);
+  assert.equal(statusJson.ledger_path, resolve(f.ledgerPath));
+  assert.equal(statusJson.playwright_batch.id, 'batch-1');
+  assert.equal(statusJson.per_site_counts.hirist.total, 1);
+  assert.equal(statusJson.per_site_counts.hirist.unconfirmed, 1);
+  assert.equal(statusJson.reconciled_count, 0);
+  assert.deepEqual(statusJson.blocked_keys, [attempt.key]);
+  assert.equal(statusJson.total_attempts, 1);
+
+  const recEvidence = join(f.dir, 'cli-reconcile.json');
+  writeFileSync(recEvidence, '{"observed":"not_applied"}');
+  const recOut = execFileSync(process.execPath, [
+    cliPath, 'reconcile',
+    '--attempt-id', attempt.id,
+    '--key', attempt.key,
+    '--status-observed', 'not_applied_observed',
+    '--evidence-path', recEvidence,
+    '--note', 'CLI reconciliation test',
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, AUTOAPPLY_LEDGER_PATH: f.ledgerPath },
+  });
+  const recJson = JSON.parse(recOut);
+  assert.equal(recJson.attempt_id, attempt.id);
+  assert.equal(recJson.status_observed, 'not_applied_observed');
+
+  const batchOut = execFileSync(process.execPath, [
+    cliPath, 'advance-batch',
+    '--ledger', f.ledgerPath,
+    '--id', 'batch-cli-2',
+    '--limits', 'cutshort=1,hirist=1,naukri=1',
+    '--deferred', 'instahyre',
+    '--authorization', 'CLI batch advance test',
+  ], { encoding: 'utf8' });
+  const batchJson = JSON.parse(batchOut);
+  assert.equal(batchJson.id, 'batch-cli-2');
+  assert.deepEqual(batchJson.limits, { cutshort: 1, hirist: 1, naukri: 1 });
+
+  const afterStatus = JSON.parse(execFileSync(process.execPath, [cliPath, 'status'], {
+    encoding: 'utf8',
+    env: { ...process.env, AUTOAPPLY_LEDGER_PATH: f.ledgerPath },
+  }));
+  assert.equal(afterStatus.reconciled_count, 1);
+  assert.deepEqual(afterStatus.blocked_keys, []);
+
+  const missingLedger = spawnSync(process.execPath, [cliPath, 'status'], {
+    encoding: 'utf8',
+    env: { ...process.env, AUTOAPPLY_LEDGER_PATH: '' },
+  });
+  assert.notEqual(missingLedger.status, 0);
+  assert.match(missingLedger.stderr, /Usage:/);
 });

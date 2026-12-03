@@ -283,48 +283,80 @@ async function uploadResumeOnCutshort(page, resume, { skipIfAttached = false } =
   }
 }
 
-function formatNoticeEndDate(cutshortLedger, candidateFacts) {
-  if (typeof cutshortLedger?.notice_end_date === 'string' && cutshortLedger.notice_end_date.trim()) {
-    return cutshortLedger.notice_end_date.trim();
+export function buildCollegeMatcher(collegeValue) {
+  const raw = String(collegeValue ?? '').trim();
+  const firstSegment = raw.split(',')[0].trim();
+  const query = firstSegment || raw;
+  const tokens = raw
+    .split(/[,()\-|/]+/)
+    .map(t => t.trim())
+    .filter(t => t.length >= 2);
+  const source = tokens.length ? tokens : (raw ? [raw] : []);
+  const escapeRegExp = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = source.length
+    ? new RegExp(source.map(escapeRegExp).join('|'), 'i')
+    : /(?!)/;
+  return { query, pattern };
+}
+
+export function formatNoticeEndDate(cutshortLedger, candidateFacts, nowMs = Date.now()) {
+  for (const candidate of [cutshortLedger?.notice_end_date, candidateFacts?.notice_end_date]) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
   }
   const days = cutshortLedger?.notice_period_days ?? candidateFacts?.notice_days;
   if (days == null || Number.isNaN(Number(days))) return null;
-  const target = new Date(Date.now() + Number(days) * 86400000);
+  const target = new Date(nowMs + Number(days) * 86400000);
   const dd = String(target.getDate()).padStart(2, '0');
   const mm = String(target.getMonth() + 1).padStart(2, '0');
   const yyyy = target.getFullYear();
   return `${dd}-${mm}-${yyyy}`;
 }
 
-function isDeclareLabelChecked(labelEl) {
-  if (!labelEl) return false;
-  const input = labelEl.querySelector('input[type="checkbox"]');
-  if (input) return Boolean(input.checked);
-  const aria = labelEl.getAttribute('aria-checked');
-  if (aria === 'true' || aria === 'false') return aria === 'true';
-  const box = labelEl.querySelector('[class*="yqKVr"], div > div') ?? labelEl.querySelector('div');
-  if (!box) return false;
-  if (box.getAttribute('aria-checked') === 'true' || box.dataset?.checked === 'true' ||
-      box.classList.contains('checked') || box.classList.contains('gmRUEN')) {
-    return true;
-  }
-  if (box.classList.contains('debTyi')) return false;
-  const img = box.querySelector('img');
-  if (img) {
-    const style = window.getComputedStyle(img);
-    const rect = img.getBoundingClientRect();
-    if (style.display !== 'none' && style.visibility !== 'hidden' &&
-        parseFloat(style.opacity || '1') > 0 && rect.width > 0 && rect.height > 0) {
-      return true;
-    }
-  }
-  const bg = window.getComputedStyle(box).backgroundColor;
-  return Boolean(bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent');
-}
-
 async function inspectStep2MissingFacts(page, cutshortLedger, candidateFacts) {
-  const state = await page.evaluate(checkFnSrc => {
-    const isChecked = eval(`(${checkFnSrc})`);
+  const state = await page.evaluate(() => {
+    const inspectDeclareLabel = labelEl => {
+      if (!labelEl) return false;
+      const input = labelEl.querySelector('input[type="checkbox"]');
+      if (input) return Boolean(input.checked);
+      const labelAria = labelEl.getAttribute('aria-checked');
+      if (labelAria === 'true' || labelAria === 'false') return labelAria === 'true';
+      if (labelEl.dataset?.checked === 'true' || labelEl.dataset?.checked === 'false') {
+        return labelEl.dataset.checked === 'true';
+      }
+      const box = labelEl.querySelector('[aria-checked], [data-checked]')
+        ?? [...labelEl.querySelectorAll('div')].find(d => d.querySelector('img, svg, [role="img"]'))
+        ?? labelEl.querySelector('div > div')
+        ?? labelEl.querySelector('div');
+      if (box) {
+        const boxAria = box.getAttribute('aria-checked');
+        if (boxAria === 'true' || boxAria === 'false') return boxAria === 'true';
+        if (box.dataset?.checked === 'true' || box.dataset?.checked === 'false') {
+          return box.dataset.checked === 'true';
+        }
+      }
+      const icon = (box ?? labelEl).querySelector('img, svg, [role="img"]');
+      if (icon) {
+        let cur = icon;
+        while (cur && cur !== labelEl.parentElement) {
+          const st = window.getComputedStyle(cur);
+          if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0) {
+            return false;
+          }
+          if (cur === labelEl) break;
+          cur = cur.parentElement;
+        }
+        const rect = icon.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      }
+      const target = box ?? labelEl;
+      if (target.classList.contains('checked') || labelEl.classList.contains('checked')) {
+        return true;
+      }
+      const bg = window.getComputedStyle(target).backgroundColor;
+      return Boolean(bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent');
+    };
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const curSal = document.querySelector('input[name="currentSalary"]')?.value ?? '';
     const desSal = document.querySelector('input[name="desiredSalary"]')?.value ?? '';
@@ -337,7 +369,7 @@ async function inspectStep2MissingFacts(page, cutshortLedger, candidateFacts) {
     const declareVisible = Boolean(
       declareLabel && (declareLabel.offsetParent !== null || declareLabel.getBoundingClientRect().height > 0),
     );
-    const declareUnchecked = declareVisible && !isChecked(declareLabel);
+    const declareUnchecked = declareVisible && !inspectDeclareLabel(declareLabel);
     const achEl = document.querySelector('textarea[name="achievements"]');
     const achVisible = Boolean(achEl && (achEl.offsetParent !== null || achEl.getBoundingClientRect().height > 0));
     const achievementsEmpty = achVisible && !(achEl.value ?? '').trim();
@@ -351,7 +383,7 @@ async function inspectStep2MissingFacts(page, cutshortLedger, candidateFacts) {
       declareUnchecked,
       achievementsEmpty,
     };
-  }, isDeclareLabelChecked.toString());
+  });
   const missing = [];
   if (state.isStep2) {
     if (state.currentSalaryEmpty && !cutshortLedger?.current_salary_lpa) missing.push('current_salary_lpa');
@@ -482,10 +514,13 @@ async function completeStep2IfPresent(page, cutshortLedger, candidateFacts, resu
   }
   const collegeInp = page.locator('input[placeholder*="institute" i]').first();
   if (cutshortLedger?.college && await collegeInp.count()) {
-    await collegeInp.fill('PRPCOE');
-    const opt = page.getByText(/PRPCOE|Amravati/i).filter({ visible: true }).first();
-    if (await opt.waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false)) {
-      await clickWithOverlayGuard(page, opt);
+    const { query, pattern } = buildCollegeMatcher(cutshortLedger.college);
+    if (query) {
+      await collegeInp.fill(query);
+      const opt = page.getByText(pattern).filter({ visible: true }).first();
+      if (await opt.waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false)) {
+        await clickWithOverlayGuard(page, opt);
+      }
     }
   }
   if (cutshortLedger?.profile_accuracy_user_confirmed === true) {
@@ -501,16 +536,58 @@ async function completeStep2IfPresent(page, cutshortLedger, candidateFacts, resu
           }
         }
       } else {
-        const isChecked = () => declareLabel.evaluate(
-          (el, fnSrc) => eval(`(${fnSrc})`)(el),
-          isDeclareLabelChecked.toString(),
-        ).catch(() => false);
-        const getBoxClass = () => declareLabel.evaluate(el => {
-          const box = el.querySelector('[class*="yqKVr"], div > div') ?? el.querySelector('div');
-          return box ? box.className : '';
-        }).catch(() => '');
-        if (!(await isChecked())) {
-          const beforeClass = await getBoxClass();
+        const getSnapshot = () => declareLabel.evaluate(labelEl => {
+          const box = labelEl.querySelector('[aria-checked], [data-checked]')
+            ?? [...labelEl.querySelectorAll('div')].find(d => d.querySelector('img, svg, [role="img"]'))
+            ?? labelEl.querySelector('div > div')
+            ?? labelEl.querySelector('div');
+          const classSignature = [labelEl.className || '', box?.className || ''].join('|');
+          const labelAria = labelEl.getAttribute('aria-checked');
+          const boxAria = box?.getAttribute('aria-checked') ?? null;
+          const ariaChecked = labelAria ?? boxAria;
+          const icon = (box ?? labelEl).querySelector('img, svg, [role="img"]');
+          let iconVisible = false;
+          if (icon) {
+            let visible = true;
+            let cur = icon;
+            while (cur && cur !== labelEl.parentElement) {
+              const st = window.getComputedStyle(cur);
+              if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0) {
+                visible = false;
+                break;
+              }
+              if (cur === labelEl) break;
+              cur = cur.parentElement;
+            }
+            if (visible) {
+              const rect = icon.getBoundingClientRect();
+              iconVisible = rect.width > 0 && rect.height > 0;
+            }
+          }
+          const labelData = labelEl.dataset?.checked;
+          const boxData = box?.dataset?.checked;
+          let checked;
+          if (labelAria === 'true' || labelAria === 'false') {
+            checked = labelAria === 'true';
+          } else if (labelData === 'true' || labelData === 'false') {
+            checked = labelData === 'true';
+          } else if (boxAria === 'true' || boxAria === 'false') {
+            checked = boxAria === 'true';
+          } else if (boxData === 'true' || boxData === 'false') {
+            checked = boxData === 'true';
+          } else if (icon) {
+            checked = iconVisible;
+          } else {
+            const target = box ?? labelEl;
+            const hasCheckedClass = target.classList.contains('checked') || labelEl.classList.contains('checked');
+            const bg = window.getComputedStyle(target).backgroundColor;
+            checked = hasCheckedClass || Boolean(bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent');
+          }
+          return { checked, classSignature, ariaChecked, iconVisible };
+        }).catch(() => ({ checked: false, classSignature: '', ariaChecked: null, iconVisible: false }));
+
+        const beforeSnapshot = await getSnapshot();
+        if (!beforeSnapshot.checked) {
           const boxTarget = declareLabel.locator('div').first();
           if (await boxTarget.count() > 0) {
             await clickWithOverlayGuard(page, boxTarget).catch(() => null);
@@ -518,8 +595,12 @@ async function completeStep2IfPresent(page, cutshortLedger, candidateFacts, resu
             await clickWithOverlayGuard(page, declareLabel).catch(() => null);
           }
           await page.waitForTimeout(250);
-          const afterClass = await getBoxClass();
-          if (!(await isChecked()) && afterClass === beforeClass) {
+          const afterSnapshot = await getSnapshot();
+          if (
+            !afterSnapshot.checked &&
+            afterSnapshot.classSignature === beforeSnapshot.classSignature &&
+            afterSnapshot.iconVisible === beforeSnapshot.iconVisible
+          ) {
             await declareLabel.evaluate(el => el.click()).catch(() => null);
           }
         }

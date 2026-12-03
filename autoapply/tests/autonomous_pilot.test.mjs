@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
-import { discoverPortalJobs, runAutonomousBatch } from '../autoapply/autonomous_pilot.mjs';
+import { buildDiscoveryFeedUrl, discoverPortalJobs, runAutonomousBatch } from '../autoapply/autonomous_pilot.mjs';
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
 
@@ -96,7 +96,7 @@ test('discoverPortalJobs on naukri skips employer_redirect_entry and picks nativ
   writeFileSync(ledgerPath, JSON.stringify({ candidate: 'Asha Test', email: 'asha.test@example.invalid' }));
 
   const routePortal = await startLoopbackMultiPortal(t, url => {
-    if (url.pathname === '/sdet-jobs-in-pune') {
+    if (url.pathname === '/jobs-in-india') {
       return {
         body: `
           <a href="https://www.naukri.com/job-listings-ext-role-111111111111">Ext</a>
@@ -220,7 +220,7 @@ test('runAutonomousBatch discovers and submits 3 jobs across hirist, cutshort, a
 
     // Naukri
     if (url.hostname.includes('naukri.com')) {
-      if (url.pathname === '/sdet-jobs-in-pune') {
+      if (url.pathname === '/jobs-in-india') {
         return { body: '<a href="https://www.naukri.com/job-listings-lead-sdet-pune-123456789012">Lead SDET</a>' };
       }
       if (url.pathname === '/mnjuser/profile') {
@@ -284,4 +284,63 @@ test('runAutonomousBatch discovers and submits 3 jobs across hirist, cutshort, a
   const ledgerAfter = JSON.parse(readFileSync(ledgerPath, 'utf8'));
   assert.equal(ledgerAfter.playwright_attempts.length, 3);
   assert.ok(ledgerAfter.playwright_attempts.every(a => a.status === 'submitted'));
+});
+
+test('buildDiscoveryFeedUrl resolves searchUrl override, query/location params, ledger values, and neutral fallbacks', () => {
+  assert.equal(
+    buildDiscoveryFeedUrl('naukri', {
+      searchUrl: 'https://www.naukri.com/custom-feed?x=1',
+      query: 'SDET',
+      location: 'Pune',
+    }),
+    'https://www.naukri.com/custom-feed?x=1',
+  );
+
+  assert.equal(
+    buildDiscoveryFeedUrl('naukri', { query: 'QA Lead', location: 'Bengaluru' }),
+    'https://www.naukri.com/qa-lead-jobs-in-bengaluru?k=QA%20Lead&l=Bengaluru',
+  );
+
+  assert.equal(
+    buildDiscoveryFeedUrl('naukri', { query: 'SDET' }),
+    'https://www.naukri.com/sdet-jobs?k=SDET',
+  );
+
+  assert.equal(
+    buildDiscoveryFeedUrl('naukri', { location: 'Pune' }),
+    'https://www.naukri.com/jobs-in-pune?l=Pune',
+  );
+
+  assert.equal(
+    buildDiscoveryFeedUrl('naukri', {
+      ledger: {
+        discovery: { naukri: { query: 'Staff SDET', location: 'Hyderabad' } },
+        candidate_facts: { target_role: 'QA Engineer', city: 'Pune' },
+      },
+    }),
+    'https://www.naukri.com/staff-sdet-jobs-in-hyderabad?k=Staff%20SDET&l=Hyderabad',
+  );
+
+  assert.equal(
+    buildDiscoveryFeedUrl('naukri', {
+      ledger: { candidate_facts: { target_role: 'QA Engineer', city: 'Pune' } },
+    }),
+    'https://www.naukri.com/qa-engineer-jobs-in-pune?k=QA%20Engineer&l=Pune',
+  );
+
+  assert.equal(
+    buildDiscoveryFeedUrl('naukri'),
+    'https://www.naukri.com/jobs-in-india',
+  );
+
+  assert.equal(
+    buildDiscoveryFeedUrl('hirist', {
+      ledger: { discovery: { hirist: { feed_url: 'https://www.hirist.com/custom-feed' } } },
+    }),
+    'https://www.hirist.com/custom-feed',
+  );
+
+  assert.equal(buildDiscoveryFeedUrl('hirist'), 'https://www.hirist.com/jobfeed');
+  assert.equal(buildDiscoveryFeedUrl('cutshort'), 'https://cutshort.io/profile/all-jobs');
+  assert.equal(buildDiscoveryFeedUrl('instahyre'), 'https://www.instahyre.com/candidate/opportunities/');
 });

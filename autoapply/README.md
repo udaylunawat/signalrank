@@ -15,8 +15,8 @@ copied historical documents describe earlier environments and may be stale.
   - **Naukri (`naukri.mjs`)**: Resilient `#apply-button` click handling, `.textArea` `contenteditable` + `<label>` checkbox/radio resolution, `<span id="already-applied">` / `.already-applied` badge confirmation, OpenRouter schema-only fact mapping (`generic_autofill.mjs`), and live chatbot `handover_required` → `op: "answer"` pause/resume with Antigravity / Codex.
   - **Cutshort (`cutshort.mjs`)**: `/profile/all-jobs` multi-screen verification modal (custom React checkbox detection, inline resume upload waiting, verified `achievements` fill), Direct Apply Dialog (`Send`), and confirmation reconciliation.
   - **Instahyre (`instahyre.mjs`)**: Deferred whenever mobile OTP login verification is required (no OTP/CAPTCHA bypass).
-- **Guardrails & Benchmark**: Single-executor file-locked ledger + reconciled retry guard + SHA-256 shared-profile resume upload caching (`autoapply/pilot_guard.mjs`, skipping redundant re-uploads when `uploaded_resume_sha256` & account match unless `forceResumeUpload: true`) and per-portal timing aggregator (`scripts/benchmark_summary.mjs`).
-- **Verification**: `npm test` (`101/101` passed) and `python3 -m unittest discover -s tests -v` (`24/24` passed).
+- **Guardrails, CLI & Benchmark**: Single-executor file-locked ledger + reconciled retry guard + SHA-256 shared-profile resume upload caching (`autoapply/pilot_guard.mjs`, skipping redundant re-uploads when `uploaded_resume_sha256` & account match unless `forceResumeUpload: true`), candidate-agnostic pilot runner (`scripts/playwright_pilot.mjs`), atomic ledger CLI (`scripts/pilot_ledger.mjs` for `status`, `advance-batch`, and `reconcile`), parameterized portal discovery (`buildDiscoveryFeedUrl`), and deterministic per-portal timing aggregator (`scripts/benchmark_summary.mjs --dir <pilot-dir>`).
+- **Verification**: `npm test` (`123/123` passed) and `python3 -m unittest discover -s tests -v` (`24/24` passed).
 
 ## What changed
 

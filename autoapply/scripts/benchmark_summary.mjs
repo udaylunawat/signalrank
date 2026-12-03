@@ -1,14 +1,42 @@
 #!/usr/bin/env node
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '..');
-const DEFAULT_PILOT_DIR = resolve(REPO_ROOT, 'private', 'pilot-2026-12-03');
 
-function parseArgs(argv) {
-  let dir = DEFAULT_PILOT_DIR;
+function cmpStr(a, b) {
+  const sa = String(a ?? '');
+  const sb = String(b ?? '');
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+/**
+ * Resolve the pilot directory from CLI arg, AUTOAPPLY_PILOT_DIR, or latest private/<pilot>/pilot-ledger.json.
+ */
+export function resolvePilotDir(argvDir, { env = process.env, repoRoot = REPO_ROOT } = {}) {
+  if (typeof argvDir === 'string' && argvDir.trim().length > 0) {
+    return resolve(argvDir);
+  }
+  if (typeof env?.AUTOAPPLY_PILOT_DIR === 'string' && env.AUTOAPPLY_PILOT_DIR.trim().length > 0) {
+    return resolve(env.AUTOAPPLY_PILOT_DIR.trim());
+  }
+  const privateDir = resolve(repoRoot, 'private');
+  if (existsSync(privateDir)) {
+    const candidates = readdirSync(privateDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && existsSync(resolve(privateDir, entry.name, 'pilot-ledger.json')))
+      .map((entry) => entry.name)
+      .sort(cmpStr);
+    if (candidates.length > 0) {
+      return resolve(privateDir, candidates[candidates.length - 1]);
+    }
+  }
+  throw new Error('No pilot directory found. Pass --dir <path>, set AUTOAPPLY_PILOT_DIR, or ensure private/<pilot>/pilot-ledger.json exists.');
+}
+
+export function parseArgs(argv) {
+  let dir = null;
   let format = 'both';
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -168,13 +196,18 @@ function summarizeRows(rows) {
   return { count: rows.length, totals, averages };
 }
 
-function buildSummary(dir) {
+export function buildSummary(dir) {
   const ledgerPath = resolve(dir, 'pilot-ledger.json');
   if (!existsSync(ledgerPath)) {
     throw new Error(`Missing pilot-ledger.json at ${ledgerPath}`);
   }
   const ledger = readJson(ledgerPath);
-  const attempts = Array.isArray(ledger.playwright_attempts) ? ledger.playwright_attempts : [];
+  const attempts = Array.isArray(ledger.playwright_attempts) ? [...ledger.playwright_attempts] : [];
+  attempts.sort((a, b) => (
+    cmpStr(a?.created_at, b?.created_at)
+    || cmpStr(a?.key, b?.key)
+    || cmpStr(a?.id, b?.id)
+  ));
   const reconciliations = loadMatchingFiles(dir, (f) => f.endsWith('-reconciliation.json'));
   const evidenceFiles = loadMatchingFiles(dir, (f) => f.endsWith('-evidence.json'));
   const benchmarks = loadMatchingFiles(dir, (f) => f.startsWith('benchmark-') && f.endsWith('.json'));
@@ -215,8 +248,8 @@ function buildSummary(dir) {
     byPortal[row.site].push(row);
   }
   const portalSummary = {};
-  for (const [site, rows] of Object.entries(byPortal)) {
-    portalSummary[site] = summarizeRows(rows);
+  for (const site of Object.keys(byPortal).sort(cmpStr)) {
+    portalSummary[site] = summarizeRows(byPortal[site]);
   }
 
   return {
@@ -236,7 +269,7 @@ function fmtNum(val) {
   return typeof val === 'number' && Number.isFinite(val) ? String(val) : 'n/a';
 }
 
-function renderMarkdown(summary) {
+export function renderMarkdown(summary) {
   const lines = [];
   lines.push('### Confirmed Submission Benchmarks');
   lines.push('');
@@ -271,7 +304,8 @@ function renderMarkdown(summary) {
 
 function main() {
   const { dir, format } = parseArgs(process.argv.slice(2));
-  const summary = buildSummary(dir);
+  const pilotDir = resolvePilotDir(dir);
+  const summary = buildSummary(pilotDir);
   if (format === 'json') {
     console.log(JSON.stringify(summary, null, 2));
   } else if (format === 'markdown') {
@@ -283,4 +317,6 @@ function main() {
   }
 }
 
-main();
+if (import.meta.url === pathToFileURL(resolve(process.argv[1] || '')).href) {
+  main();
+}

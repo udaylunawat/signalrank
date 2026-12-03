@@ -35,7 +35,7 @@ npm test
 python3 -m unittest discover -s tests -v
 ```
 
-Expected baseline: `101/101` Node tests passing and `24/24` Python tests passing.
+Expected baseline: `123/123` Node tests passing and `24/24` Python tests passing.
 
 ---
 
@@ -86,20 +86,23 @@ Create/verify accounts and complete **all profile/email/phone/OTP checks manuall
 
 ## 4. Prepare the Private Workspace, Resume PDF, and Ledger
 
-`scripts/nikita_playwright_pilot.mjs` and `scripts/benchmark_summary.mjs` store runtime evidence and ledgers under the gitignored directory `private/pilot-2026-12-03/`.
+`scripts/playwright_pilot.mjs`, `scripts/pilot_ledger.mjs`, and `scripts/benchmark_summary.mjs` are **candidate-agnostic**: point them at any gitignored pilot directory (for example `private/my-pilot/`) using `--pilot-dir` / `--dir` / `--ledger` or environment variables (`AUTOAPPLY_PILOT_DIR`, `AUTOAPPLY_LEDGER_PATH`, `AUTOAPPLY_PROFILE_DIR`).
 
 ### 4.1 Create Directory & Compute Resume SHA-256
 
 ```bash
-mkdir -p private/pilot-2026-12-03/resumes
-chmod 700 private private/pilot-2026-12-03
-cp /absolute/path/to/your-reviewed-resume.pdf private/pilot-2026-12-03/resumes/resume.pdf
-shasum -a 256 private/pilot-2026-12-03/resumes/resume.pdf
+export AUTOAPPLY_PILOT_DIR="private/my-pilot"
+export AUTOAPPLY_LEDGER_PATH="$AUTOAPPLY_PILOT_DIR/pilot-ledger.json"
+
+mkdir -p "$AUTOAPPLY_PILOT_DIR/resumes"
+chmod 700 private "$AUTOAPPLY_PILOT_DIR"
+cp /absolute/path/to/your-reviewed-resume.pdf "$AUTOAPPLY_PILOT_DIR/resumes/resume.pdf"
+shasum -a 256 "$AUTOAPPLY_PILOT_DIR/resumes/resume.pdf"
 ```
 
 Save the 64-character hex digest for `resumeSha256` in your commands and ledger.
 
-### 4.2 Create `private/pilot-2026-12-03/pilot-ledger.json`
+### 4.2 Create `$AUTOAPPLY_PILOT_DIR/pilot-ledger.json`
 
 Use only **truthful, user-confirmed facts** (unknown facts intentionally block submissions). Below is a complete **synthetic** starter template:
 
@@ -179,17 +182,20 @@ Use only **truthful, user-confirmed facts** (unknown facts intentionally block s
 ```
 
 > [!WARNING]
-> **Ledger Batch & Retry Guard (`autoapply/pilot_guard.mjs`)**
+> **Ledger Batch & Retry Guard (`autoapply/pilot_guard.mjs` + `scripts/pilot_ledger.mjs`)**
 > - Every `run` attempt validates `command.batchId === ledger.playwright_batch.id` and enforces per-site batch `limits` (1 attempt per site per batch ID in the template above).
-> - Never rerun a posting key directly after an `unconfirmed` attempt. Always inspect the live job page first and append a reconciliation entry before retrying:
->   ```json
->   {
->     "attempt_id": "<unconfirmed-attempt-uuid>",
->     "key": "naukri:000000000000",
->     "status_observed": "not_applied_observed",
->     "reconciled_at": "2026-12-03T18:00:00.000Z",
->     "evidence_path": "/abs/path/to/reconciliation.json"
->   }
+> - Never hand-edit `pilot-ledger.json` while a runner is active. Use the locked atomic CLI `scripts/pilot_ledger.mjs` to inspect status, rotate batches, or record reconciliations:
+>   ```bash
+>   # Inspect current batch, per-site counts, and blocked/reconciled summary
+>   node scripts/pilot_ledger.mjs status --ledger "$AUTOAPPLY_LEDGER_PATH"
+>
+>   # Reconcile an unconfirmed attempt after inspecting the live posting page
+>   node scripts/pilot_ledger.mjs reconcile \
+>     --ledger "$AUTOAPPLY_LEDGER_PATH" \
+>     --attempt-id "<unconfirmed-attempt-uuid>" \
+>     --key "naukri:000000000000" \
+>     --status-observed not_applied_observed \
+>     --evidence-path /abs/path/to/reconciliation.json
 >   ```
 
 ---
@@ -209,8 +215,9 @@ This reuses the live Chrome session where you manually signed into Hirist, Naukr
    Enable remote debugging on loopback port `9222`.
 2. Start the persistent JSON-lines pilot daemon:
    ```bash
-   node scripts/nikita_playwright_pilot.mjs --attach-existing
+   node scripts/playwright_pilot.mjs --pilot-dir "$AUTOAPPLY_PILOT_DIR" --attach-existing
    ```
+   *(Optional flags: `--ledger <path>`, `--cdp-url <ws-url>`, `--allowed-hosts <csv>`.)*
 3. Chrome will show a one-time **"Allow remote debugging?"** dialog — click **Allow**.
 4. Wait for the stdout handshake line:
    ```json
@@ -222,10 +229,12 @@ This reuses the live Chrome session where you manually signed into Hirist, Naukr
 If you prefer a dedicated sandboxed profile instead of attaching to Chrome:
 
 ```bash
-node scripts/nikita_playwright_pilot.mjs
+node scripts/playwright_pilot.mjs \
+  --pilot-dir "$AUTOAPPLY_PILOT_DIR" \
+  --profile-dir private/my-playwright-profile
 ```
 
-This creates `private/nikita-playwright-profile/`, opens `cutshort.io`, `hirist.com`, and `naukri.com`, and emits `{"status":"manual_login_ready",...}`. Log in manually on each tab before sending apply commands.
+This creates `private/my-playwright-profile/`, opens `cutshort.io`, `hirist.com`, and `naukri.com`, and emits `{"status":"manual_login_ready",...}`. Log in manually on each tab before sending apply commands.
 
 ---
 
@@ -240,10 +249,10 @@ Keep one process running and feed single-line JSON commands on `stdin` (or pipe/
 
 ### 6.2 Discover & Inspect Candidate Jobs
 
-Discover unapplied jobs from a portal feed (or custom `searchUrl`):
+Discover unapplied jobs from a portal feed — either with default feeds, custom `query`/`location` (for Naukri), or an explicit `searchUrl`:
 ```json
 {"op":"discover","site":"hirist","limit":5}
-{"op":"discover","site":"naukri","limit":5}
+{"op":"discover","site":"naukri","query":"backend engineer","location":"bengaluru","limit":5}
 {"op":"discover","site":"cutshort","limit":5}
 ```
 
@@ -257,7 +266,7 @@ Inspect a specific posting's live heading (`h1`) and visible action buttons with
 Always preflight first when validating a new session or posting. This checks profile identity matching and target heading (`expectedTitle`) without claiming a ledger attempt or clicking Apply:
 
 ```json
-{"op":"run","site":"hirist","execute":false,"batchId":"pilot-batch-001","jobUrl":"https://www.hirist.com/j/example-role-0000000","expectedTitle":"Example QA Automation Lead","resumePath":"/abs/path/to/autoapply/private/pilot-2026-12-03/resumes/resume.pdf","resumeSha256":"<64-char-sha256>"}
+{"op":"run","site":"hirist","execute":false,"batchId":"pilot-batch-001","jobUrl":"https://www.hirist.com/j/example-role-0000000","expectedTitle":"Example QA Automation Lead","resumePath":"/abs/path/to/autoapply/private/my-pilot/resumes/resume.pdf","resumeSha256":"<64-char-sha256>"}
 ```
 
 Expected response: `{"status":"ready",...}`.
@@ -266,18 +275,18 @@ Expected response: `{"status":"ready",...}`.
 
 **Hirist:**
 ```json
-{"op":"run","site":"hirist","execute":true,"batchId":"pilot-batch-001","jobUrl":"https://www.hirist.com/j/example-role-0000000","expectedTitle":"Example QA Automation Lead","resumePath":"/abs/path/to/autoapply/private/pilot-2026-12-03/resumes/resume.pdf","resumeSha256":"<64-char-sha256>"}
+{"op":"run","site":"hirist","execute":true,"batchId":"pilot-batch-001","jobUrl":"https://www.hirist.com/j/example-role-0000000","expectedTitle":"Example QA Automation Lead","resumePath":"/abs/path/to/autoapply/private/my-pilot/resumes/resume.pdf","resumeSha256":"<64-char-sha256>"}
 ```
 
 **Naukri** (with deterministic chatbot + OpenRouter schema fallback + Antigravity/Codex handover):
 ```json
-{"op":"run","site":"naukri","execute":true,"batchId":"pilot-batch-001","jobUrl":"https://www.naukri.com/job-listings-example-000000000000","expectedTitle":"Example SDET","resumePath":"/abs/path/to/autoapply/private/pilot-2026-12-03/resumes/resume.pdf","resumeSha256":"<64-char-sha256>","handoverTimeoutMs":90000}
+{"op":"run","site":"naukri","execute":true,"batchId":"pilot-batch-001","jobUrl":"https://www.naukri.com/job-listings-example-000000000000","expectedTitle":"Example SDET","resumePath":"/abs/path/to/autoapply/private/my-pilot/resumes/resume.pdf","resumeSha256":"<64-char-sha256>","handoverTimeoutMs":90000}
 ```
 *(Add `"allowMixedProfile": true` only if you explicitly intend to test using a different logged-in Naukri profile name than `ledger.candidate`.)*
 
 **Cutshort** (once onboarding modal is saved once, `"skipDashboardResumeUpload": true` skips redundant dashboard re-uploads and submits directly through the `"You are applying for ..."` `Send` dialog):
 ```json
-{"op":"run","site":"cutshort","execute":true,"batchId":"pilot-batch-001","jobUrl":"https://cutshort.io/job/Example-SDET-00000000","expectedTitle":"Example SDET","resumePath":"/abs/path/to/autoapply/private/pilot-2026-12-03/resumes/resume.pdf","resumeSha256":"<64-char-sha256>","allowIncompleteOnboarding":true,"skipDashboardResumeUpload":true,"handoverTimeoutMs":90000}
+{"op":"run","site":"cutshort","execute":true,"batchId":"pilot-batch-001","jobUrl":"https://cutshort.io/job/Example-SDET-00000000","expectedTitle":"Example SDET","resumePath":"/abs/path/to/autoapply/private/my-pilot/resumes/resume.pdf","resumeSha256":"<64-char-sha256>","allowIncompleteOnboarding":true,"skipDashboardResumeUpload":true,"handoverTimeoutMs":90000}
 ```
 
 #### Shared-Profile Resume Caching (Naukri, Hirist, Cutshort)
@@ -291,26 +300,35 @@ Expected response: `{"status":"ready",...}`.
 When a Naukri chatbot asks an unfamiliar question that neither deterministic facts nor schema mapping can answer, the daemon pauses and prints:
 
 ```json
-{"status":"handover_required","token":"1796318214191-979bc6","site":"naukri","attemptId":"<uuid>","posting_id":"000000000000","jobUrl":"...","round":6,"questionText":"Resigned ?, Last working Day","controlType":"text","options":[]}
+{"status":"handover_required","token":"550e8400-e29b-41d4-a716-446655440000","site":"naukri","attemptId":"<uuid>","posting_id":"000000000000","jobUrl":"...","round":6,"questionText":"Resigned ?, Last working Day","controlType":"text","options":[]}
 ```
 
 Reply on `stdin` before `handoverTimeoutMs` expires:
 
 ```json
-{"op":"answer","token":"1796318214191-979bc6","values":["Yes, on notice period (60 days)"],"source":"antigravity_handover"}
+{"op":"answer","token":"550e8400-e29b-41d4-a716-446655440000","values":["Yes, on notice period (60 days)"],"source":"antigravity_handover"}
 ```
 
 To cancel safely instead of guessing:
 
 ```json
-{"op":"answer","token":"1796318214191-979bc6","abort":true,"reason":"requires_manual_user_input"}
+{"op":"answer","token":"550e8400-e29b-41d4-a716-446655440000","abort":true,"reason":"requires_manual_user_input"}
 ```
 
 ### 6.6 Rotating Batches & Closing Cleanly
 
-To authorize another round after a batch's per-site limits are consumed:
-1. Move the current `playwright_batch` object into `playwright_batch_history`.
-2. Update `playwright_batch.id` (e.g. `"pilot-batch-002"`) and set the new `"batchId"` in subsequent `op: "run"` commands.
+To authorize another round after a batch's per-site limits are consumed, use `scripts/pilot_ledger.mjs advance-batch` (which atomically archives the previous batch into `playwright_batch_history` under the ledger lock):
+
+```bash
+node scripts/pilot_ledger.mjs advance-batch \
+  --ledger "$AUTOAPPLY_LEDGER_PATH" \
+  --id pilot-batch-002 \
+  --limits cutshort=1,hirist=1,naukri=1 \
+  --deferred instahyre \
+  --authorization "Explicit batch 002: up to 1 verified submission per active portal."
+```
+
+Then pass `"batchId":"pilot-batch-002"` in subsequent `op: "run"` commands.
 
 Close the daemon gracefully when done:
 ```json
@@ -324,17 +342,17 @@ Close the daemon gracefully when done:
 ### Aggregate Benchmarks Across Confirmed Runs
 
 ```bash
-node scripts/benchmark_summary.mjs
+node scripts/benchmark_summary.mjs --dir "$AUTOAPPLY_PILOT_DIR"
 # Options:
-node scripts/benchmark_summary.mjs --dir private/pilot-2026-12-03 --markdown-only
-node scripts/benchmark_summary.mjs --json-only
+node scripts/benchmark_summary.mjs --dir "$AUTOAPPLY_PILOT_DIR" --markdown-only
+node scripts/benchmark_summary.mjs --dir "$AUTOAPPLY_PILOT_DIR" --json-only
 ```
 
-Evidence JSONs, HTML snapshots, full-page screenshots, and per-run timing files (`benchmark-<site>-<ts>.json`) are written with `0600` permissions inside `private/pilot-2026-12-03/`.
+Evidence JSONs, HTML snapshots, full-page screenshots, and per-run timing files (`benchmark-<site>-<seq>-<batchId>-<ts>.json`) are written with `0600` permissions inside `$AUTOAPPLY_PILOT_DIR/`.
 
 ### Common Blocks & Expected Behavior
-- **`Batch limit reached for <site>`**: Expected guardrail — rotate `playwright_batch.id` in `pilot-ledger.json` only when authorized for the next round.
-- **`unconfirmed` attempt blocks retry**: Inspect the live job URL first. If not applied, record a `status_observed: "not_applied_observed"` entry in `ledger.reconciliations`; if already applied, record `"submitted_observed"` so `benchmark_summary.mjs` counts it without re-submitting.
+- **`Batch limit reached for <site>`**: Expected guardrail — rotate `playwright_batch.id` via `node scripts/pilot_ledger.mjs advance-batch ...` only when authorized for the next round.
+- **`unconfirmed` attempt blocks retry**: Inspect the live job URL first. If not applied, record `"not_applied_observed"` via `node scripts/pilot_ledger.mjs reconcile ...`; if already applied, record `"submitted_observed"` so `benchmark_summary.mjs` counts it without re-submitting.
 - **`Hirist job redirected to recruiter screening questionnaire`**: Intentional fail-closed stop; answer `/screening` forms manually if you want to submit that role.
-- **`Cutshort modal remained open` / `HTTP 400` or Cloudflare challenge**: Check `evidence.modal_resume_upload` / `evidence.post_save_responses` and the `cutshort-failure.png` screenshot in `private/pilot-2026-12-03/playwright-pages/`. Resolve any missing confirmed fact or Cloudflare check in Chrome before retrying.
+- **`Cutshort modal remained open` / `HTTP 400` or Cloudflare challenge**: Check `evidence.modal_resume_upload` / `evidence.post_save_responses` and the `cutshort-failure.png` screenshot in `$AUTOAPPLY_PILOT_DIR/playwright-pages/`. Resolve any missing confirmed fact or Cloudflare check in Chrome before retrying.
 - **Port `9222` / CDP connection error**: Confirm Chrome remote debugging is enabled on `127.0.0.1:9222` (`chrome://inspect/#remote-debugging`) and no stale `pilot-ledger.json.lock` exists from a crashed process.

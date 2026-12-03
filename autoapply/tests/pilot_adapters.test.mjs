@@ -8,7 +8,11 @@ import { join } from 'node:path';
 import { chromium } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
-import { run as runCutshort } from '../autoapply/pilot_adapters/cutshort.mjs';
+import {
+  buildCollegeMatcher,
+  formatNoticeEndDate,
+  run as runCutshort,
+} from '../autoapply/pilot_adapters/cutshort.mjs';
 import { run as runHirist } from '../autoapply/pilot_adapters/hirist.mjs';
 import {
   resolveDeterministicFact,
@@ -1591,4 +1595,187 @@ test('hirist and cutshort skip redundant shared-profile uploads when resume SHA-
   assert.equal(c2.status, 'submitted');
   assert.equal(cutshortDashboardUploads, 1);
   assert.equal(JSON.parse(readFileSync(c2.evidencePath, 'utf8')).resume_upload.skipped, true);
+});
+
+test('cutshort deterministic helpers buildCollegeMatcher and formatNoticeEndDate', () => {
+  const matcher = buildCollegeMatcher('IIT Bombay, Mumbai');
+  assert.equal(matcher.query, 'IIT Bombay');
+  assert.equal(matcher.pattern.test('Indian Institute of Technology - IIT Bombay'), true);
+  assert.equal(matcher.pattern.test('Mumbai'), true);
+  assert.equal(matcher.pattern.test('PRPCOE Amravati'), false);
+
+  const parenMatcher = buildCollegeMatcher('NIT-Surat (SVNIT)');
+  assert.equal(parenMatcher.query, 'NIT-Surat (SVNIT)');
+  assert.equal(parenMatcher.pattern.test('SVNIT Campus'), true);
+
+  // Explicit notice_end_date precedence (ledger > candidateFacts > days calculation)
+  const fixedNow = new Date(2026, 0, 1, 12, 0, 0).getTime();
+  assert.equal(
+    formatNoticeEndDate(
+      { notice_end_date: ' 20-02-2026 ', notice_period_days: 30 },
+      { notice_end_date: '10-02-2026', notice_days: 15 },
+      fixedNow,
+    ),
+    '20-02-2026',
+  );
+  assert.equal(
+    formatNoticeEndDate(
+      { notice_period_days: 30 },
+      { notice_end_date: '10-02-2026', notice_days: 15 },
+      fixedNow,
+    ),
+    '10-02-2026',
+  );
+  assert.equal(
+    formatNoticeEndDate({ notice_period_days: 30 }, {}, fixedNow),
+    '31-01-2026',
+  );
+  assert.equal(
+    formatNoticeEndDate({}, { notice_days: 10 }, fixedNow),
+    '11-01-2026',
+  );
+  assert.equal(formatNoticeEndDate({}, {}, fixedNow), null);
+});
+
+test('cutshort adapter selects arbitrary college and toggles hash-free custom checkbox without double-toggling', async t => {
+  const browser = await chromium.launch(browserOptions({ headless: true }));
+  t.after(() => browser.close());
+
+  let submittedCollege = '';
+  let declaredOnSubmit = false;
+  let toggleCount = 0;
+
+  const attachRoute = await startLoopbackFixture(t, url => {
+    if (url.pathname === '/profile/candidate-settings/profile') {
+      return {
+        body: '<input name="fullName" value="Asha Test" /><p>Connected Google as (asha.test@example.invalid)</p>',
+      };
+    }
+    if (url.pathname === '/profile/candidate-dashboard') {
+      return {
+        body: '<p>Asha Test</p><h2>Conversations with companies</h2><button data-intercom-target="tc-resume-button">resume_existing.pdf</button>',
+      };
+    }
+    if (url.pathname === '/record-submit') {
+      submittedCollege = url.searchParams.get('college') ?? '';
+      declaredOnSubmit = url.searchParams.get('declared') === 'true';
+      toggleCount = Number(url.searchParams.get('toggles') ?? 0);
+      return { body: 'ok' };
+    }
+    if (url.pathname === '/job/Cutshort-HashFree-cs9999') {
+      return {
+        body: `<h1>Cutshort HashFree</h1>
+          <button id="applyBtn">Apply to this job</button>
+          <script>
+            document.getElementById('applyBtn').addEventListener('click', () => {
+              location.href = 'https://cutshort.io/profile/matches/123?view=survey';
+            });
+          </script>`,
+      };
+    }
+    if (url.pathname === '/profile/matches/123') {
+      return {
+        body: `<style>
+            .cls-box-off { width: 16px; height: 16px; border: 1px solid #333; background: transparent; }
+            .cls-box-off svg { opacity: 0; }
+            .cls-box-on { width: 16px; height: 16px; border: 1px solid #16a34a; background: #16a34a; }
+            .cls-box-on svg { opacity: 1; }
+          </style>
+          <h2>Step 2: Complete your talent card</h2>
+          <input name="currentSalary" value="12" />
+          <input name="desiredSalary" value="18" />
+          <input name="linkedinProfileLink" value="https://linkedin.com/in/asha-test" />
+          <input placeholder="dd-mm-yyyy" value="15-05-2026" />
+          <input id="collegeInp" placeholder="Search your institute" value="" />
+          <div id="collegeOpts" style="display:none">
+            <button type="button" id="optOther">Delhi Technological University</button>
+            <button type="button" id="optIitb">IIT Bombay - Powai, Mumbai</button>
+          </div>
+          <label id="declLabel" tabindex="0">
+            <div id="declBox" class="cls-box-off">
+              <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 6l3 3 5-5" /></svg>
+            </div>
+            <div>I hereby declare that the information furnished is true and correct.</div>
+          </label>
+          <button id="saveContinue" type="button">Save and continue</button>
+          <div id="status"></div>
+          <script>
+            let declared = false;
+            const collegeInp = document.getElementById('collegeInp');
+            const collegeOpts = document.getElementById('collegeOpts');
+            collegeInp.addEventListener('input', () => {
+              if (collegeInp.value.trim().length > 0) {
+                collegeOpts.style.display = 'block';
+              }
+            });
+            document.getElementById('optIitb').addEventListener('click', () => {
+              collegeInp.value = 'IIT Bombay - Powai, Mumbai';
+              collegeOpts.style.display = 'none';
+            });
+            const declBox = document.getElementById('declBox');
+            document.getElementById('declLabel').addEventListener('click', () => {
+              declared = !declared;
+              window.__toggleCount = (window.__toggleCount || 0) + 1;
+              declBox.className = declared ? 'cls-box-on' : 'cls-box-off';
+            });
+            document.getElementById('saveContinue').addEventListener('click', () => {
+              fetch('/record-submit?college=' + encodeURIComponent(collegeInp.value) + '&declared=' + declared + '&toggles=' + (window.__toggleCount || 0));
+              if (!declared || !collegeInp.value) return;
+              document.getElementById('status').textContent = 'Application submitted successfully';
+              history.pushState({}, '', '/job/Cutshort-HashFree-cs9999');
+            });
+          </script>`,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await browser.newContext();
+  t.after(() => ctx.close());
+  await attachRoute(ctx, ['cutshort.io', 'www.cutshort.io']);
+
+  const envBlocked = makeFixtureEnv(t, {
+    sites: {
+      cutshort: {
+        pending: [],
+        notice_period_days: 30,
+        college: 'IIT Bombay, Mumbai',
+      },
+    },
+  });
+  await assert.rejects(() => runCutshort({
+    context: ctx, ledgerPath: envBlocked.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'cutshort', execute: true, batchId: envBlocked.batchId,
+      skipDashboardResumeUpload: true,
+      jobUrl: 'https://cutshort.io/job/Cutshort-HashFree-cs9999',
+      expectedTitle: 'Cutshort HashFree',
+      resumePath: envBlocked.resumePath, resumeSha256: envBlocked.resumeSha256,
+    },
+  }), /profile_accuracy_user_confirmed/);
+
+  const envOk = makeFixtureEnv(t, {
+    sites: {
+      cutshort: {
+        pending: [],
+        notice_period_days: 30,
+        college: 'IIT Bombay, Mumbai',
+        profile_accuracy_user_confirmed: true,
+      },
+    },
+  });
+  const res = await runCutshort({
+    context: ctx, ledgerPath: envOk.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'cutshort', execute: true, batchId: envOk.batchId,
+      skipDashboardResumeUpload: true,
+      jobUrl: 'https://cutshort.io/job/Cutshort-HashFree-cs9999',
+      expectedTitle: 'Cutshort HashFree',
+      resumePath: envOk.resumePath, resumeSha256: envOk.resumeSha256,
+    },
+  });
+  assert.equal(res.status, 'submitted');
+  assert.equal(submittedCollege, 'IIT Bombay - Powai, Mumbai');
+  assert.equal(declaredOnSubmit, true);
+  assert.equal(toggleCount, 1);
 });

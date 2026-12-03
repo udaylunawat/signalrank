@@ -14,7 +14,7 @@ export const discoveryConfigs = {
     linkSelector: 'a[href*="/job/"]',
   },
   naukri: {
-    feedUrl: 'https://www.naukri.com/sdet-jobs-in-pune?k=sdet&l=pune',
+    feedUrl: 'https://www.naukri.com/jobs-in-india',
     linkSelector: 'a[href*="/job-listings-"]',
   },
   instahyre: {
@@ -30,10 +30,43 @@ const adapters = {
   instahyre: () => import('./pilot_adapters/instahyre.mjs'),
 };
 
-function seenKeysFromLedger(ledgerPath) {
+function slugify(value) {
+  return String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+/**
+ * Resolve the discovery feed URL for a portal from explicit overrides, ledger config, or neutral defaults.
+ */
+export function buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger } = {}) {
+  const config = discoveryConfigs[site];
+  if (!config) throw Error(`Unsupported discovery site: ${site}`);
+  if (typeof searchUrl === 'string' && searchUrl.trim().length > 0) {
+    return searchUrl;
+  }
+
+  if (site === 'naukri') {
+    const q = String(query ?? ledger?.discovery?.naukri?.query ?? ledger?.candidate_facts?.target_role ?? '').trim();
+    const loc = String(location ?? ledger?.discovery?.naukri?.location ?? ledger?.candidate_facts?.city ?? '').trim();
+    const qSlug = slugify(q);
+    const locSlug = slugify(loc);
+    if (q && loc && qSlug && locSlug) {
+      return `https://www.naukri.com/${qSlug}-jobs-in-${locSlug}?k=${encodeURIComponent(q)}&l=${encodeURIComponent(loc)}`;
+    }
+    if (q && qSlug) {
+      return `https://www.naukri.com/${qSlug}-jobs?k=${encodeURIComponent(q)}`;
+    }
+    if (loc && locSlug) {
+      return `https://www.naukri.com/jobs-in-${locSlug}?l=${encodeURIComponent(loc)}`;
+    }
+    return ledger?.discovery?.naukri?.feed_url || config.feedUrl;
+  }
+
+  return ledger?.discovery?.[site]?.feed_url || config.feedUrl;
+}
+
+function seenKeysFromLedger(ledger) {
   const seen = new Set();
-  if (!ledgerPath) return seen;
-  const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  if (!ledger) return seen;
   for (const attempt of ledger.playwright_attempts ?? []) {
     if (attempt?.key) seen.add(attempt.key);
   }
@@ -49,6 +82,8 @@ export async function discoverPortalJobs({
   context,
   site,
   searchUrl,
+  query,
+  location,
   ledgerPath,
   limit = 3,
   nativeOnly = true,
@@ -58,11 +93,12 @@ export async function discoverPortalJobs({
   if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
     throw Error('Discovery limit must be between 1 and 10');
   }
-  const seen = seenKeysFromLedger(ledgerPath);
+  const ledger = ledgerPath ? JSON.parse(readFileSync(ledgerPath, 'utf8')) : null;
+  const seen = seenKeysFromLedger(ledger);
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   try {
-    const feed = searchUrl ?? config.feedUrl;
+    const feed = buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger });
     await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.locator(config.linkSelector).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
     const rawHrefs = await page.locator(config.linkSelector).evaluateAll(
