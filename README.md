@@ -10,6 +10,7 @@ The **AutoApply 2027** Playwright CDP automation system lives at the repository 
 
 - Branch: [`feat/autoapply-2027`](https://github.com/udaylunawat/signalrank/tree/feat/autoapply-2027)
 - Workspace directory: [`autoapply/` on `feat/autoapply-2027`](https://github.com/udaylunawat/signalrank/tree/feat/autoapply-2027/autoapply)
+- Setup, Signup, Login & Usage Guide: [`autoapply/SETUP_GUIDE.md`](https://github.com/udaylunawat/signalrank/blob/feat/autoapply-2027/autoapply/SETUP_GUIDE.md)
 - Scope: Guarded Chromium CDP application automation for **Hirist**, **Naukri** (multi-round chatbot deterministic resolution, OpenRouter schema-only fallback, and live Antigravity / Codex `handover_required` → `op: "answer"` pause/resume), and **Cutshort** (multi-screen verification modal + Direct Apply Dialog), with **Instahyre** OTP-gated and strict non-bypass of CAPTCHA/Turnstile/OTP checks.
 
 ## Product principles
@@ -192,6 +193,7 @@ Tests use isolated dependencies where appropriate. The backend suite also verifi
 
 ## Project documentation
 
+- [AutoApply 2027 Setup, Signup, Login & Usage Guide](https://github.com/udaylunawat/signalrank/blob/feat/autoapply-2027/autoapply/SETUP_GUIDE.md)
 - [AutoApply 2027 (`autoapply/` on `feat/autoapply-2027`)](https://github.com/udaylunawat/signalrank/tree/feat/autoapply-2027/autoapply)
 - [Changelog](CHANGELOG.md)
 - [Recall, relevance, and robustness roadmap](docs/2026-07-15-saas-recall-relevance-roadmap.md)
