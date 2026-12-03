@@ -97,9 +97,79 @@ announce({ status: attachExisting ? 'existing_session_connected' : 'manual_login
   instahyre: 'deferred' });
 
 const input = createInterface({ input: process.stdin, terminal: false });
-for await (const line of input) {
+const commandQueue = [];
+let queueWake = null;
+let handoverResolver = null;
+let inputClosed = false;
+
+input.on('line', line => {
+  if (!line.trim()) return;
+  let parsed;
   try {
-    const command = JSON.parse(line);
+    parsed = JSON.parse(line);
+  } catch (error) {
+    announce({ status: 'blocked', error_type: error.name, error_message: String(error.message ?? '').slice(0, 120) });
+    return;
+  }
+  if (parsed?.op === 'answer' && handoverResolver) {
+    const resolveHandover = handoverResolver;
+    handoverResolver = null;
+    resolveHandover(parsed);
+    return;
+  }
+  commandQueue.push(parsed);
+  if (queueWake) {
+    const wake = queueWake;
+    queueWake = null;
+    wake();
+  }
+});
+input.on('close', () => {
+  inputClosed = true;
+  if (handoverResolver) {
+    const resolveHandover = handoverResolver;
+    handoverResolver = null;
+    resolveHandover({ op: 'answer', abort: true, reason: 'stdin_closed' });
+  }
+  if (queueWake) {
+    const wake = queueWake;
+    queueWake = null;
+    wake();
+  }
+});
+
+async function nextCommand() {
+  while (commandQueue.length === 0) {
+    if (inputClosed) return null;
+    await new Promise(resolveWake => { queueWake = resolveWake; });
+  }
+  return commandQueue.shift();
+}
+
+function createHandoverRequester(timeoutMs = 120000) {
+  return async payload => {
+    const token = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    announce({ status: 'handover_required', token, ...payload });
+    return await new Promise(resolveHandover => {
+      const timer = setTimeout(() => {
+        if (handoverResolver === finish) {
+          handoverResolver = null;
+          resolveHandover({ op: 'answer', abort: true, reason: 'handover_timeout' });
+        }
+      }, timeoutMs);
+      function finish(reply) {
+        clearTimeout(timer);
+        resolveHandover(reply);
+      }
+      handoverResolver = finish;
+    });
+  };
+}
+
+for (;;) {
+  const command = await nextCommand();
+  if (!command) break;
+  try {
     const pages = context.pages();
     const page = pages[command.page ?? 0];
     if (command.op === 'status') {
@@ -165,8 +235,11 @@ for await (const line of input) {
       if (!['cutshort', 'hirist', 'naukri', 'instahyre'].includes(command.site)) throw Error('Site not authorized');
       const adapter = await import(`../autoapply/pilot_adapters/${command.site}.mjs?t=${Date.now()}`);
       const benchmark = new PilotBenchmark();
+      const requestHandover = command.handover === false
+        ? undefined
+        : createHandoverRequester(command.handoverTimeoutMs ?? 120000);
       try {
-        announce(await adapter.run({ context, ledgerPath, capture, benchmark, command }));
+        announce(await adapter.run({ context, ledgerPath, capture, benchmark, command, requestHandover }));
       } finally {
         const file = resolve(root, `benchmark-${command.site}-${Date.now()}.json`);
         writeFileSync(file, JSON.stringify(benchmark.report(), null, 2), { mode: 0o600 });

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { canonicalJob } from '../pilot_guard.mjs';
+import { canonicalJob, isAttemptKeyBlocked } from '../pilot_guard.mjs';
 
 export const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
 
@@ -45,8 +45,8 @@ export function validatePilotRun(ledgerPath, site, command) {
       throw Error(`${site} batch is not authorized`);
     }
     const attempts = ledger.playwright_attempts ?? [];
-    if (!Array.isArray(attempts) || attempts.some(item => item.key === job.key ||
-        (item.batch_id === command.batchId && item.site === site))) {
+    if (!Array.isArray(attempts) || isAttemptKeyBlocked(ledger, job.key) ||
+        attempts.some(item => item.batch_id === command.batchId && item.site === site)) {
       throw Error(`${site} application was already attempted or the batch limit was consumed`);
     }
   }

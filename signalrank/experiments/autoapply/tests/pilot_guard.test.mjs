@@ -117,6 +117,19 @@ test('uncertain outcomes cannot be retried or promoted through the update helper
   updatePilotAttempt(f.ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });
   assert.throws(() => claimPilotAttempt(f.ledgerPath, f.opts), /already has an attempt/);
   assert.throws(() => updatePilotAttempt(f.ledgerPath, attempt.id, { status: 'submitted', evidencePath }), /immutable/);
+
+  // Explicit reconciliation of not_applied_observed permits a single new retry in a new batch
+  const recPath = join(f.dir, 'reconciliation.json');
+  writeFileSync(recPath, JSON.stringify({ status_observed: 'not_applied_observed', attempt_id: attempt.id }));
+  const current = JSON.parse(readFileSync(f.ledgerPath, 'utf8'));
+  current.reconciliations = [{
+    attempt_id: attempt.id, key: attempt.key, status_observed: 'not_applied_observed', evidence_path: recPath,
+  }];
+  current.playwright_batch = { id: 'batch-2', limits: { hirist: 1 }, deferred: [] };
+  writeFileSync(f.ledgerPath, JSON.stringify(current));
+  const retried = claimPilotAttempt(f.ledgerPath, { ...f.opts, batchId: 'batch-2' });
+  assert.equal(retried.status, 'submit_intent');
+  assert.notEqual(retried.id, attempt.id);
 });
 
 test('instahyre claim succeeds when explicitly authorized and not deferred', t => {

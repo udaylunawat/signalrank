@@ -76,6 +76,25 @@ function attemptsOf(ledger) {
   return ledger.playwright_attempts;
 }
 
+export function isAttemptKeyBlocked(ledger, key) {
+  const attempts = attemptsOf(ledger);
+  const priorAttempts = attempts.filter(attempt => attempt.key === key);
+  if (priorAttempts.length === 0) return false;
+  const reconciliations = Array.isArray(ledger.reconciliations) ? ledger.reconciliations : [];
+  const canRetryAfterReconciliation = priorAttempts.every(attempt =>
+    attempt.status === 'unconfirmed' &&
+    reconciliations.some(rec =>
+      rec &&
+      rec.attempt_id === attempt.id &&
+      rec.key === key &&
+      rec.status_observed === 'not_applied_observed' &&
+      typeof rec.evidence_path === 'string' &&
+      existsSync(resolve(rec.evidence_path)),
+    ),
+  );
+  return !canRetryAfterReconciliation;
+}
+
 export function claimPilotAttempt(ledgerPath, {
   site, jobUrl, resumePath, resumeSha256, batchId,
 }) {
@@ -97,7 +116,7 @@ export function claimPilotAttempt(ledgerPath, {
     if (!batch || batch.id !== batchId || batch.limits?.[site] !== 1 ||
         batch.deferred?.includes(site)) throw Error('Application batch is not authorized');
     const attempts = attemptsOf(ledger);
-    if (attempts.some(attempt => attempt.key === job.key)) {
+    if (isAttemptKeyBlocked(ledger, job.key)) {
       throw Error('Posting already has an attempt; reconcile before retrying');
     }
     const prior = ledger.sites?.[site];

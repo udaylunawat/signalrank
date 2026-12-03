@@ -379,6 +379,84 @@ test('naukri adapter classifies employer redirect, enforces mixed-profile opt-in
     },
   });
   assert.equal(chatRes.status, 'submitted');
+
+  // Verify Naukri multi-checkbox relocation + interactive handover pause/resume on unknown radio
+  const ctx5 = await browser.newContext();
+  t.after(() => ctx5.close());
+  let handoverConfirmed = false;
+  const handoverPrompts = [];
+  const attachRoute5 = await startLoopbackFixture(t, url => {
+    if (url.pathname === '/mnjuser/profile') {
+      return {
+        body: `<p>Asha Test</p><p>asha.test@example.invalid</p><p>Resume headline</p>
+          <input id="attachCV" type="file" accept=".pdf" />
+          <div id="toast" style="display:none">Resume has been successfully uploaded</div>
+          <script>document.getElementById('attachCV').addEventListener('change', () => { document.getElementById('toast').style.display = 'block'; });</script>`,
+      };
+    }
+    if (url.pathname === '/job-listings-handover-231126006840') {
+      return {
+        body: `<h1>Senior SDET</h1>
+          ${handoverConfirmed ? '<button>Applied</button>' : '<button id="apply">Apply</button>'}
+          <script>
+            document.getElementById('apply')?.addEventListener('click', () => {
+              const box = document.createElement('div');
+              box.className = 'chatbot_Drawer chatbot_right';
+              box.innerHTML = '<ul class="list"><li class="botItem"><div class="botMsg"><span>Which of these locations are you willing to relocate to?</span></div></li></ul>'
+                + '<div class="multicheckboxes-container">'
+                + '<input type="checkbox" id="Bengaluru" class="mcc__checkbox" /><label for="Bengaluru" class="mcc__label">Bengaluru</label>'
+                + '<input type="checkbox" id="Jaipur" class="mcc__checkbox" /><label for="Jaipur" class="mcc__label">Jaipur</label>'
+                + '</div><div id="saveMsg" class="sendMsg" tabindex="0">Save</div>';
+              document.body.appendChild(box);
+              let stage = 0;
+              document.getElementById('saveMsg').addEventListener('click', () => {
+                if (stage === 0 && document.getElementById('Bengaluru').checked && !document.getElementById('Jaipur').checked) {
+                  stage = 1;
+                  box.innerHTML = '<ul class="list"><li class="botItem"><div class="botMsg"><span>Are you comfortable with client site deployment?</span></div></li></ul>'
+                    + '<input type="radio" id="optYes" name="site" /><label for="optYes">Yes</label>'
+                    + '<input type="radio" id="optNo" name="site" /><label for="optNo">No</label>'
+                    + '<div id="saveMsg2" class="sendMsg" tabindex="0">Save</div>';
+                  document.getElementById('saveMsg2').addEventListener('click', () => {
+                    if (document.getElementById('optYes').checked) {
+                      box.innerHTML = '<p>Applied to "Senior SDET"</p>';
+                    }
+                  });
+                }
+              });
+            });
+          </script>`,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+  await attachRoute5(ctx5, ['naukri.com', 'www.naukri.com']);
+  let route5Loads = 0;
+  ctx5.on('response', r => {
+    if (r.url().includes('/job-listings-handover-231126006840')) {
+      route5Loads += 1;
+      if (route5Loads >= 2) handoverConfirmed = true;
+    }
+  });
+  const envHandover = makeFixtureEnv(t);
+  const hLedger = JSON.parse(readFileSync(envHandover.ledgerPath, 'utf8'));
+  hLedger.candidate_facts = { relocation_cities: ['Bengaluru', 'Pune'] };
+  writeFileSync(envHandover.ledgerPath, JSON.stringify(hLedger, null, 2));
+  const handoverRes = await runNaukri({
+    context: ctx5, ledgerPath: envHandover.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: envHandover.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-handover-231126006840',
+      expectedTitle: 'Senior SDET',
+      resumePath: envHandover.resumePath, resumeSha256: envHandover.resumeSha256,
+    },
+    requestHandover: async req => {
+      handoverPrompts.push(req);
+      return { values: ['Yes'], source: 'test_handover' };
+    },
+  });
+  assert.equal(handoverRes.status, 'submitted');
+  assert.equal(handoverPrompts.length, 1);
+  assert.match(handoverPrompts[0].questionText, /client site deployment/i);
 });
 
 test('instahyre adapter blocks on mobile OTP gate, enforces deferred batch, and submits when authorized', async t => {

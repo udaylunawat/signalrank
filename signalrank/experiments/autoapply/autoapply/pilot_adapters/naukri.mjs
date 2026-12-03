@@ -38,6 +38,20 @@ function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function matchSkillYears(questionText, facts = {}) {
+  const q = normalize(questionText).toLowerCase();
+  if (!q || !facts.skill_experience_years) return null;
+  const skillMatch = q.match(/\b(?:years?\s*(?:of\s*)?(?:relevant\s*)?experience\s*(?:do\s*you\s*have\s*)?(?:in|with|on)|experience\s*(?:in|with|on))\s+([a-z0-9.+#/\s-]{2,40})[?.,]?/i);
+  const phrase = skillMatch ? skillMatch[1].trim() : q;
+  const skills = Object.entries(facts.skill_experience_years).sort((a, b) => b[0].length - a[0].length);
+  for (const [skill, years] of skills) {
+    if (new RegExp(`\\b${escapeRegex(skill)}\\b`, 'i').test(phrase)) {
+      return { skill, years: String(years) };
+    }
+  }
+  return null;
+}
+
 export async function resolveDeterministicFact(questionText, facts = {}) {
   const q = normalize(questionText).toLowerCase();
   if (!q) return null;
@@ -48,26 +62,73 @@ export async function resolveDeterministicFact(questionText, facts = {}) {
     return String(facts.expected_ctc_lpa);
   }
   if (/\bnotice\s*period\b|\bhow\s*soon\s*can\s*you\s*join\b|\bserving\s*notice\b/i.test(q)) {
+    if (/\bnegotiable|buyout|buy\s*out|early\b/i.test(q) && facts.notice_negotiable) {
+      return String(facts.notice_negotiable);
+    }
     if (/\bdays\b/i.test(q) && facts.notice_days != null) return String(facts.notice_days);
     if (facts.notice_period_label) return String(facts.notice_period_label);
     if (facts.notice_days != null) return String(facts.notice_days);
   }
-  const skillMatch = q.match(/\b(?:years?\s*(?:of\s*)?(?:relevant\s*)?experience\s*(?:do\s*you\s*have\s*)?(?:in|with|on)|experience\s*(?:in|with|on))\s+([a-z0-9.+#/\s-]{2,40})[?.,]?/i);
-  if (skillMatch && facts.skill_experience_years) {
-    const phrase = skillMatch[1].trim();
-    const skills = Object.entries(facts.skill_experience_years)
-      .sort((a, b) => b[0].length - a[0].length);
-    for (const [skill, years] of skills) {
-      if (new RegExp(`\\b${escapeRegex(skill)}\\b`, 'i').test(phrase)) {
-        return String(years);
-      }
+  if (/\b(?:salary|ctc|compensation)\b.*\bnegotiable\b|\bnegotiable\b.*\b(?:salary|ctc)\b/i.test(q) && facts.ctc_negotiable) {
+    return String(facts.ctc_negotiable);
+  }
+  if (/\b(?:relocat(?:e|ion|ing)?|open to relocate|willing to relocate)\b/i.test(q) && facts.willing_to_relocate) {
+    if (/\b(?:which|cit(?:y|ies)|locations?)\b/i.test(q) && Array.isArray(facts.relocation_cities) && facts.relocation_cities.length) {
+      return facts.relocation_cities.join(', ');
     }
+    return String(facts.willing_to_relocate);
+  }
+  const skillHit = matchSkillYears(q, facts);
+  if (skillHit && /\byears?|exp/i.test(q)) {
+    return skillHit.years;
   }
   if (/\b(?:total|overall|years?\s*of)\s*(?:work\s*|relevant\s*)?experience\b/i.test(q) && facts.experience_years != null) {
     return String(facts.experience_years);
   }
   if (/\b(?:current\s*(?:city|location)|where\s*are\s*you\s*(?:located|based))\b/i.test(q) && facts.city) {
     return String(facts.city);
+  }
+  return null;
+}
+
+function resolveOptionSelection(questionText, optionLabels, facts = {}) {
+  const q = normalize(questionText).toLowerCase();
+  if (!optionLabels.length) return null;
+  const normalizedOptions = optionLabels.map(opt => normalize(opt));
+
+  // Yes / No deterministic resolution for verified candidate attributes
+  if (normalizedOptions.length === 2 &&
+      normalizedOptions.some(o => /^yes$/i.test(o)) &&
+      normalizedOptions.some(o => /^no$/i.test(o))) {
+    const yesOpt = normalizedOptions.find(o => /^yes$/i.test(o));
+    if (/\brelocat(?:e|ion|ing)?|hybrid|work from office|shift|full[- ]?time|background|serving notice|notice.*negotiable|negotiable\b/i.test(q) &&
+        (facts.willing_to_relocate === 'Yes' || facts.notice_negotiable === 'Yes')) {
+      return [yesOpt];
+    }
+    if (matchSkillYears(q, facts)) {
+      return [yesOpt];
+    }
+    return null;
+  }
+
+  // Relocation / work location checkboxes or radios
+  if (/\b(?:relocat(?:e|ion|ing)?|locations?|cit(?:y|ies)|work from|preferred location)\b/i.test(q) &&
+      Array.isArray(facts.relocation_cities) && facts.relocation_cities.length) {
+    const allowed = facts.relocation_cities.map(c => c.toLowerCase());
+    const matched = normalizedOptions.filter(opt => {
+      const low = opt.toLowerCase();
+      return allowed.some(city => low === city || low.includes(city) || city.includes(low));
+    });
+    if (matched.length > 0) return matched;
+  }
+
+  // Notice period options
+  if (/\bnotice\s*period\b|\bhow\s*soon\b/i.test(q)) {
+    const candidates = [facts.notice_period_label, facts.notice_days ? `${facts.notice_days} days` : null].filter(Boolean);
+    for (const c of candidates) {
+      const hit = normalizedOptions.find(o => o.toLowerCase() === String(c).toLowerCase());
+      if (hit) return [hit];
+    }
   }
   return null;
 }
@@ -85,9 +146,76 @@ async function readLatestBotQuestion(drawer) {
   return normalize(await drawer.innerText().catch(() => ''));
 }
 
-async function tryHandleChatbot(page, facts, trace = []) {
-  let previousPrompt = '';
-  for (let round = 0; round < 10; round++) {
+async function inspectDrawerControls(drawer) {
+  return await drawer.evaluate(root => {
+    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+    const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+    const labelFor = el => {
+      if (el.id) {
+        const lbl = root.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (lbl) return norm(lbl.innerText);
+      }
+      const nextLbl = el.nextElementSibling?.tagName === 'LABEL' ? el.nextElementSibling : null;
+      if (nextLbl) return norm(nextLbl.innerText);
+      return norm(el.closest('label')?.innerText || el.value || el.getAttribute('aria-label') || '');
+    };
+    const checkboxes = [...root.querySelectorAll('input[type="checkbox"]')].filter(isVisible).map(el => ({
+      id: el.id || null, label: labelFor(el), checked: Boolean(el.checked),
+    })).filter(x => x.label);
+    const radios = [...root.querySelectorAll('input[type="radio"], [role="radio"]')].filter(isVisible).map(el => ({
+      id: el.id || null, label: labelFor(el), checked: Boolean(el.checked || el.getAttribute('aria-checked') === 'true'),
+    })).filter(x => x.label);
+    const chips = checkboxes.length === 0 && radios.length === 0
+      ? [...root.querySelectorAll('[class*="chipInDrawer"], [class*="ssrc"] li, [class*="optionBtn"], button[class*="option"]')]
+          .filter(isVisible).map(el => norm(el.innerText)).filter(Boolean)
+      : [];
+    const textInputs = [...root.querySelectorAll('input[type="text"], input[type="number"], textarea, [contenteditable="true"]')]
+      .filter(isVisible).map(el => ({
+        tag: el.tagName,
+        placeholder: el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || '',
+        value: el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? norm(el.value) : norm(el.innerText),
+      }));
+    return { checkboxes, radios, chips, textInputs };
+  });
+}
+
+async function resolveWithOpenRouterIfConfigured(questionText, controlType, options, facts, openRouterCfg) {
+  const key = openRouterCfg?.key;
+  if (!key || !facts || typeof facts !== 'object') return null;
+  try {
+    const { mapUnfamiliar } = await import('../generic_autofill.mjs');
+    const schemaFacts = {};
+    for (const [k, v] of Object.entries(facts)) {
+      if (v != null && (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')) {
+        schemaFacts[k] = v;
+      } else if (Array.isArray(v) && v.length) {
+        schemaFacts[k] = v.join(', ');
+      }
+    }
+    const fakeField = {
+      id: 'q0',
+      label: questionText,
+      type: controlType === 'radio' ? 'radio' : 'text',
+      options: options?.length ? options : undefined,
+    };
+    const mapped = await mapUnfamiliar([fakeField], schemaFacts, {
+      key,
+      fetcher: openRouterCfg.fetcher,
+      modelId: openRouterCfg.modelId,
+    });
+    const factId = mapped?.status === 'passed' ? mapped.mapping?.q0 : null;
+    if (factId && Object.hasOwn(schemaFacts, factId)) {
+      return { value: String(schemaFacts[factId]), source: 'openrouter_fact_map', factId };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
+  let previousSignature = '';
+  for (let round = 0; round < 12; round++) {
     if (/\/myapply\/saveApply/i.test(page.url())) {
       trace.push({ round, outcome: 'confirmed_save_apply' });
       return 'confirmed_text';
@@ -120,54 +248,159 @@ async function tryHandleChatbot(page, facts, trace = []) {
     }
 
     const questionText = await readLatestBotQuestion(drawer);
-    const inputs = drawer.locator('input[type="text"]:visible, input[type="number"]:visible, textarea:visible, [contenteditable="true"]:visible');
-    const inputCount = await inputs.count();
-    const radios = drawer.locator('input[type="radio"]:visible');
-    const radioCount = await radios.count();
-    const stepLog = { round, questionText, inputCount, radioCount };
+    const controls = await inspectDrawerControls(drawer);
+    const controlType = controls.checkboxes.length > 0 ? 'checkbox'
+      : controls.radios.length > 0 ? 'radio'
+        : controls.chips.length > 0 ? 'chip'
+          : controls.textInputs.length > 0 ? 'text'
+            : 'none';
+    const optionLabels = controlType === 'checkbox' ? controls.checkboxes.map(c => c.label)
+      : controlType === 'radio' ? controls.radios.map(r => r.label)
+        : controls.chips;
+    const stepLog = {
+      round, questionText, controlType,
+      inputCount: controls.textInputs.length,
+      radioCount: controls.radios.length,
+      checkboxCount: controls.checkboxes.length,
+      options: optionLabels,
+    };
     trace.push(stepLog);
-    if (inputCount === 0 && radioCount === 0) {
+
+    if (controlType === 'none') {
       stepLog.note = 'no_controls_wait';
       await page.waitForTimeout(500);
       continue;
     }
-    if (radioCount > 0) {
-      stepLog.note = 'radio_present';
-      return 'unverified_questionnaire';
-    }
 
-    if (questionText && questionText === previousPrompt) {
+    const signature = `${questionText}::${controlType}::${optionLabels.join('|')}`;
+    if (questionText && signature === previousSignature) {
       stepLog.note = 'prompt_repeated';
       return 'unverified_questionnaire';
     }
 
-    for (let i = 0; i < inputCount; i++) {
-      const inp = inputs.nth(i);
-      const isEditableDiv = await inp.evaluate(el => el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA').catch(() => false);
-      const existing = isEditableDiv
-        ? normalize(await inp.innerText().catch(() => ''))
-        : normalize(await inp.inputValue().catch(() => ''));
-      if (existing) continue;
-      const answer = await resolveDeterministicFact(questionText || drawerText, facts);
-      stepLog.resolvedAnswer = answer ?? null;
-      if (!answer) return 'unverified_questionnaire';
-      if (isEditableDiv) {
-        await inp.click();
-        await inp.pressSequentially(answer, { delay: 10 });
-      } else {
-        await inp.fill(answer);
+    let selectedValues = null;
+    if (controlType === 'text') {
+      const det = await resolveDeterministicFact(questionText || drawerText, facts);
+      if (det) selectedValues = { values: [det], source: 'deterministic' };
+    } else {
+      const matchedOpts = resolveOptionSelection(questionText, optionLabels, facts);
+      if (matchedOpts?.length) selectedValues = { values: matchedOpts, source: 'deterministic_option' };
+    }
+
+    if (!selectedValues && handoverCtx.openRouter?.key) {
+      const orHit = await resolveWithOpenRouterIfConfigured(
+        questionText, controlType, optionLabels, facts, handoverCtx.openRouter,
+      );
+      if (orHit?.value) {
+        selectedValues = { values: [orHit.value], source: orHit.source };
       }
     }
+
+    if (!selectedValues && typeof handoverCtx.requestHandover === 'function') {
+      const reply = await handoverCtx.requestHandover({
+        site: 'naukri',
+        attemptId: handoverCtx.attemptId,
+        posting_id: handoverCtx.postingId,
+        jobUrl: handoverCtx.jobUrl,
+        round,
+        questionText,
+        controlType,
+        options: optionLabels,
+      });
+      if (reply && !reply.abort) {
+        const vals = Array.isArray(reply.values) ? reply.values.map(v => normalize(v)).filter(Boolean)
+          : (reply.value != null && String(reply.value).trim() ? [normalize(reply.value)] : []);
+        if (vals.length > 0) {
+          selectedValues = { values: vals, source: reply.source || 'handover' };
+        }
+      } else {
+        stepLog.note = reply?.reason || 'handover_aborted';
+      }
+    }
+
+    if (!selectedValues) {
+      return 'unverified_questionnaire';
+    }
+    stepLog.resolvedAnswer = selectedValues.values;
+    stepLog.answerSource = selectedValues.source;
+
+    if (controlType === 'checkbox') {
+      for (const wanted of selectedValues.values) {
+        const target = controls.checkboxes.find(c => c.label.toLowerCase() === wanted.toLowerCase()) ||
+          controls.checkboxes.find(c => c.label.toLowerCase().includes(wanted.toLowerCase()));
+        if (!target) {
+          stepLog.note = 'checkbox_option_not_found';
+          return 'unverified_questionnaire';
+        }
+        const cb = target.id
+          ? drawer.locator(`#${target.id.replace(/([^\w-])/g, '\\$1')}`).first()
+          : drawer.getByLabel(target.label, { exact: false }).first();
+        if (!await cb.isChecked().catch(() => false)) {
+          await cb.check({ force: true }).catch(async () => {
+            await drawer.locator(`label:has-text("${target.label}")`).first().click();
+          });
+        }
+      }
+    } else if (controlType === 'radio') {
+      const wanted = selectedValues.values[0];
+      const target = controls.radios.find(r => r.label.toLowerCase() === wanted.toLowerCase()) ||
+        controls.radios.find(r => r.label.toLowerCase().includes(wanted.toLowerCase()));
+      if (!target) {
+        stepLog.note = 'radio_option_not_found';
+        return 'unverified_questionnaire';
+      }
+      const rb = target.id
+        ? drawer.locator(`#${target.id.replace(/([^\w-])/g, '\\$1')}`).first()
+        : drawer.getByLabel(target.label, { exact: false }).first();
+      await rb.check({ force: true }).catch(async () => {
+        await drawer.locator(`label:has-text("${target.label}")`).first().click();
+      });
+    } else if (controlType === 'chip') {
+      const wanted = selectedValues.values[0];
+      const chip = drawer.locator('[class*="chipInDrawer"], [class*="ssrc"] li, [class*="optionBtn"], button[class*="option"]')
+        .filter({ hasText: new RegExp(escapeRegex(wanted), 'i') }).first();
+      if (await chip.count() === 0) return 'unverified_questionnaire';
+      await chip.click();
+    } else if (controlType === 'text') {
+      const answer = selectedValues.values[0];
+      const inputs = drawer.locator('input[type="text"]:visible, input[type="number"]:visible, textarea:visible, [contenteditable="true"]:visible');
+      const count = await inputs.count();
+      for (let i = 0; i < count; i++) {
+        const inp = inputs.nth(i);
+        const isEditableDiv = await inp.evaluate(el => el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA').catch(() => false);
+        const existing = isEditableDiv
+          ? normalize(await inp.innerText().catch(() => ''))
+          : normalize(await inp.inputValue().catch(() => ''));
+        if (existing) continue;
+        if (isEditableDiv) {
+          await inp.click();
+          await inp.pressSequentially(answer, { delay: 12 });
+          await inp.evaluate((el, val) => {
+            if (!el.textContent?.trim()) el.textContent = val;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Enter' }));
+          }, answer).catch(() => null);
+        } else {
+          await inp.fill(answer);
+        }
+      }
+    }
+
     const submitBtn = drawer.locator('button:visible, [role="button"]:visible, .sendMsg:visible')
       .filter({ hasText: /^(?:save|submit|next|send|continue)$/i }).first();
     if (await submitBtn.count() === 0) {
+      if (controlType === 'radio' || controlType === 'chip') {
+        previousSignature = signature;
+        await page.waitForTimeout(1000);
+        continue;
+      }
       stepLog.note = 'no_submit_btn';
       return 'unverified_questionnaire';
     }
     stepLog.submitParentDisabled = await submitBtn.evaluate(el =>
       Boolean(el.disabled || el.classList?.contains('disabled') || el.parentElement?.classList?.contains('disabled'))
     ).catch(() => false);
-    previousPrompt = questionText;
+    previousSignature = signature;
     await submitBtn.click();
     stepLog.clicked = true;
     await page.waitForTimeout(1000);
@@ -188,7 +421,7 @@ async function detectObservedProfile(page) {
   });
 }
 
-export async function run({ context, ledgerPath, capture, benchmark, command }) {
+export async function run({ context, ledgerPath, capture, benchmark, command, requestHandover }) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'naukri', command);
   const resume = reviewedResume(command);
   const page = await context.newPage();
@@ -330,7 +563,17 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       await handle.dispose();
       if (outcome === 'questionnaire_opened') {
         const chatTrace = [];
-        const chatOutcome = await tryHandleChatbot(page, ledger.candidate_facts, chatTrace);
+        const chatOutcome = await tryHandleChatbot(page, ledger.candidate_facts, chatTrace, {
+          attemptId: attempt.id,
+          postingId: job.posting_id,
+          jobUrl: job.url,
+          requestHandover,
+          openRouter: {
+            key: command.openRouterKey ?? process.env.OPENROUTER_API_KEY,
+            fetcher: command.openRouterFetcher,
+            modelId: command.openRouterModelId,
+          },
+        });
         evidence.chatbot_trace = chatTrace;
         if (chatOutcome === 'confirmed_text' || chatOutcome === 'applied_button') {
           outcome = `chatbot_${chatOutcome}`;
