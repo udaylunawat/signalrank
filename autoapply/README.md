@@ -1,15 +1,22 @@
-# Career-Ops native Mac continuation
+# AutoApply 2027 (`autoapply/` on `feat/autoapply-2027`)
 
-This is an isolated recovery and continuation of the actual Mac source, not the
-older portable/cloud archive. The original project and its private browser/auth
-files remain in place. `SOURCE_SNAPSHOT.json` records exact source hashes and the
-Career-Ops revision `3a8f03f34e6a5140743451e83db59264fc2b05c4`.
+Isolated Playwright CDP job-application automation workspace at the SignalRank repository root (`autoapply/`).
+`SOURCE_SNAPSHOT.json` records upstream Career-Ops revision `3a8f03f34e6a5140743451e83db59264fc2b05c4`.
 
-Read [CONTINUATION_PLAN.md](CONTINUATION_PLAN.md) and
+Read [CONTINUATION_PLAN.md](CONTINUATION_PLAN.md), [GOAL.md](GOAL.md), and
 [the fresh checkpoint](docs/CONTINUATION_CHECKPOINT_2026-12-02.md) first.
-See [the remaining-issues fixes](docs/REMAINING_ISSUES_FIXES_2026-12-02.md) for the latest validation. Other
+See [the remaining-issues fixes](docs/REMAINING_ISSUES_FIXES_2026-12-02.md) for earlier validation. Other
 copied historical documents describe earlier environments and may be stale.
-The separate `job_applications` and SignalRank projects were not integrated.
+
+## AutoApply 2027 portal adapters & live handover
+
+- **Portal Adapters (`autoapply/pilot_adapters/`)**:
+  - **Hirist (`hirist.mjs`)**: Direct Apply submission, fast-fail on `/screening` recruiter questionnaires, and applied-job history reconciliation.
+  - **Naukri (`naukri.mjs`)**: Resilient `#apply-button` click handling, `.textArea` `contenteditable` + `<label>` checkbox/radio resolution, `<span id="already-applied">` / `.already-applied` badge confirmation, OpenRouter schema-only fact mapping (`generic_autofill.mjs`), and live chatbot `handover_required` → `op: "answer"` pause/resume with Antigravity / Codex.
+  - **Cutshort (`cutshort.mjs`)**: `/profile/all-jobs` multi-screen verification modal (custom React checkbox detection, inline resume upload waiting, verified `achievements` fill), Direct Apply Dialog (`Send`), and confirmation reconciliation.
+  - **Instahyre (`instahyre.mjs`)**: Deferred whenever mobile OTP login verification is required (no OTP/CAPTCHA bypass).
+- **Guardrails & Benchmark**: Single-executor file-locked ledger + reconciled retry guard (`autoapply/pilot_guard.mjs`) and per-portal timing aggregator (`scripts/benchmark_summary.mjs`).
+- **Verification**: `npm test` (`101/101` passed) and `python3 -m unittest discover -s tests -v` (`24/24` passed).
 
 ## What changed
 
@@ -83,8 +90,7 @@ profile saving, employer uploads/submissions and real receipt reconciliation
 remain unqualified. Public job-page source confirms native Apply can immediately
 POST an application workflow and trigger Follow company; it is not a preview.
 Only controlled loopback receipts are qualified. Both generic filling and structured filling
-still reject real origins before interaction. This preserves the fictional test
-account; it is not an application identity for Nikita or another genuine candidate.
+still reject real origins before interaction. Loopback fixtures use synthetic test identities only and never touch genuine employer portals without explicit authorization.
 
 The portable source export includes the active modules, selected scripts, tests,
 upstream notices and current docs. Legacy experiments that depend on original

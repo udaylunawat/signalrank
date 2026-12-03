@@ -45,7 +45,7 @@ function matchSkillYears(questionText, facts = {}) {
   const phrase = skillMatch ? skillMatch[1].trim() : q;
   const skills = Object.entries(facts.skill_experience_years).sort((a, b) => b[0].length - a[0].length);
   for (const [skill, years] of skills) {
-    if (new RegExp(`\\b${escapeRegex(skill)}\\b`, 'i').test(phrase)) {
+    if (new RegExp(`(?<![a-z0-9])${escapeRegex(skill)}(?![a-z0-9])`, 'i').test(phrase)) {
       return { skill, years: String(years) };
     }
   }
@@ -55,10 +55,13 @@ function matchSkillYears(questionText, facts = {}) {
 export async function resolveDeterministicFact(questionText, facts = {}) {
   const q = normalize(questionText).toLowerCase();
   if (!q) return null;
-  if (/\b(?:current|present|existing)\s*(?:ctc|salary|compensation|package)\b/i.test(q) && facts.current_ctc_lpa != null) {
+  if (/\b(?:salary|ctc|compensation|package)\b.*\bnegotiable\b|\bnegotiable\b.*\b(?:salary|ctc|compensation|package)\b/i.test(q) && facts.ctc_negotiable) {
+    return String(facts.ctc_negotiable);
+  }
+  if ((/\b(?:current|present|existing)\s+(?:\w+\s+){0,2}(?:ctc|salary|compensation|package)\b/i.test(q) || /\bcctc\b/i.test(q)) && facts.current_ctc_lpa != null) {
     return String(facts.current_ctc_lpa);
   }
-  if (/\b(?:expected|desired)\s*(?:ctc|salary|compensation|package)\b/i.test(q) && facts.expected_ctc_lpa != null) {
+  if ((/\b(?:expected|desired)\s+(?:\w+\s+){0,2}(?:ctc|salary|compensation|package)\b/i.test(q) || /\bectc\b/i.test(q)) && facts.expected_ctc_lpa != null) {
     return String(facts.expected_ctc_lpa);
   }
   if (/\bnotice\s*period\b|\bhow\s*soon\s*can\s*you\s*join\b|\bserving\s*notice\b/i.test(q)) {
@@ -68,9 +71,6 @@ export async function resolveDeterministicFact(questionText, facts = {}) {
     if (/\bdays\b/i.test(q) && facts.notice_days != null) return String(facts.notice_days);
     if (facts.notice_period_label) return String(facts.notice_period_label);
     if (facts.notice_days != null) return String(facts.notice_days);
-  }
-  if (/\b(?:salary|ctc|compensation)\b.*\bnegotiable\b|\bnegotiable\b.*\b(?:salary|ctc)\b/i.test(q) && facts.ctc_negotiable) {
-    return String(facts.ctc_negotiable);
   }
   if (/\b(?:relocat(?:e|ion|ing)?|open to relocate|willing to relocate)\b/i.test(q) && facts.willing_to_relocate) {
     if (/\b(?:which|cit(?:y|ies)|locations?)\b/i.test(q) && Array.isArray(facts.relocation_cities) && facts.relocation_cities.length) {
@@ -91,7 +91,19 @@ export async function resolveDeterministicFact(questionText, facts = {}) {
   return null;
 }
 
-function resolveOptionSelection(questionText, optionLabels, facts = {}) {
+const CITY_ALIASES = {
+  bengaluru: ['bengaluru', 'bangalore'],
+  bangalore: ['bengaluru', 'bangalore'],
+  gurugram: ['gurugram', 'gurgaon'],
+  gurgaon: ['gurugram', 'gurgaon'],
+};
+
+function expandCityVariants(city) {
+  const low = normalize(city).toLowerCase();
+  return CITY_ALIASES[low] || [low];
+}
+
+export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
   const q = normalize(questionText).toLowerCase();
   if (!optionLabels.length) return null;
   const normalizedOptions = optionLabels.map(opt => normalize(opt));
@@ -101,8 +113,16 @@ function resolveOptionSelection(questionText, optionLabels, facts = {}) {
       normalizedOptions.some(o => /^yes$/i.test(o)) &&
       normalizedOptions.some(o => /^no$/i.test(o))) {
     const yesOpt = normalizedOptions.find(o => /^yes$/i.test(o));
-    if (/\brelocat(?:e|ion|ing)?|hybrid|work from office|shift|full[- ]?time|background|serving notice|notice.*negotiable|negotiable\b/i.test(q) &&
-        (facts.willing_to_relocate === 'Yes' || facts.notice_negotiable === 'Yes')) {
+    if (/\brelocat(?:e|ion|ing)?\b/i.test(q) && facts.willing_to_relocate === 'Yes') {
+      return [yesOpt];
+    }
+    if (/\b(?:notice.*negotiable|negotiable.*notice|buyout|buy\s*out|early\s*joining)\b/i.test(q) && facts.notice_negotiable === 'Yes') {
+      return [yesOpt];
+    }
+    if (/\b(?:ctc|salary|compensation).*negotiable|negotiable.*(?:ctc|salary|compensation)\b/i.test(q) && facts.ctc_negotiable === 'Yes') {
+      return [yesOpt];
+    }
+    if (/\bhybrid|work from office|shift|full[- ]?time|background\b/i.test(q) && facts.willing_to_relocate === 'Yes') {
       return [yesOpt];
     }
     if (matchSkillYears(q, facts)) {
@@ -114,7 +134,7 @@ function resolveOptionSelection(questionText, optionLabels, facts = {}) {
   // Relocation / work location checkboxes or radios
   if (/\b(?:relocat(?:e|ion|ing)?|locations?|cit(?:y|ies)|work from|preferred location)\b/i.test(q) &&
       Array.isArray(facts.relocation_cities) && facts.relocation_cities.length) {
-    const allowed = facts.relocation_cities.map(c => c.toLowerCase());
+    const allowed = facts.relocation_cities.flatMap(expandCityVariants);
     const matched = normalizedOptions.filter(opt => {
       const low = opt.toLowerCase();
       return allowed.some(city => low === city || low.includes(city) || city.includes(low));
@@ -124,10 +144,20 @@ function resolveOptionSelection(questionText, optionLabels, facts = {}) {
 
   // Notice period options
   if (/\bnotice\s*period\b|\bhow\s*soon\b/i.test(q)) {
-    const candidates = [facts.notice_period_label, facts.notice_days ? `${facts.notice_days} days` : null].filter(Boolean);
+    const candidates = [
+      facts.notice_period_label,
+      facts.notice_days != null ? `${facts.notice_days} days` : null,
+      facts.notice_days != null ? String(facts.notice_days) : null,
+    ].filter(Boolean);
     for (const c of candidates) {
-      const hit = normalizedOptions.find(o => o.toLowerCase() === String(c).toLowerCase());
-      if (hit) return [hit];
+      const low = String(c).toLowerCase();
+      const exact = normalizedOptions.find(o => o.toLowerCase() === low);
+      if (exact) return [exact];
+    }
+    for (const c of candidates) {
+      const low = String(c).toLowerCase();
+      const partial = normalizedOptions.find(o => o.toLowerCase().includes(low));
+      if (partial) return [partial];
     }
   }
   return null;
@@ -150,19 +180,23 @@ async function inspectDrawerControls(drawer) {
   return await drawer.evaluate(root => {
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
-    const labelFor = el => {
+    const findLabelEl = el => {
       if (el.id) {
         const lbl = root.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-        if (lbl) return norm(lbl.innerText);
+        if (lbl) return lbl;
       }
-      const nextLbl = el.nextElementSibling?.tagName === 'LABEL' ? el.nextElementSibling : null;
-      if (nextLbl) return norm(nextLbl.innerText);
-      return norm(el.closest('label')?.innerText || el.value || el.getAttribute('aria-label') || '');
+      if (el.nextElementSibling?.tagName === 'LABEL') return el.nextElementSibling;
+      return el.closest('label') || null;
     };
-    const checkboxes = [...root.querySelectorAll('input[type="checkbox"]')].filter(isVisible).map(el => ({
+    const isControlVisible = el => isVisible(el) || isVisible(findLabelEl(el));
+    const labelFor = el => {
+      const lbl = findLabelEl(el);
+      return norm(lbl?.innerText || el.value || el.getAttribute('aria-label') || '');
+    };
+    const checkboxes = [...root.querySelectorAll('input[type="checkbox"]')].filter(isControlVisible).map(el => ({
       id: el.id || null, label: labelFor(el), checked: Boolean(el.checked),
     })).filter(x => x.label);
-    const radios = [...root.querySelectorAll('input[type="radio"], [role="radio"]')].filter(isVisible).map(el => ({
+    const radios = [...root.querySelectorAll('input[type="radio"], [role="radio"]')].filter(isControlVisible).map(el => ({
       id: el.id || null, label: labelFor(el), checked: Boolean(el.checked || el.getAttribute('aria-checked') === 'true'),
     })).filter(x => x.label);
     const chips = checkboxes.length === 0 && radios.length === 0
@@ -213,7 +247,7 @@ async function resolveWithOpenRouterIfConfigured(questionText, controlType, opti
   return null;
 }
 
-async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
+export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
   let previousSignature = '';
   for (let round = 0; round < 12; round++) {
     if (/\/myapply\/saveApply/i.test(page.url())) {
@@ -225,7 +259,8 @@ async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
       trace.push({ round, outcome: 'confirmed_text_body' });
       return 'confirmed_text';
     }
-    const appliedBtn = page.getByRole('button', { name: /^(?:already )?applied$/i }).filter({ visible: true });
+    const appliedBtn = page.locator('#already-applied, .already-applied, button, [role="button"]')
+      .filter({ hasText: /^(?:already )?applied$/i }).filter({ visible: true });
     if (await appliedBtn.count() > 0) {
       trace.push({ round, outcome: 'applied_button' });
       return 'applied_button';
@@ -242,7 +277,7 @@ async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
     }
 
     const drawerText = normalize(await drawer.innerText().catch(() => ''));
-    if (/you have successfully applied|applied successfully|application submitted/i.test(drawerText)) {
+    if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(drawerText)) {
       trace.push({ round, outcome: 'confirmed_text_drawer' });
       return 'confirmed_text';
     }
@@ -292,7 +327,11 @@ async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
         questionText, controlType, optionLabels, facts, handoverCtx.openRouter,
       );
       if (orHit?.value) {
-        selectedValues = { values: [orHit.value], source: orHit.source };
+        const rawFact = orHit.factId ? facts?.[orHit.factId] : null;
+        const vals = Array.isArray(rawFact) && controlType === 'checkbox'
+          ? rawFact.map(v => normalize(v)).filter(Boolean)
+          : [orHit.value];
+        selectedValues = { values: vals, source: orHit.source };
       }
     }
 
@@ -333,12 +372,20 @@ async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
           return 'unverified_questionnaire';
         }
         const cb = target.id
-          ? drawer.locator(`#${target.id.replace(/([^\w-])/g, '\\$1')}`).first()
+          ? drawer.locator(`input[type="checkbox"][id="${target.id.replace(/"/g, '\\"')}"]`).first()
           : drawer.getByLabel(target.label, { exact: false }).first();
+        const labelLoc = target.id
+          ? drawer.locator(`label[for="${target.id.replace(/"/g, '\\"')}"]`).first()
+          : drawer.locator('label').filter({ hasText: target.label }).first();
         if (!await cb.isChecked().catch(() => false)) {
-          await cb.check({ force: true }).catch(async () => {
-            await drawer.locator(`label:has-text("${target.label}")`).first().click();
-          });
+          if (await labelLoc.isVisible().catch(() => false)) {
+            await labelLoc.click();
+          } else {
+            await cb.check({ force: true }).catch(() => labelLoc.click());
+          }
+          if (!await cb.isChecked().catch(() => false)) {
+            await cb.check({ force: true }).catch(() => null);
+          }
         }
       }
     } else if (controlType === 'radio') {
@@ -350,11 +397,19 @@ async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
         return 'unverified_questionnaire';
       }
       const rb = target.id
-        ? drawer.locator(`#${target.id.replace(/([^\w-])/g, '\\$1')}`).first()
+        ? drawer.locator(`input[type="radio"][id="${target.id.replace(/"/g, '\\"')}"]`).first()
         : drawer.getByLabel(target.label, { exact: false }).first();
-      await rb.check({ force: true }).catch(async () => {
-        await drawer.locator(`label:has-text("${target.label}")`).first().click();
-      });
+      const labelLoc = target.id
+        ? drawer.locator(`label[for="${target.id.replace(/"/g, '\\"')}"]`).first()
+        : drawer.locator('label').filter({ hasText: target.label }).first();
+      if (await labelLoc.isVisible().catch(() => false)) {
+        await labelLoc.click();
+      } else {
+        await rb.check({ force: true }).catch(() => labelLoc.click());
+      }
+      if (!await rb.isChecked().catch(() => false)) {
+        await rb.check({ force: true }).catch(() => null);
+      }
     } else if (controlType === 'chip') {
       const wanted = selectedValues.values[0];
       const chip = drawer.locator('[class*="chipInDrawer"], [class*="ssrc"] li, [class*="optionBtn"], button[class*="option"]')
@@ -378,7 +433,7 @@ async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
           await inp.evaluate((el, val) => {
             if (!el.textContent?.trim()) el.textContent = val;
             el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Enter' }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
           }, answer).catch(() => null);
         } else {
           await inp.fill(answer);
@@ -397,9 +452,15 @@ async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
       stepLog.note = 'no_submit_btn';
       return 'unverified_questionnaire';
     }
-    stepLog.submitParentDisabled = await submitBtn.evaluate(el =>
-      Boolean(el.disabled || el.classList?.contains('disabled') || el.parentElement?.classList?.contains('disabled'))
-    ).catch(() => false);
+    let submitDisabled = true;
+    for (let waitIdx = 0; waitIdx < 10; waitIdx++) {
+      submitDisabled = await submitBtn.evaluate(el =>
+        Boolean(el.disabled || el.classList?.contains('disabled') || el.parentElement?.classList?.contains('disabled'))
+      ).catch(() => false);
+      if (!submitDisabled) break;
+      await page.waitForTimeout(50);
+    }
+    stepLog.submitParentDisabled = submitDisabled;
     previousSignature = signature;
     await submitBtn.click();
     stepLog.clicked = true;
@@ -419,6 +480,21 @@ async function detectObservedProfile(page) {
       observed_email: emailMatch ? emailMatch[0] : null,
     };
   });
+}
+
+async function clickApplyButton(page, applyLocator) {
+  const idBtn = page.locator('#apply-button').filter({ hasText: /^Apply$/i }).filter({ visible: true }).first();
+  const target = await idBtn.count() > 0 ? idBtn : applyLocator.first();
+  await target.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
+  await page.waitForTimeout(100);
+  try {
+    await target.click({ timeout: 5000 });
+  } catch {
+    await target.evaluate(el => {
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      el.click();
+    });
+  }
 }
 
 export async function run({ context, ledgerPath, capture, benchmark, command, requestHandover }) {
@@ -541,7 +617,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     evidence.attempt_id = attempt.id;
 
     await benchmark.measure('naukri.submit_to_confirmation', async () => {
-      await apply.first().click();
+      await clickApplyButton(page, apply);
       const handle = await page.waitForFunction(() => {
         if (/\/myapply\/saveApply/i.test(location.pathname)) {
           return 'confirmed_save_apply';
@@ -551,7 +627,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(text)) {
           return 'confirmed_text';
         }
-        if ([...document.querySelectorAll('button')].some(b => /^(?:already )?applied$/i.test(norm(b.innerText)))) {
+        if ([...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')].some(b => /^(?:already )?applied$/i.test(norm(b.innerText)))) {
           return 'applied_button';
         }
         if (document.querySelector('[class*="chatbot_Drawer"],[class*="_chatBotContainer"],[class*="chatbot"],[class*="apply-dialog"],[role="dialog"] input,[role="dialog"] [role="radiogroup"]')) {
@@ -593,7 +669,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
       await page.waitForFunction(() => {
         const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-        return [...document.querySelectorAll('button')].some(b => /^(?:already )?applied$/i.test(norm(b.innerText))) ||
+        return [...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')].some(b => /^(?:already )?applied$/i.test(norm(b.innerText))) ||
           /\b(?:you have |you've )?already applied\b/i.test(norm(document.body?.innerText));
       }, null, { timeout: 30000 });
       evidence.history = { url: page.url(), verified_applied_state: true };

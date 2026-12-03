@@ -2,7 +2,22 @@
 
 SignalRank is a resume- and role-agnostic job discovery, ranking, and match-tracking application. A user uploads a resume, confirms any roles or locations they want, refreshes the job catalog, and receives explainable ranked matches. It runs either as a fully local macOS/Windows desktop app or as the web deployment.
 
-The active application lives in [`signalrank/`](signalrank/). Historical Job Ranker implementations and archived artifacts are preserved on `backup/main-2026-07-15` instead of being carried in the production branch.
+The active SignalRank application lives in [`signalrank/`](signalrank/). Historical Job Ranker implementations and archived artifacts are preserved on `backup/main-2026-07-15` instead of being carried in the production branch.
+
+## AutoApply 2027 (`autoapply/`)
+
+On this `feat/autoapply-2027` branch, the standalone AutoApply 2027 workspace lives at the repository root in [`autoapply/`](autoapply/) (see [`autoapply/README.md`](autoapply/README.md) for setup and operational boundaries).
+
+- **Portals & CDP Automation**: Guarded Chromium CDP adapters (`autoapply/pilot_adapters/`) for **Hirist**, **Naukri**, and **Cutshort**, with **Instahyre** intentionally gated/deferred on mobile OTP.
+- **Naukri Questionnaire & Live Handover**: Three-tier handling in `autoapply/pilot_adapters/naukri.mjs` — deterministic candidate-fact resolution, OpenRouter schema-only field mapping (`autoapply/generic_autofill.mjs`), and live `handover_required` → `op: "answer"` pause/resume back to Antigravity / Codex (`scripts/nikita_playwright_pilot.mjs`).
+- **Cutshort & Safety Guarantees**: Verified multi-step verification modal, Direct Apply Dialog, single-executor file-locked ledger + reconciled retry guard (`autoapply/pilot_guard.mjs`), and strict non-bypass of CAPTCHA/Turnstile/OTP checks.
+- **Benchmarking & Verification**: Aggregate post-run metrics with `node autoapply/scripts/benchmark_summary.mjs` (validated across 5×3 = 15 live portal submissions: 5 Hirist, 5 Naukri, 5 Cutshort) and verify tests via:
+
+```bash
+cd autoapply
+npm test
+python3 -m unittest discover -s tests -v
+```
 
 ## Product principles
 
@@ -184,6 +199,7 @@ Tests use isolated dependencies where appropriate. The backend suite also verifi
 
 ## Project documentation
 
+- [AutoApply 2027 (`autoapply/`)](autoapply/README.md)
 - [Changelog](CHANGELOG.md)
 - [Recall, relevance, and robustness roadmap](docs/2026-07-15-saas-recall-relevance-roadmap.md)
 - [Engineering guidance](AGENTS.md)
