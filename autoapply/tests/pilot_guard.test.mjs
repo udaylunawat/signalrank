@@ -4,7 +4,10 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalJob, claimPilotAttempt, updatePilotAttempt } from '../autoapply/pilot_guard.mjs';
+import {
+  canonicalJob, claimPilotAttempt, hashProfileIdentity,
+  isSharedProfileResumeCurrent, recordSharedProfileResumeUpload, updatePilotAttempt,
+} from '../autoapply/pilot_guard.mjs';
 
 const hirist = 'https://www.hirist.com/j/qa-lead-automation-1686002';
 const distinct = 'https://www.hirist.com/j/sdet-automation-1686003';
@@ -149,4 +152,35 @@ test('instahyre claim succeeds when explicitly authorized and not deferred', t =
   writeFileSync(evidencePath, '{"status":"submitted"}');
   const updated = updatePilotAttempt(f.ledgerPath, attempt.id, { status: 'submitted', evidencePath });
   assert.equal(updated.status, 'submitted');
+});
+
+test('shared-profile resume cache validates SHA-256 and account identity across runs', t => {
+  const f = fixture(t);
+  const shaA = f.opts.resumeSha256;
+  const shaB = createHash('sha256').update(Buffer.from('%PDF-1.4\nupdated resume\n')).digest('hex');
+  const acct1 = hashProfileIdentity('Asha.Test@example.invalid');
+  const acct2 = hashProfileIdentity('Other.User@example.invalid');
+  assert.equal(acct1, hashProfileIdentity('  asha.test@example.invalid '));
+
+  assert.equal(isSharedProfileResumeCurrent(JSON.parse(readFileSync(f.ledgerPath, 'utf8')), 'naukri', shaA), false);
+
+  const saved = recordSharedProfileResumeUpload(f.ledgerPath, 'naukri', {
+    resumeSha256: shaA,
+    fileName: 'resume.pdf',
+    accountHash: acct1,
+  });
+  assert.equal(saved.uploaded_resume_sha256, shaA);
+  assert.equal(saved.uploaded_resume_name, 'resume.pdf');
+  assert.equal(saved.uploaded_resume_account_hash, acct1);
+
+  const reloaded = JSON.parse(readFileSync(f.ledgerPath, 'utf8'));
+  assert.equal(isSharedProfileResumeCurrent(reloaded, 'naukri', shaA, { accountHash: acct1 }), true);
+  assert.equal(isSharedProfileResumeCurrent(reloaded, 'naukri', shaA), true);
+  assert.equal(isSharedProfileResumeCurrent(reloaded, 'naukri', shaB, { accountHash: acct1 }), false);
+  assert.equal(isSharedProfileResumeCurrent(reloaded, 'naukri', shaA, { accountHash: acct2 }), false);
+  assert.equal(isSharedProfileResumeCurrent(reloaded, 'naukri', 'bad-hash', { accountHash: acct1 }), false);
+  assert.throws(
+    () => recordSharedProfileResumeUpload(f.ledgerPath, 'naukri', { resumeSha256: 'bad' }),
+    /Exact resume SHA-256 required/,
+  );
 });

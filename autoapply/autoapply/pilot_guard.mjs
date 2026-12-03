@@ -137,6 +137,46 @@ export function claimPilotAttempt(ledgerPath, {
   });
 }
 
+export function hashProfileIdentity(identity) {
+  const normalized = String(identity ?? '').trim().toLowerCase();
+  return normalized ? digest(Buffer.from(normalized)) : null;
+}
+
+export function isSharedProfileResumeCurrent(ledger, site, resumeSha256, { accountHash = null } = {}) {
+  if (typeof resumeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(resumeSha256)) {
+    return false;
+  }
+  const siteState = ledger?.sites?.[site];
+  if (!siteState || siteState.uploaded_resume_sha256 !== resumeSha256) {
+    return false;
+  }
+  if (accountHash && siteState.uploaded_resume_account_hash &&
+      siteState.uploaded_resume_account_hash !== accountHash) {
+    return false;
+  }
+  return true;
+}
+
+export function recordSharedProfileResumeUpload(ledgerPath, site, {
+  resumeSha256, fileName = null, accountHash = null,
+}) {
+  if (typeof site !== 'string' || !site.trim()) throw Error('Site required');
+  if (typeof resumeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(resumeSha256)) {
+    throw Error('Exact resume SHA-256 required');
+  }
+  return mutate(ledgerPath, ledger => {
+    if (!ledger.sites || typeof ledger.sites !== 'object') ledger.sites = {};
+    const siteState = ledger.sites[site] && typeof ledger.sites[site] === 'object'
+      ? ledger.sites[site]
+      : (ledger.sites[site] = {});
+    siteState.uploaded_resume_sha256 = resumeSha256;
+    if (fileName) siteState.uploaded_resume_name = String(fileName);
+    siteState.uploaded_resume_at = new Date().toISOString();
+    if (accountHash) siteState.uploaded_resume_account_hash = String(accountHash);
+    return { ...siteState };
+  });
+}
+
 export function updatePilotAttempt(ledgerPath, attemptId, { status, evidencePath }) {
   if (!['submitted', 'unconfirmed'].includes(status)) throw Error('Unsupported outcome');
   const evidence_path = resolve(evidencePath);

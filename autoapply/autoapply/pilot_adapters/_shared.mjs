@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { canonicalJob, isAttemptKeyBlocked } from '../pilot_guard.mjs';
+import { canonicalJob, isAttemptKeyBlocked, isSharedProfileResumeCurrent } from '../pilot_guard.mjs';
 
 export const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
 
@@ -63,4 +63,11 @@ export function writeAdapterEvidence(ledgerPath, site, attempt, evidence) {
   const path = join(dirname(resolve(ledgerPath)), `${site}-${attempt.id}-${evidence.status}-evidence.json`);
   writeFileSync(path, `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
   return path;
+}
+
+export function shouldReuseSharedProfileResume(ledger, site, resumeSha256, command = {}, { accountHash = null } = {}) {
+  if (command?.forceResumeUpload === true || command?.reuseSharedProfileResume === false) {
+    return false;
+  }
+  return isSharedProfileResumeCurrent(ledger, site, resumeSha256, { accountHash });
 }

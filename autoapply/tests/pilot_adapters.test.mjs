@@ -9,6 +9,7 @@ import { chromium } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import { run as runCutshort } from '../autoapply/pilot_adapters/cutshort.mjs';
+import { run as runHirist } from '../autoapply/pilot_adapters/hirist.mjs';
 import {
   resolveDeterministicFact,
   resolveOptionSelection,
@@ -1338,4 +1339,256 @@ test('cutshort adapter submits Direct Apply Dialog (You are applying for + intro
   assert.equal(ev.confirmation.signal, 'confirmed_text');
   assert.ok(ev.post_save_responses.some(r => r.url === 'cutshort.io/apply-job' && r.status === 200));
   assert.equal(ev.history.url, 'https://cutshort.io/profile/candidate-dashboard');
+});
+
+function advanceFixtureBatch(ledgerPath, nextBatchId, extraSitesPatch = {}) {
+  const cur = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  cur.playwright_batch = {
+    ...(cur.playwright_batch ?? {}),
+    id: nextBatchId,
+    limits: { cutshort: 1, hirist: 1, naukri: 1, instahyre: 1 },
+    deferred: [],
+  };
+  for (const [k, v] of Object.entries(extraSitesPatch)) {
+    cur.sites[k] = { ...(cur.sites[k] ?? {}), ...v };
+  }
+  writeFileSync(ledgerPath, JSON.stringify(cur, null, 2));
+}
+
+test('naukri skips redundant profile resume upload when SHA-256 matches and re-uploads on new hash, forceResumeUpload, or account switch', async t => {
+  const browser = await chromium.launch(browserOptions({ headless: true }));
+  t.after(() => browser.close());
+  let uploadVisits = 0;
+  let activeEmail = 'asha.test@example.invalid';
+  const appliedNaukri = new Set();
+  const attachRoute = await startLoopbackFixture(t, url => {
+    if (url.pathname === '/mnjuser/profile') {
+      return {
+        body: `<h1>Profile</h1><div>Asha Test</div><div>${activeEmail}</div><div>Resume headline</div>
+          <input id="attachCV" type="file" accept=".pdf" onchange="window._naukriUp()" />
+          <div id="upmsg"></div>
+          <script>window._naukriUp = () => { fetch('/upload-cv-endpoint', { method: 'POST' }); document.getElementById('upmsg').textContent = 'Resume has been successfully uploaded!'; };</script>`,
+      };
+    }
+    if (url.pathname.startsWith('/job-listings-')) {
+      const id = url.pathname.slice(-12);
+      if (appliedNaukri.has(id)) {
+        return { body: `<h1>Senior SDET</h1><span id="already-applied">Applied</span>` };
+      }
+      return {
+        body: `<h1>Senior SDET</h1>
+          <button id="apply-button" onclick="location.href='/myapply/saveApply?strJobsarr=[${id}]'">Apply</button>`,
+      };
+    }
+    if (url.pathname === '/myapply/saveApply') {
+      const raw = url.searchParams.get('strJobsarr') ?? '';
+      const m = raw.match(/(\d{12})/);
+      if (m) appliedNaukri.add(m[1]);
+      return { body: `<div>Applied to "Senior SDET"</div>` };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await browser.newContext();
+  t.after(() => ctx.close());
+  await attachRoute(ctx, ['naukri.com', 'www.naukri.com']);
+  await ctx.route('**/upload-cv-endpoint', route => {
+    uploadVisits += 1;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+  });
+
+  const env = makeFixtureEnv(t);
+  const run1 = await runNaukri({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: env.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-role-one-111126000001',
+      expectedTitle: 'Senior SDET', resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(run1.status, 'submitted');
+  assert.equal(uploadVisits, 1);
+  assert.equal(JSON.parse(readFileSync(run1.evidencePath, 'utf8')).resume_upload.skipped, false);
+  assert.equal(JSON.parse(readFileSync(env.ledgerPath, 'utf8')).sites.naukri.uploaded_resume_sha256, env.resumeSha256);
+
+  // Run 2: same resume hash -> skips upload & reloads cleanly
+  advanceFixtureBatch(env.ledgerPath, 'batch-loopback-2');
+  const run2 = await runNaukri({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: 'batch-loopback-2',
+      jobUrl: 'https://www.naukri.com/job-listings-role-two-111126000002',
+      expectedTitle: 'Senior SDET', resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(run2.status, 'submitted');
+  assert.equal(uploadVisits, 1);
+  const ev2 = JSON.parse(readFileSync(run2.evidencePath, 'utf8'));
+  assert.equal(ev2.resume_upload.skipped, true);
+  assert.equal(ev2.resume_upload.reason, 'unchanged_shared_profile_resume');
+
+  // Run 3: forceResumeUpload overrides cache
+  advanceFixtureBatch(env.ledgerPath, 'batch-loopback-3');
+  const run3 = await runNaukri({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: 'batch-loopback-3', forceResumeUpload: true,
+      jobUrl: 'https://www.naukri.com/job-listings-role-three-111126000003',
+      expectedTitle: 'Senior SDET', resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(run3.status, 'submitted');
+  assert.equal(uploadVisits, 2);
+
+  // Run 4: switched observed Naukri email invalidates cache & re-uploads even with same PDF
+  activeEmail = 'alt.profile@example.invalid';
+  advanceFixtureBatch(env.ledgerPath, 'batch-loopback-4', { naukri: { status: 'mixed_profile_test_authorized' } });
+  const run4 = await runNaukri({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: 'batch-loopback-4', allowMixedProfile: true,
+      jobUrl: 'https://www.naukri.com/job-listings-role-four-111126000004',
+      expectedTitle: 'Senior SDET', resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(run4.status, 'submitted');
+  assert.equal(uploadVisits, 3);
+
+  // Run 5: new PDF hash triggers upload and updates cached SHA-256
+  const resumePath2 = join(env.dir, 'resume-v2.pdf');
+  const bytes2 = Buffer.from('%PDF-1.4\nsynthetic test resume v2\n');
+  writeFileSync(resumePath2, bytes2);
+  const sha2 = createHash('sha256').update(bytes2).digest('hex');
+  advanceFixtureBatch(env.ledgerPath, 'batch-loopback-5');
+  const run5 = await runNaukri({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: 'batch-loopback-5', allowMixedProfile: true,
+      jobUrl: 'https://www.naukri.com/job-listings-role-five-111126000005',
+      expectedTitle: 'Senior SDET', resumePath: resumePath2, resumeSha256: sha2,
+    },
+  });
+  assert.equal(run5.status, 'submitted');
+  assert.equal(uploadVisits, 4);
+  assert.equal(JSON.parse(readFileSync(env.ledgerPath, 'utf8')).sites.naukri.uploaded_resume_sha256, sha2);
+});
+
+test('hirist and cutshort skip redundant shared-profile uploads when resume SHA-256 is unchanged', async t => {
+  const browser = await chromium.launch(browserOptions({ headless: true }));
+  t.after(() => browser.close());
+  let hiristUploadPages = 0;
+  let cutshortDashboardUploads = 0;
+
+  const appliedHirist = new Set();
+  const attachRoute = await startLoopbackFixture(t, url => {
+    if (url.hostname.includes('hirist')) {
+      if (url.pathname === '/myprofile') {
+        return { body: '<div>Asha Test</div><div>asha.test@example.invalid</div>' };
+      }
+      if (url.pathname === '/registration/addPersonalDetails') {
+        hiristUploadPages += 1;
+        return {
+          body: `<input name="name" value="Asha Test" />
+            <input type="file" accept=".pdf" onchange="document.getElementById('hmsg').textContent='Your resume has been uploaded successfully!'" />
+            <div id="hmsg"></div>`,
+        };
+      }
+      if (url.pathname.startsWith('/j/')) {
+        const id = url.pathname.split('-').pop();
+        if (appliedHirist.has(id)) {
+          return { body: '<h1>Hirist SDET</h1><button>Applied</button>' };
+        }
+        return {
+          body: `<h1>Hirist SDET</h1>
+            <button onclick="location.href='/job/applied?jobId=${id}'">Apply</button>`,
+        };
+      }
+      if (url.pathname === '/job/applied') {
+        const id = url.searchParams.get('jobId');
+        if (id) appliedHirist.add(id);
+        return { body: '<div>Your application has been submitted successfully!</div>' };
+      }
+      if (url.pathname === '/applied-jobs') {
+        return {
+          body: `<table>${[...appliedHirist].map(id => `<tr class="job-card"><td>Hirist SDET ${id}</td></tr>`).join('')}</table>`,
+        };
+      }
+    }
+    if (url.hostname.includes('cutshort')) {
+      if (url.pathname === '/profile/candidate-settings/profile') {
+        return { body: '<div>Asha Test</div><div>asha.test@example.invalid</div>' };
+      }
+      if (url.pathname === '/profile/candidate-dashboard') {
+        return {
+          body: `<div>Conversations with companies</div><div>Asha Test</div>
+            <input type="file" accept=".pdf" onchange="window._csDashUp()" />
+            <script>window._csDashUp = () => fetch('/save-resume-in-user', { method: 'POST' });</script>`,
+        };
+      }
+      if (url.pathname.startsWith('/job/')) {
+        return {
+          body: `<h1>Cutshort SDET</h1>
+            <button onclick="document.getElementById('done').textContent='Application submitted successfully'">Apply to this job</button>
+            <div id="done"></div>`,
+        };
+      }
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await browser.newContext();
+  t.after(() => ctx.close());
+  await attachRoute(ctx, ['hirist.com', 'www.hirist.com', 'cutshort.io', 'www.cutshort.io']);
+  await ctx.route('**/save-resume-in-user', route => {
+    cutshortDashboardUploads += 1;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+  });
+
+  const env = makeFixtureEnv(t);
+  const h1 = await runHirist({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'hirist', execute: true, batchId: env.batchId,
+      jobUrl: 'https://www.hirist.com/j/hirist-sdet-1687001',
+      expectedTitle: 'Hirist SDET', resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(h1.status, 'submitted');
+  assert.equal(hiristUploadPages, 1);
+
+  const c1 = await runCutshort({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'cutshort', execute: true, batchId: env.batchId,
+      jobUrl: 'https://cutshort.io/job/Cutshort-SDET-cs0001',
+      expectedTitle: 'Cutshort SDET', resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(c1.status, 'submitted');
+  assert.equal(cutshortDashboardUploads, 1);
+
+  advanceFixtureBatch(env.ledgerPath, 'batch-loopback-2');
+  const h2 = await runHirist({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'hirist', execute: true, batchId: 'batch-loopback-2',
+      jobUrl: 'https://www.hirist.com/j/hirist-sdet-1687002',
+      expectedTitle: 'Hirist SDET', resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(h2.status, 'submitted');
+  assert.equal(hiristUploadPages, 1);
+  assert.equal(JSON.parse(readFileSync(h2.evidencePath, 'utf8')).resume_upload.skipped, true);
+
+  const c2 = await runCutshort({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'cutshort', execute: true, batchId: 'batch-loopback-2',
+      jobUrl: 'https://cutshort.io/job/Cutshort-SDET-cs0002',
+      expectedTitle: 'Cutshort SDET', resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(c2.status, 'submitted');
+  assert.equal(cutshortDashboardUploads, 1);
+  assert.equal(JSON.parse(readFileSync(c2.evidencePath, 'utf8')).resume_upload.skipped, true);
 });

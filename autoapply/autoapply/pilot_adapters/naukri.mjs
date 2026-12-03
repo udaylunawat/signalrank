@@ -1,8 +1,11 @@
 import { basename } from 'node:path';
 import { classifyObservedPage } from '../naukri.mjs';
-import { canonicalJob, claimPilotAttempt, updatePilotAttempt } from '../pilot_guard.mjs';
 import {
-  normalize, reviewedResume, validatePilotRun, verifyExpectedHeading, writeAdapterEvidence,
+  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
+} from '../pilot_guard.mjs';
+import {
+  normalize, reviewedResume, shouldReuseSharedProfileResume, validatePilotRun,
+  verifyExpectedHeading, writeAdapterEvidence,
 } from './_shared.mjs';
 
 async function inspectJob(page, job, expectedTitle) {
@@ -571,7 +574,19 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
       throw Error('Naukri employer_redirect_entry requires external ATS handling; refusing autonomous submit');
     }
 
+    const accountHash = hashProfileIdentity(observedProfile?.observed_email || ledger.email);
     await benchmark.measure('naukri.resume_upload', async () => {
+      if (shouldReuseSharedProfileResume(ledger, 'naukri', resume.sha256, command, { accountHash })) {
+        evidence.resume_upload = {
+          confirmed: true,
+          skipped: true,
+          reason: 'unchanged_shared_profile_resume',
+          bytes: resume.buffer.length,
+          resume_sha256: resume.sha256,
+          shared_profile_asset: true,
+        };
+        return;
+      }
       await page.goto('https://www.naukri.com/mnjuser/profile', { waitUntil: 'load', timeout: 45000 });
       await page.getByText('Resume headline', { exact: false }).first().waitFor({ state: 'visible', timeout: 30000 });
       const file = page.locator('#attachCV, input[type="file"][accept*=".pdf"]').first();
@@ -593,12 +608,27 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
       if (!inputMatches && !cardVisible) {
         throw Error('Naukri resume upload readback mismatch');
       }
-      evidence.resume_upload = { confirmed: true, bytes: resume.buffer.length, shared_profile_asset: true };
+      recordSharedProfileResumeUpload(ledgerPath, 'naukri', {
+        resumeSha256: resume.sha256,
+        fileName,
+        accountHash,
+      });
+      evidence.resume_upload = {
+        confirmed: true,
+        skipped: false,
+        bytes: resume.buffer.length,
+        resume_sha256: resume.sha256,
+        shared_profile_asset: true,
+      };
     });
-    evidence.resume_capture = await capture(page, 'naukri-resume-uploaded');
+    if (!evidence.resume_upload?.skipped) {
+      evidence.resume_capture = await capture(page, 'naukri-resume-uploaded');
+    }
 
     await benchmark.measure('naukri.final_job_validation', async () => {
-      await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      if (!evidence.resume_upload?.skipped) {
+        await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      }
       const fresh = await inspectJob(page, job, command.expectedTitle);
       if (fresh.status !== 'native_apply_entry') {
         throw Error('Naukri posting switched away from native Apply');

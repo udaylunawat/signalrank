@@ -1,7 +1,10 @@
 import { basename } from 'node:path';
-import { canonicalJob, claimPilotAttempt, updatePilotAttempt } from '../pilot_guard.mjs';
 import {
-  normalize, reviewedResume, validatePilotRun, verifyExpectedHeading, writeAdapterEvidence,
+  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
+} from '../pilot_guard.mjs';
+import {
+  normalize, reviewedResume, shouldReuseSharedProfileResume, validatePilotRun,
+  verifyExpectedHeading, writeAdapterEvidence,
 } from './_shared.mjs';
 
 const closedPattern = /already applied|application (?:has been )?submitted|job (?:expired|closed|no longer accepting)/i;
@@ -593,16 +596,44 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       throw Error(`Cutshort onboarding has pending items: ${pendingOnboarding.join(', ')}`);
     }
 
+    const accountHash = hashProfileIdentity(ledger.email);
     await benchmark.measure('cutshort.resume_upload', async () => {
+      if (shouldReuseSharedProfileResume(ledger, 'cutshort', resume.sha256, command, { accountHash })) {
+        evidence.resume_upload = {
+          confirmed: true,
+          skipped: true,
+          via: 'unchanged_shared_profile_resume',
+          bytes: resume.buffer.length,
+          resume_sha256: resume.sha256,
+          shared_profile_asset: true,
+          responses: [],
+        };
+        return;
+      }
       evidence.resume_upload = await uploadResumeOnCutshort(page, resume, {
         skipIfAttached: command.skipDashboardResumeUpload === true,
       });
+      if (evidence.resume_upload?.confirmed && evidence.resume_upload.via !== 'existing_profile_resume') {
+        recordSharedProfileResumeUpload(ledgerPath, 'cutshort', {
+          resumeSha256: resume.sha256,
+          fileName: basename(resume.path),
+          accountHash,
+        });
+      }
+      if (evidence.resume_upload) {
+        evidence.resume_upload.skipped = false;
+        evidence.resume_upload.resume_sha256 = resume.sha256;
+      }
     });
-    evidence.resume_capture = await capture(page, 'cutshort-resume-uploaded');
+    if (!evidence.resume_upload?.skipped) {
+      evidence.resume_capture = await capture(page, 'cutshort-resume-uploaded');
+    }
 
     await benchmark.measure('cutshort.final_job_validation', async () => {
-      await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      await page.waitForLoadState('load', { timeout: 10000 }).catch(() => null);
+      if (!evidence.resume_upload?.skipped) {
+        await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await page.waitForLoadState('load', { timeout: 10000 }).catch(() => null);
+      }
       await verifyJob(page, job, command.expectedTitle);
     });
     const apply = await verifyJob(page, job, command.expectedTitle);
@@ -663,6 +694,13 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
               });
               if (modalResult.modalResumeUpload) {
                 evidence.modal_resume_upload = modalResult.modalResumeUpload;
+                if (modalResult.modalResumeUpload.cleared === true) {
+                  recordSharedProfileResumeUpload(ledgerPath, 'cutshort', {
+                    resumeSha256: resume.sha256,
+                    fileName: basename(resume.path),
+                    accountHash,
+                  });
+                }
               }
               if (!modalResult.completed) {
                 evidence.missing_step2_facts = modalResult.missing;

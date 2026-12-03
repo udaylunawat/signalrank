@@ -275,10 +275,16 @@ Expected response: `{"status":"ready",...}`.
 ```
 *(Add `"allowMixedProfile": true` only if you explicitly intend to test using a different logged-in Naukri profile name than `ledger.candidate`.)*
 
-**Cutshort** (after onboarding modal is saved once, `"skipDashboardResumeUpload": true` skips redundant dashboard re-uploads and submits directly through the `"You are applying for ..."` `Send` dialog):
+**Cutshort** (once onboarding modal is saved once, `"skipDashboardResumeUpload": true` skips redundant dashboard re-uploads and submits directly through the `"You are applying for ..."` `Send` dialog):
 ```json
 {"op":"run","site":"cutshort","execute":true,"batchId":"pilot-batch-001","jobUrl":"https://cutshort.io/job/Example-SDET-00000000","expectedTitle":"Example SDET","resumePath":"/abs/path/to/autoapply/private/pilot-2026-12-03/resumes/resume.pdf","resumeSha256":"<64-char-sha256>","allowIncompleteOnboarding":true,"skipDashboardResumeUpload":true,"handoverTimeoutMs":90000}
 ```
+
+#### Shared-Profile Resume Caching (Naukri, Hirist, Cutshort)
+- Unlike company-specific ATS portals (Greenhouse/Lever/Workday) where each application attaches its own isolated tailored PDF, **Naukri**, **Hirist**, and **Cutshort** store one **shared profile resume**.
+- After the first confirmed upload, AutoApply records `sites.<portal>.uploaded_resume_sha256` and `sites.<portal>.uploaded_resume_account_hash` in `pilot-ledger.json`.
+- Subsequent runs with the **same** `resumeSha256` and portal account automatically skip redundant profile uploads (`evidence.resume_upload.skipped = true`, `reason = "unchanged_shared_profile_resume"`).
+- Uploads run automatically again if the PDF SHA-256 changes, the logged-in portal account changes, or you pass `"forceResumeUpload": true` (or `"reuseSharedProfileResume": false`).
 
 ### 6.5 Live Handover Back to Antigravity / Codex (When Extra Details Are Needed)
 

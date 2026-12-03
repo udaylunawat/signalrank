@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { canonicalJob, claimPilotAttempt, updatePilotAttempt } from '../pilot_guard.mjs';
-import { validatePilotRun } from './_shared.mjs';
+import {
+  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
+} from '../pilot_guard.mjs';
+import { shouldReuseSharedProfileResume, validatePilotRun } from './_shared.mjs';
 
 const successMessage = 'Your application has been submitted successfully!';
 const normalize = text => String(text).replace(/\s+/g, ' ').trim();
@@ -95,7 +97,19 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
     evidence.job_capture = await capture(page, 'hirist-job-preflight');
     if (command.execute !== true) return { status: 'ready', job, evidence };
 
+    const accountHash = hashProfileIdentity(ledger.email);
     await benchmark.measure('hirist.resume_upload', async () => {
+      if (shouldReuseSharedProfileResume(ledger, 'hirist', resume.sha256, command, { accountHash })) {
+        evidence.resume_upload = {
+          confirmed: true,
+          skipped: true,
+          reason: 'unchanged_shared_profile_resume',
+          bytes: resume.buffer.length,
+          resume_sha256: resume.sha256,
+          shared_profile_asset: true,
+        };
+        return;
+      }
       await page.goto('https://www.hirist.com/registration/addPersonalDetails', {
         waitUntil: 'load', timeout: 45000,
       });
@@ -114,11 +128,26 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       const selected = await file.evaluate(input => [...input.files].map(item => ({ name: item.name, size: item.size })));
       if (selected.length !== 1 || selected[0].size !== resume.buffer.length ||
           selected[0].name !== basename(resume.path)) throw Error('Resume upload readback mismatch');
-      evidence.resume_upload = { confirmed: true, bytes: selected[0].size, shared_profile_asset: true };
+      recordSharedProfileResumeUpload(ledgerPath, 'hirist', {
+        resumeSha256: resume.sha256,
+        fileName: basename(resume.path),
+        accountHash,
+      });
+      evidence.resume_upload = {
+        confirmed: true,
+        skipped: false,
+        bytes: selected[0].size,
+        resume_sha256: resume.sha256,
+        shared_profile_asset: true,
+      };
     });
-    evidence.resume_capture = await capture(page, 'hirist-resume-uploaded');
+    if (!evidence.resume_upload?.skipped) {
+      evidence.resume_capture = await capture(page, 'hirist-resume-uploaded');
+    }
     await benchmark.measure('hirist.final_job_validation', async () => {
-      await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      if (!evidence.resume_upload?.skipped) {
+        await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      }
       await verifyJob(page, job, command.expectedTitle);
     });
     const apply = await verifyJob(page, job, command.expectedTitle);
