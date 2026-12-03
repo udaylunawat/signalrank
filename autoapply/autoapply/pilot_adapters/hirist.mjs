@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import {
   canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
 } from '../pilot_guard.mjs';
-import { shouldReuseSharedProfileResume, validatePilotRun } from './_shared.mjs';
+import { pauseForHumanGate, shouldReuseSharedProfileResume, validatePilotRun } from './_shared.mjs';
 
 const successMessage = 'Your application has been submitted successfully!';
 const normalize = text => String(text).replace(/\s+/g, ' ').trim();
@@ -69,17 +69,30 @@ function writeEvidence(ledgerPath, attempt, evidence) {
   return path;
 }
 
-export async function run({ context, ledgerPath, capture, benchmark, command }) {
+export async function run({ context, ledgerPath, capture, benchmark, command, requestHandover }) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'hirist', command);
   const resume = reviewedResume(command);
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   let attempt;
+  const resolvedGates = [];
+  const recordGates = res => {
+    if (res?.gates?.length) resolvedGates.push(...res.gates);
+  };
   const evidence = { site: 'hirist', posting_id: job.posting_id, job_url: job.url,
     title: command.expectedTitle, resume_sha256: resume.sha256 };
   try {
     await benchmark.measure('hirist.identity_verification', async () => {
       await page.goto('https://www.hirist.com/myprofile', { waitUntil: 'domcontentloaded', timeout: 45000 });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'hirist',
+        stage: 'identity_verification',
+        jobUrl: job.url,
+        expectedPathPrefix: '/myprofile',
+        requestHandover,
+        reloadUrl: 'https://www.hirist.com/myprofile',
+        notReadyMessage: 'Hirist login or setup is required',
+      }));
       await page.waitForFunction(({ name, email }) => {
         const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
         return text.includes(name) && text.split(/\s+/).includes(email);
@@ -92,10 +105,21 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
     evidence.profile_capture = await capture(page, 'hirist-profile-verified');
     await benchmark.measure('hirist.job_preflight', async () => {
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'hirist',
+        stage: 'job_preflight',
+        jobUrl: job.url,
+        requestHandover,
+        reloadUrl: job.url,
+        notReadyMessage: 'Hirist login or setup is required',
+      }));
       await verifyJob(page, job, command.expectedTitle);
     });
     evidence.job_capture = await capture(page, 'hirist-job-preflight');
-    if (command.execute !== true) return { status: 'ready', job, evidence };
+    if (command.execute !== true) {
+      if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
+      return { status: 'ready', job, evidence };
+    }
 
     const accountHash = hashProfileIdentity(ledger.email);
     await benchmark.measure('hirist.resume_upload', async () => {
@@ -113,6 +137,15 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       await page.goto('https://www.hirist.com/registration/addPersonalDetails', {
         waitUntil: 'load', timeout: 45000,
       });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'hirist',
+        stage: 'resume_upload',
+        jobUrl: job.url,
+        expectedPathPrefix: '/registration/',
+        requestHandover,
+        reloadUrl: 'https://www.hirist.com/registration/addPersonalDetails',
+        notReadyMessage: 'Hirist login or setup is required',
+      }));
       await page.waitForFunction(
         expectedName => document.querySelector('input[name="name"]')?.value?.includes(expectedName),
         ledger.candidate,
@@ -148,6 +181,14 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       if (!evidence.resume_upload?.skipped) {
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
       }
+      recordGates(await pauseForHumanGate(page, {
+        site: 'hirist',
+        stage: 'final_job_validation',
+        jobUrl: job.url,
+        requestHandover,
+        reloadUrl: job.url,
+        notReadyMessage: 'Hirist login or setup is required',
+      }));
       await verifyJob(page, job, command.expectedTitle);
     });
     const apply = await verifyJob(page, job, command.expectedTitle);
@@ -184,6 +225,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       }
     });
     evidence.history_capture = await capture(page, 'hirist-applied-history');
+    if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
     evidence.status = 'submitted';
     const evidencePath = writeEvidence(ledgerPath, attempt, evidence);
     updatePilotAttempt(ledgerPath, attempt.id, { status: 'submitted', evidencePath });

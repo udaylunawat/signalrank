@@ -1,10 +1,14 @@
 import { basename } from 'node:path';
+import {
+  findSavedFormAnswer, resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
+} from '../form_answers.mjs';
 import { classifyObservedPage } from '../naukri.mjs';
 import {
-  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
+  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSavedFormAnswerUse,
+  recordSharedProfileResumeUpload, updatePilotAttempt, upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
 import {
-  normalize, reviewedResume, shouldReuseSharedProfileResume, validatePilotRun,
+  normalize, pauseForHumanGate, reviewedResume, shouldReuseSharedProfileResume, validatePilotRun,
   verifyExpectedHeading, writeAdapterEvidence,
 } from './_shared.mjs';
 
@@ -58,6 +62,8 @@ function matchSkillYears(questionText, facts = {}) {
 export async function resolveDeterministicFact(questionText, facts = {}) {
   const q = normalize(questionText).toLowerCase();
   if (!q) return null;
+  const extended = resolveExtendedDeterministicFact(questionText, facts);
+  if (extended != null) return extended;
   if (/\b(?:salary|ctc|compensation|package)\b.*\bnegotiable\b|\bnegotiable\b.*\b(?:salary|ctc|compensation|package)\b/i.test(q) && facts.ctc_negotiable) {
     return String(facts.ctc_negotiable);
   }
@@ -109,6 +115,8 @@ function expandCityVariants(city) {
 export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
   const q = normalize(questionText).toLowerCase();
   if (!optionLabels.length) return null;
+  const extended = resolveExtendedOptionSelection(questionText, optionLabels, facts);
+  if (extended?.length) return extended;
   const normalizedOptions = optionLabels.map(opt => normalize(opt));
 
   // Yes / No deterministic resolution for verified candidate attributes
@@ -317,12 +325,33 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
     }
 
     let selectedValues = null;
-    if (controlType === 'text') {
-      const det = await resolveDeterministicFact(questionText || drawerText, facts);
-      if (det) selectedValues = { values: [det], source: 'deterministic' };
-    } else {
-      const matchedOpts = resolveOptionSelection(questionText, optionLabels, facts);
-      if (matchedOpts?.length) selectedValues = { values: matchedOpts, source: 'deterministic_option' };
+    if (Array.isArray(handoverCtx.savedAnswers) && handoverCtx.savedAnswers.length > 0) {
+      const savedHit = findSavedFormAnswer(handoverCtx.savedAnswers, questionText || drawerText, {
+        site: 'naukri',
+        controlType,
+        optionLabels,
+      });
+      if (savedHit?.values?.length) {
+        selectedValues = { values: savedHit.values, source: savedHit.source || 'saved_qa' };
+        stepLog.savedAnswerId = savedHit.id;
+        if (handoverCtx.ledgerPath && savedHit.id) {
+          try {
+            recordSavedFormAnswerUse(handoverCtx.ledgerPath, savedHit.id);
+          } catch {
+            // Non-fatal: do not abort application if usage metric update fails.
+          }
+        }
+      }
+    }
+
+    if (!selectedValues) {
+      if (controlType === 'text') {
+        const det = await resolveDeterministicFact(questionText || drawerText, facts);
+        if (det) selectedValues = { values: [det], source: 'deterministic' };
+      } else {
+        const matchedOpts = resolveOptionSelection(questionText, optionLabels, facts);
+        if (matchedOpts?.length) selectedValues = { values: matchedOpts, source: 'deterministic_option' };
+      }
     }
 
     if (!selectedValues && handoverCtx.openRouter?.key) {
@@ -340,6 +369,7 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
 
     if (!selectedValues && typeof handoverCtx.requestHandover === 'function') {
       const reply = await handoverCtx.requestHandover({
+        kind: 'form_question',
         site: 'naukri',
         attemptId: handoverCtx.attemptId,
         posting_id: handoverCtx.postingId,
@@ -354,6 +384,24 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
           : (reply.value != null && String(reply.value).trim() ? [normalize(reply.value)] : []);
         if (vals.length > 0) {
           selectedValues = { values: vals, source: reply.source || 'handover' };
+          if (handoverCtx.ledgerPath && reply.saveAnswer !== false && questionText) {
+            try {
+              const saved = upsertSavedFormAnswer(handoverCtx.ledgerPath, {
+                question: questionText,
+                values: vals,
+                site: 'naukri',
+                controlType,
+                source: reply.source || 'handover',
+              });
+              stepLog.savedAnswerId = saved.id;
+              if (!Array.isArray(handoverCtx.savedAnswers)) handoverCtx.savedAnswers = [];
+              const idx = handoverCtx.savedAnswers.findIndex(item => item?.id === saved.id);
+              if (idx >= 0) handoverCtx.savedAnswers[idx] = saved;
+              else handoverCtx.savedAnswers.push(saved);
+            } catch {
+              // Non-fatal: do not block application if saving Q&A fails.
+            }
+          }
         }
       } else {
         stepLog.note = reply?.reason || 'handover_aborted';
@@ -508,6 +556,10 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
   let attempt;
   let profileMatchesLedger = false;
   let observedProfile = null;
+  const resolvedGates = [];
+  const recordGates = res => {
+    if (res?.gates?.length) resolvedGates.push(...res.gates);
+  };
   const evidence = {
     site: 'naukri',
     posting_id: job.posting_id,
@@ -520,6 +572,15 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
       await page.goto('https://www.naukri.com/mnjuser/profile', {
         waitUntil: 'domcontentloaded', timeout: 45000,
       });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'naukri',
+        stage: 'identity_verification',
+        jobUrl: job.url,
+        expectedPathPrefix: '/mnjuser/',
+        requestHandover,
+        reloadUrl: 'https://www.naukri.com/mnjuser/profile',
+        notReadyMessage: 'Naukri login or setup is required',
+      }));
       await page.waitForFunction(() => {
         const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
         return /nlogin|login/i.test(location.pathname) ||
@@ -551,12 +612,21 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     let classification;
     await benchmark.measure('naukri.job_preflight', async () => {
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'naukri',
+        stage: 'job_preflight',
+        jobUrl: job.url,
+        requestHandover,
+        reloadUrl: job.url,
+        notReadyMessage: 'Naukri login or setup is required',
+      }));
       classification = await inspectJob(page, job, command.expectedTitle);
       evidence.classification = classification;
     });
     evidence.job_capture = await capture(page, 'naukri-job-preflight');
 
     if (command.execute !== true) {
+      if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
       return {
         status: 'ready',
         job,
@@ -588,6 +658,15 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         return;
       }
       await page.goto('https://www.naukri.com/mnjuser/profile', { waitUntil: 'load', timeout: 45000 });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'naukri',
+        stage: 'resume_upload',
+        jobUrl: job.url,
+        expectedPathPrefix: '/mnjuser/',
+        requestHandover,
+        reloadUrl: 'https://www.naukri.com/mnjuser/profile',
+        notReadyMessage: 'Naukri login or setup is required',
+      }));
       await page.getByText('Resume headline', { exact: false }).first().waitFor({ state: 'visible', timeout: 30000 });
       const file = page.locator('#attachCV, input[type="file"][accept*=".pdf"]').first();
       await file.waitFor({ state: 'attached', timeout: 30000 });
@@ -629,6 +708,14 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
       if (!evidence.resume_upload?.skipped) {
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
       }
+      recordGates(await pauseForHumanGate(page, {
+        site: 'naukri',
+        stage: 'final_job_validation',
+        jobUrl: job.url,
+        requestHandover,
+        reloadUrl: job.url,
+        notReadyMessage: 'Naukri login or setup is required',
+      }));
       const fresh = await inspectJob(page, job, command.expectedTitle);
       if (fresh.status !== 'native_apply_entry') {
         throw Error('Naukri posting switched away from native Apply');
@@ -673,6 +760,8 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
           attemptId: attempt.id,
           postingId: job.posting_id,
           jobUrl: job.url,
+          ledgerPath,
+          savedAnswers: Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers : [],
           requestHandover,
           openRouter: {
             key: command.openRouterKey ?? process.env.OPENROUTER_API_KEY,
@@ -705,6 +794,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
       evidence.history = { url: page.url(), verified_applied_state: true };
     });
     evidence.history_capture = await capture(page, 'naukri-applied-history');
+    if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
     evidence.status = 'submitted';
     const evidencePath = writeAdapterEvidence(ledgerPath, 'naukri', attempt, evidence);
     updatePilotAttempt(ledgerPath, attempt.id, { status: 'submitted', evidencePath });

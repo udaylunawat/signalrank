@@ -1,0 +1,510 @@
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  advancePilotBatch,
+  deleteSavedFormAnswer,
+  recordReconciliation,
+  updateCandidatePreferences,
+  upsertSavedFormAnswer,
+} from './pilot_guard.mjs';
+import { buildSummary } from '../scripts/benchmark_summary.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_UI_PATH = resolve(__dirname, 'dashboard_ui.html');
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const KNOWN_SITES = ['hirist', 'naukri', 'cutshort', 'instahyre'];
+
+/**
+ * Validate that the requested bind host is strictly loopback.
+ */
+export function assertLoopbackHost(host) {
+  const normalized = String(host ?? '').trim().toLowerCase();
+  if (!LOOPBACK_HOSTS.has(normalized)) {
+    throw new Error(`Dashboard server must bind strictly to loopback (127.0.0.1, localhost, or ::1); got "${host}"`);
+  }
+  return normalized === '[::1]' ? '::1' : normalized;
+}
+
+function readJsonBody(req, maxBytes = 1024 * 1024) {
+  return new Promise((resolveBody, rejectBody) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        rejectBody(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolveBody({});
+        return;
+      }
+      try {
+        resolveBody(JSON.parse(raw));
+      } catch {
+        rejectBody(Object.assign(new Error('Invalid JSON request body'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', rejectBody);
+  });
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+const CUTSHORT_SAFE_PREF_KEYS = [
+  'current_city',
+  'current_salary_lpa',
+  'desired_salary_lpa',
+  'notice_period_days',
+  'notice_period_label',
+  'employment_status',
+  'notice_end_date',
+  'college',
+  'linkedin_url',
+  'achievements',
+  'intro_message',
+];
+
+function buildCutshortPreferences(ledger) {
+  const base = ledger?.cutshort_preferences && typeof ledger.cutshort_preferences === 'object'
+    ? { ...ledger.cutshort_preferences }
+    : {};
+  const cutshortSite = ledger?.sites?.cutshort && typeof ledger.sites.cutshort === 'object'
+    ? ledger.sites.cutshort
+    : {};
+  for (const key of CUTSHORT_SAFE_PREF_KEYS) {
+    if (cutshortSite[key] !== undefined) {
+      base[key] = cutshortSite[key];
+    }
+  }
+  return base;
+}
+
+function buildPortalResumeCache(ledger) {
+  const sites = ledger?.sites && typeof ledger.sites === 'object' ? ledger.sites : {};
+  const cache = {};
+  const keys = new Set([...KNOWN_SITES, ...Object.keys(sites)]);
+  for (const site of keys) {
+    const info = sites[site];
+    cache[site] = {
+      uploaded_resume_sha256: info?.uploaded_resume_sha256 ?? null,
+      uploaded_resume_name: info?.uploaded_resume_name ?? null,
+      uploaded_resume_at: info?.uploaded_resume_at ?? null,
+      status: info?.status ?? null,
+      submissions: typeof info?.submissions === 'number' ? info.submissions : 0,
+    };
+  }
+  return cache;
+}
+
+function safeBuildSummary(pilotDir) {
+  try {
+    return buildSummary(pilotDir);
+  } catch {
+    return {
+      pilot_dir: pilotDir,
+      confirmed_submissions: 0,
+      jobs: [],
+      portals: {},
+      overall: { count: 0, totals: {}, averages: {} },
+    };
+  }
+}
+
+function readLedgerSafe(ledgerPath) {
+  if (!existsSync(ledgerPath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * In-memory live assistance handover queue supporting create, list, long-poll wait, and resolve.
+ */
+export function createHandoverStore() {
+  const pending = new Map();
+  const resolved = new Map();
+  const waiters = new Map();
+
+  function create(payload = {}) {
+    const token = typeof payload.token === 'string' && payload.token.trim()
+      ? payload.token.trim()
+      : randomUUID();
+    const handover = {
+      token,
+      kind: payload.kind || 'form_question',
+      site: payload.site || 'unknown',
+      stage: payload.stage || '',
+      jobUrl: payload.jobUrl || '',
+      observedUrl: payload.observedUrl || '',
+      reason: payload.reason || '',
+      instructions: payload.instructions || '',
+      questionText: payload.questionText || payload.question || '',
+      controlType: payload.controlType || 'text',
+      options: Array.isArray(payload.options) ? payload.options : [],
+      created_at: payload.created_at || new Date().toISOString(),
+    };
+    pending.set(token, handover);
+    return handover;
+  }
+
+  function listPending() {
+    return [...pending.values()];
+  }
+
+  function getPending(token) {
+    return pending.get(token) || null;
+  }
+
+  function resolveHandover(token, reply) {
+    const handover = pending.get(token);
+    if (!handover) return null;
+    pending.delete(token);
+    resolved.set(token, { handover, reply });
+    const list = waiters.get(token) || [];
+    waiters.delete(token);
+    for (const notify of list) {
+      notify({ resolved: true, reply });
+    }
+    return { handover, reply };
+  }
+
+  function wait(token, timeoutMs = 120000, signal = null) {
+    if (resolved.has(token)) {
+      return Promise.resolve({ resolved: true, reply: resolved.get(token).reply });
+    }
+    if (!pending.has(token)) {
+      return Promise.resolve(null);
+    }
+    const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || 120000, 50), 600000);
+    return new Promise((resolveWait) => {
+      let settled = false;
+      const finish = (outcome) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        const list = waiters.get(token);
+        if (list) {
+          const idx = list.indexOf(finish);
+          if (idx >= 0) list.splice(idx, 1);
+          if (list.length === 0) waiters.delete(token);
+        }
+        resolveWait(outcome);
+      };
+      const onAbort = () => finish({ resolved: false, aborted: true });
+      const timer = setTimeout(() => finish({ resolved: false, timeout: true }), clampedTimeout);
+      if (signal) {
+        if (signal.aborted) {
+          clearTimeout(timer);
+          resolveWait({ resolved: false, aborted: true });
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (!waiters.has(token)) waiters.set(token, []);
+      waiters.get(token).push(finish);
+    });
+  }
+
+  function closeAll() {
+    for (const [token, list] of waiters.entries()) {
+      for (const notify of list) {
+        notify({ resolved: false, timeout: true, closed: true });
+      }
+      waiters.delete(token);
+    }
+  }
+
+  return { create, listPending, getPending, resolve: resolveHandover, wait, closeAll };
+}
+
+function buildStatePayload({ pilotDir, ledgerPath, handoverStore }) {
+  const ledger = readLedgerSafe(ledgerPath);
+  return {
+    pilot_dir: pilotDir,
+    ledger_path: ledgerPath,
+    candidate: ledger.candidate ?? '',
+    email: ledger.email ?? '',
+    candidate_facts: ledger.candidate_facts ?? {},
+    cutshort_preferences: buildCutshortPreferences(ledger),
+    saved_form_answers: Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers : [],
+    active_batch: ledger.playwright_batch ?? null,
+    batch_history_count: Array.isArray(ledger.playwright_batch_history)
+      ? ledger.playwright_batch_history.length
+      : 0,
+    attempts: Array.isArray(ledger.playwright_attempts) ? ledger.playwright_attempts : [],
+    reconciliations: Array.isArray(ledger.reconciliations) ? ledger.reconciliations : [],
+    portal_resume_cache: buildPortalResumeCache(ledger),
+    summary: safeBuildSummary(pilotDir),
+    pending_handovers: handoverStore.listPending(),
+  };
+}
+
+/**
+ * Start the local loopback-only AutoApply control & live-assistance dashboard server.
+ */
+export async function startDashboardServer({
+  pilotDir,
+  ledgerPath,
+  host = '127.0.0.1',
+  port = 4317,
+  uiPath = DEFAULT_UI_PATH,
+} = {}) {
+  const safeHost = assertLoopbackHost(host);
+  if (!pilotDir && !ledgerPath) {
+    throw new Error('Either pilotDir or ledgerPath is required');
+  }
+  const resolvedLedgerPath = ledgerPath
+    ? resolve(ledgerPath)
+    : resolve(pilotDir, 'pilot-ledger.json');
+  const resolvedPilotDir = pilotDir
+    ? resolve(pilotDir)
+    : dirname(resolvedLedgerPath);
+
+  const handoverStore = createHandoverStore();
+  const sseClients = new Set();
+
+  function broadcast(event, data = {}) {
+    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(payload);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  const server = createServer(async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url || '/', `http://${safeHost}`);
+      const pathname = reqUrl.pathname;
+      const method = (req.method || 'GET').toUpperCase();
+
+      if (method === 'GET' && pathname === '/favicon.ico') {
+        res.writeHead(204, { 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/') {
+        const html = readFileSync(uiPath, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:;",
+        });
+        res.end(html);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/state') {
+        sendJson(res, 200, buildStatePayload({
+          pilotDir: resolvedPilotDir,
+          ledgerPath: resolvedLedgerPath,
+          handoverStore,
+        }));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        res.write(': connected\n\n');
+        sseClients.add(res);
+        req.on('close', () => {
+          sseClients.delete(res);
+        });
+        return;
+      }
+
+      if (method === 'PUT' && pathname === '/api/preferences') {
+        const body = await readJsonBody(req);
+        const updated = updateCandidatePreferences(resolvedLedgerPath, body);
+        broadcast('state_changed', { reason: 'preferences_updated' });
+        sendJson(res, 200, { ok: true, ...updated });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/saved-answers') {
+        const body = await readJsonBody(req);
+        const entry = upsertSavedFormAnswer(resolvedLedgerPath, body);
+        broadcast('state_changed', { reason: 'saved_answer_upserted', id: entry?.id });
+        sendJson(res, 201, { ok: true, entry });
+        return;
+      }
+
+      const savedAnswerMatch = /^\/api\/saved-answers\/([^/]+)$/.exec(pathname);
+      if (savedAnswerMatch) {
+        const id = decodeURIComponent(savedAnswerMatch[1]);
+        if (method === 'PUT') {
+          const body = await readJsonBody(req);
+          const entry = upsertSavedFormAnswer(resolvedLedgerPath, { ...body, id });
+          broadcast('state_changed', { reason: 'saved_answer_updated', id });
+          sendJson(res, 200, { ok: true, entry });
+          return;
+        }
+        if (method === 'DELETE') {
+          const result = deleteSavedFormAnswer(resolvedLedgerPath, id);
+          broadcast('state_changed', { reason: 'saved_answer_deleted', id });
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+      }
+
+      if (method === 'POST' && pathname === '/api/batch/advance') {
+        const body = await readJsonBody(req);
+        const batch = advancePilotBatch(resolvedLedgerPath, body);
+        broadcast('state_changed', { reason: 'batch_advanced', batch_id: batch.id });
+        sendJson(res, 200, { ok: true, batch });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/reconcile') {
+        const body = await readJsonBody(req);
+        const reconciliation = recordReconciliation(resolvedLedgerPath, body);
+        broadcast('state_changed', { reason: 'attempt_reconciled', attempt_id: reconciliation.attempt_id });
+        sendJson(res, 200, { ok: true, reconciliation });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/handover') {
+        const body = await readJsonBody(req);
+        const handover = handoverStore.create(body);
+        broadcast('handover_created', { token: handover.token, handover });
+        sendJson(res, 201, { token: handover.token, handover });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/handovers') {
+        sendJson(res, 200, { pending: handoverStore.listPending() });
+        return;
+      }
+
+      const waitMatch = /^\/api\/handover\/([^/]+)\/wait$/.exec(pathname);
+      if (method === 'GET' && waitMatch) {
+        const token = decodeURIComponent(waitMatch[1]);
+        const timeoutMs = Number(reqUrl.searchParams.get('timeoutMs') ?? 120000);
+        const controller = new AbortController();
+        req.on('close', () => controller.abort());
+        const outcome = await handoverStore.wait(token, timeoutMs, controller.signal);
+        if (!outcome) {
+          sendJson(res, 404, { error: 'Unknown handover token' });
+          return;
+        }
+        if (!res.writableEnded) {
+          sendJson(res, 200, outcome);
+        }
+        return;
+      }
+
+      const resolveMatch = /^\/api\/handover\/([^/]+)\/resolve$/.exec(pathname);
+      if (method === 'POST' && resolveMatch) {
+        const token = decodeURIComponent(resolveMatch[1]);
+        const body = await readJsonBody(req);
+        const action = body.action || (body.abort ? 'abort' : 'resume');
+        const abort = action === 'abort' || body.abort === true;
+        const source = body.source || 'dashboard_ui';
+        const reply = {
+          op: 'answer',
+          action,
+          abort,
+          ...(body.values !== undefined ? { values: body.values } : {}),
+          ...(body.value !== undefined ? { value: body.value } : {}),
+          ...(body.saveAnswer !== undefined ? { saveAnswer: body.saveAnswer } : {}),
+          ...(body.reason ? { reason: body.reason } : {}),
+          source,
+          resolved_at: new Date().toISOString(),
+        };
+
+        const handover = handoverStore.getPending(token);
+        if (!handover) {
+          sendJson(res, 404, { error: 'Unknown or already resolved handover token' });
+          return;
+        }
+
+        let savedEntry = null;
+        if (handover.kind === 'form_question' && !abort && body.saveAnswer !== false && handover.questionText) {
+          const vals = Array.isArray(body.values)
+            ? body.values.map((v) => String(v ?? '').trim()).filter(Boolean)
+            : (body.value != null && String(body.value).trim() ? [String(body.value).trim()] : []);
+          if (vals.length > 0) {
+            savedEntry = upsertSavedFormAnswer(resolvedLedgerPath, {
+              question: handover.questionText,
+              answer: vals.length === 1 ? vals[0] : undefined,
+              values: vals,
+              site: handover.site || 'all',
+              controlType: handover.controlType || 'text',
+              source,
+            });
+          }
+        }
+
+        const result = handoverStore.resolve(token, reply);
+        if (!result) {
+          sendJson(res, 404, { error: 'Unknown or already resolved handover token' });
+          return;
+        }
+
+        broadcast('handover_resolved', { token, handover, reply });
+        broadcast('state_changed', { reason: 'handover_resolved', token });
+        sendJson(res, 200, { ok: true, token, reply, saved_entry: savedEntry });
+        return;
+      }
+
+      sendJson(res, 404, { error: 'Not found' });
+    } catch (error) {
+      const status = error?.statusCode || 400;
+      sendJson(res, status, { error: String(error?.message || 'Request failed') });
+    }
+  });
+
+  await new Promise((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(port, safeHost, () => {
+      server.removeListener('error', rejectListen);
+      resolveListen();
+    });
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  const hostForUrl = safeHost === '::1' ? '[::1]' : safeHost;
+  const url = `http://${hostForUrl}:${actualPort}`;
+
+  const close = () => new Promise((resolveClose) => {
+    handoverStore.closeAll();
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {}
+    }
+    sseClients.clear();
+    server.closeAllConnections?.();
+    server.close(() => resolveClose());
+  });
+
+  return { server, url, port: actualPort, close, handoverStore };
+}

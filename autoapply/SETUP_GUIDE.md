@@ -35,7 +35,7 @@ npm test
 python3 -m unittest discover -s tests -v
 ```
 
-Expected baseline: `123/123` Node tests passing and `24/24` Python tests passing.
+Expected baseline: `140/140` Node tests passing and `24/24` Python tests passing.
 
 ---
 
@@ -118,7 +118,11 @@ Use only **truthful, user-confirmed facts** (unknown facts intentionally block s
     "notice_days": 60,
     "notice_period_label": "2 months",
     "current_ctc_lpa": 24,
+    "fixed_ctc_lpa": 20,
+    "variable_ctc_lpa": 4,
     "expected_ctc_lpa": 36,
+    "serving_notice": "No",
+    "work_mode": "Hybrid",
     "college": "Example Institute of Technology",
     "linkedin_url": "https://www.linkedin.com/in/alex-example-placeholder",
     "willing_to_relocate": "Yes",
@@ -177,7 +181,8 @@ Use only **truthful, user-confirmed facts** (unknown facts intentionally block s
     ],
     "authorization": "Explicit batch 001: up to 1 verified submission per active portal."
   },
-  "playwright_attempts": []
+  "playwright_attempts": [],
+  "saved_form_answers": []
 }
 ```
 
@@ -235,6 +240,31 @@ node scripts/playwright_pilot.mjs \
 ```
 
 This creates `private/my-playwright-profile/`, opens `cutshort.io`, `hirist.com`, and `naukri.com`, and emits `{"status":"manual_login_ready",...}`. Log in manually on each tab before sending apply commands.
+
+### Option C: Launch the Local Control & Live Assistance Dashboard (Recommended for Interactive Runs)
+
+Start the **loopback-only** (`127.0.0.1`) Control & Live Assistance Dashboard in a separate terminal:
+
+```bash
+node scripts/dashboard_server.mjs --pilot-dir "$AUTOAPPLY_PILOT_DIR"
+```
+
+*(By default this binds to `http://127.0.0.1:4317` and prints a `dashboard_ready` JSON line.)*
+
+Then pass `--dashboard-url http://127.0.0.1:4317` (or export `AUTOAPPLY_DASHBOARD_URL=http://127.0.0.1:4317`) when launching the pilot daemon:
+
+```bash
+node scripts/playwright_pilot.mjs \
+  --pilot-dir "$AUTOAPPLY_PILOT_DIR" \
+  --attach-existing \
+  --dashboard-url http://127.0.0.1:4317
+```
+
+The dashboard provides:
+- **Overview & Batch Control**: Live KPIs, per-portal status, batch rotation (`advance-batch`), and reconciliation (`reconcile`) backed by locked atomic `pilot_guard.mjs` mutations.
+- **Assistance Inbox (Pause & Resume)**: When an adapter encounters a **CAPTCHA / Cloudflare Turnstile**, **login/session expiry**, **mobile OTP**, or an **unknown form question**, AutoApply **never bypasses** the gate — it pauses the run and surfaces a card in the Assistance Inbox. Complete the challenge or login manually in Chrome and click **Resume** (or click **Abort** to fail closed).
+- **Candidate Preferences**: Edit `candidate`, `email`, `fixed_ctc_lpa`, `variable_ctc_lpa`, `current_ctc_lpa`, `expected_ctc_lpa`, `notice_days`, `notice_period_label`, `serving_notice`, `work_mode`, `preferred_locations`, `relocation_cities`, `skill_experience_years`, and Cutshort onboarding preferences directly in the UI.
+- **Saved Q&A Bank (`saved_form_answers`)**: View, add, edit, or delete reusable form answers (`all` or per-portal). Answers submitted through the Assistance Inbox `form_question` prompt are automatically saved to `saved_form_answers` in `pilot-ledger.json` and reused deterministically on future applications.
 
 ---
 

@@ -4,6 +4,7 @@ import {
   statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { resolve } from 'node:path';
+import { normalizeQuestionKey, normalizeSavedAnswerValues } from './form_answers.mjs';
 
 const hosts = {
   cutshort: ['cutshort.io', 'www.cutshort.io'],
@@ -293,5 +294,314 @@ export function recordReconciliation(ledgerPath, {
     };
     ledger.reconciliations.push(entry);
     return { ...entry };
+  });
+}
+
+const NUMERIC_OR_STRING_FACT_FIELDS = new Set([
+  'current_ctc_lpa',
+  'fixed_ctc_lpa',
+  'variable_ctc_lpa',
+  'expected_ctc_lpa',
+  'notice_days',
+  'experience_years',
+  'relevant_experience_years',
+]);
+const ARRAY_FACT_FIELDS = new Set(['relocation_cities', 'preferred_locations']);
+const CUTSHORT_PREF_FIELDS = [
+  'current_city',
+  'current_salary_lpa',
+  'desired_salary_lpa',
+  'notice_period_days',
+  'notice_period_label',
+  'employment_status',
+  'notice_end_date',
+  'college',
+  'linkedin_url',
+  'achievements',
+  'intro_message',
+];
+const CUTSHORT_NUMERIC_FIELDS = new Set([
+  'current_salary_lpa',
+  'desired_salary_lpa',
+  'notice_period_days',
+]);
+const FACT_TO_CUTSHORT_MAP = [
+  ['city', 'current_city'],
+  ['current_ctc_lpa', 'current_salary_lpa'],
+  ['expected_ctc_lpa', 'desired_salary_lpa'],
+  ['notice_days', 'notice_period_days'],
+  ['notice_period_label', 'notice_period_label'],
+  ['employment_status', 'employment_status'],
+  ['notice_end_date', 'notice_end_date'],
+  ['college', 'college'],
+  ['linkedin_url', 'linkedin_url'],
+];
+const ALLOWED_QA_SITES = new Set(['all', 'naukri', 'hirist', 'cutshort', 'instahyre']);
+const ALLOWED_QA_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'chip']);
+
+function normalizeNumericOrString(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
+    return trimmed;
+  }
+  return null;
+}
+
+function normalizeStringArray(value) {
+  if (Array.isArray(value)) {
+    return value.map(item => String(item ?? '').trim()).filter(Boolean);
+  }
+  if (typeof value === 'string') {
+    return value.split(',').map(item => item.trim()).filter(Boolean);
+  }
+  return null;
+}
+
+function normalizeSkillExperienceMap(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const normalized = {};
+  for (const [rawSkill, rawExp] of Object.entries(value)) {
+    const skill = String(rawSkill ?? '').trim();
+    if (!skill) continue;
+    const exp = normalizeNumericOrString(rawExp);
+    if (exp !== null) normalized[skill] = exp;
+  }
+  return normalized;
+}
+
+function applyFactField(target, key, rawVal) {
+  if (rawVal === undefined) return;
+  if (rawVal === null || (typeof rawVal === 'string' && rawVal.trim() === '')) {
+    delete target[key];
+    return;
+  }
+  if (ARRAY_FACT_FIELDS.has(key)) {
+    const arr = normalizeStringArray(rawVal);
+    if (arr === null) delete target[key];
+    else target[key] = arr;
+    return;
+  }
+  if (key === 'skill_experience_years') {
+    const map = normalizeSkillExperienceMap(rawVal);
+    if (map === null) delete target[key];
+    else target[key] = map;
+    return;
+  }
+  if (NUMERIC_OR_STRING_FACT_FIELDS.has(key)) {
+    const val = normalizeNumericOrString(rawVal);
+    if (val === null) delete target[key];
+    else target[key] = val;
+    return;
+  }
+  if (typeof rawVal === 'string') {
+    const trimmed = rawVal.trim();
+    if (!trimmed) delete target[key];
+    else target[key] = trimmed;
+    return;
+  }
+  if (typeof rawVal === 'number') {
+    if (Number.isFinite(rawVal)) target[key] = rawVal;
+    else delete target[key];
+    return;
+  }
+  if (typeof rawVal === 'boolean') {
+    target[key] = rawVal;
+    return;
+  }
+  if (Array.isArray(rawVal)) {
+    target[key] = rawVal.map(v => (typeof v === 'string' ? v.trim() : v)).filter(v => v !== '' && v != null);
+    return;
+  }
+  if (typeof rawVal === 'object') {
+    target[key] = { ...rawVal };
+  }
+}
+
+function applyCutshortField(cutshort, field, rawVal) {
+  if (rawVal === undefined) return;
+  if (rawVal === null || (typeof rawVal === 'string' && rawVal.trim() === '')) {
+    delete cutshort[field];
+    return;
+  }
+  if (CUTSHORT_NUMERIC_FIELDS.has(field)) {
+    const val = normalizeNumericOrString(rawVal);
+    if (val === null) delete cutshort[field];
+    else cutshort[field] = val;
+    return;
+  }
+  const trimmed = String(rawVal).trim();
+  if (!trimmed) delete cutshort[field];
+  else cutshort[field] = trimmed;
+}
+
+export function updateCandidatePreferences(ledgerPath, {
+  candidate,
+  email,
+  candidateFacts,
+  cutshortPreferences,
+  now = new Date().toISOString(),
+} = {}) {
+  return mutate(ledgerPath, ledger => {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      ledger.candidate = candidate.trim();
+    }
+    if (typeof email === 'string' && email.trim()) {
+      ledger.email = email.trim();
+    }
+
+    if (!ledger.candidate_facts || typeof ledger.candidate_facts !== 'object' || Array.isArray(ledger.candidate_facts)) {
+      ledger.candidate_facts = {};
+    }
+    const hasFactsInput = candidateFacts && typeof candidateFacts === 'object' && !Array.isArray(candidateFacts);
+    if (hasFactsInput) {
+      for (const [key, rawVal] of Object.entries(candidateFacts)) {
+        applyFactField(ledger.candidate_facts, key, rawVal);
+      }
+    }
+
+    const hasCutshortInput = cutshortPreferences && typeof cutshortPreferences === 'object' && !Array.isArray(cutshortPreferences);
+    const hasExistingCutshort = ledger.sites?.cutshort && typeof ledger.sites.cutshort === 'object' && !Array.isArray(ledger.sites.cutshort);
+    if (hasCutshortInput || hasExistingCutshort) {
+      if (!ledger.sites || typeof ledger.sites !== 'object' || Array.isArray(ledger.sites)) {
+        ledger.sites = {};
+      }
+      if (!ledger.sites.cutshort || typeof ledger.sites.cutshort !== 'object' || Array.isArray(ledger.sites.cutshort)) {
+        ledger.sites.cutshort = {};
+      }
+      const cutshort = ledger.sites.cutshort;
+
+      for (const [factKey, cutshortKey] of FACT_TO_CUTSHORT_MAP) {
+        const overriddenByCutshort = hasCutshortInput && Object.hasOwn(cutshortPreferences, cutshortKey) && cutshortPreferences[cutshortKey] !== undefined;
+        if (overriddenByCutshort) continue;
+        if (hasFactsInput && Object.hasOwn(candidateFacts, factKey) && candidateFacts[factKey] !== undefined) {
+          applyCutshortField(cutshort, cutshortKey, ledger.candidate_facts[factKey] ?? null);
+        } else if (cutshort[cutshortKey] === undefined && ledger.candidate_facts[factKey] !== undefined) {
+          applyCutshortField(cutshort, cutshortKey, ledger.candidate_facts[factKey]);
+        }
+      }
+
+      if (hasCutshortInput) {
+        for (const field of CUTSHORT_PREF_FIELDS) {
+          if (Object.hasOwn(cutshortPreferences, field)) {
+            applyCutshortField(cutshort, field, cutshortPreferences[field]);
+          }
+        }
+      }
+    }
+
+    ledger.preferences_updated_at = now;
+    return {
+      candidate: ledger.candidate,
+      email: ledger.email,
+      candidate_facts: { ...ledger.candidate_facts },
+      cutshort: ledger.sites?.cutshort ? { ...ledger.sites.cutshort } : null,
+    };
+  });
+}
+
+export function upsertSavedFormAnswer(ledgerPath, {
+  id,
+  question,
+  answer,
+  values,
+  site = 'all',
+  controlType = 'any',
+  source = 'manual',
+  now = new Date().toISOString(),
+} = {}) {
+  const trimmedQuestion = typeof question === 'string' ? question.trim() : '';
+  if (!trimmedQuestion) throw Error('Question is required');
+  const normalizedValues = normalizeSavedAnswerValues(answer, values);
+  if (normalizedValues.length === 0) throw Error('Answer or values required');
+  if (typeof site !== 'string' || !ALLOWED_QA_SITES.has(site)) {
+    throw Error(`Unsupported site: ${site}`);
+  }
+  if (typeof controlType !== 'string' || !ALLOWED_QA_CONTROL_TYPES.has(controlType)) {
+    throw Error(`Unsupported controlType: ${controlType}`);
+  }
+
+  const normalized_question = normalizeQuestionKey(trimmedQuestion);
+  const normalizedSource = typeof source === 'string' && source.trim() ? source.trim() : 'manual';
+
+  return mutate(ledgerPath, ledger => {
+    if (!Array.isArray(ledger.saved_form_answers)) ledger.saved_form_answers = [];
+    const list = ledger.saved_form_answers;
+
+    let existing = null;
+    if (id !== undefined && id !== null && String(id).trim() !== '') {
+      existing = list.find(item => item && item.id === id);
+      if (!existing) throw Error(`Unknown saved form answer: ${id}`);
+    } else {
+      existing = list.find(item =>
+        item &&
+        item.site === site &&
+        (normalized_question
+          ? item.normalized_question === normalized_question
+          : String(item.question ?? '').trim().toLowerCase() === trimmedQuestion.toLowerCase()),
+      );
+    }
+
+    if (existing) {
+      Object.assign(existing, {
+        question: trimmedQuestion,
+        normalized_question,
+        answer: normalizedValues.join(', '),
+        values: normalizedValues,
+        site,
+        control_type: controlType,
+        source: normalizedSource,
+        use_count: Number.isFinite(existing.use_count) ? existing.use_count : 0,
+        created_at: existing.created_at ?? now,
+        updated_at: now,
+        last_used_at: existing.last_used_at ?? null,
+      });
+      return { ...existing, values: [...existing.values] };
+    }
+
+    const entry = {
+      id: randomUUID(),
+      question: trimmedQuestion,
+      normalized_question,
+      answer: normalizedValues.join(', '),
+      values: normalizedValues,
+      site,
+      control_type: controlType,
+      source: normalizedSource,
+      use_count: 0,
+      created_at: now,
+      updated_at: now,
+      last_used_at: null,
+    };
+    list.push(entry);
+    return { ...entry, values: [...entry.values] };
+  });
+}
+
+export function deleteSavedFormAnswer(ledgerPath, id) {
+  if (typeof id !== 'string' || !id.trim()) {
+    throw Error('Saved form answer ID required');
+  }
+  return mutate(ledgerPath, ledger => {
+    const list = Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers : [];
+    const index = list.findIndex(item => item && item.id === id);
+    if (index === -1) throw Error(`Unknown saved form answer: ${id}`);
+    list.splice(index, 1);
+    ledger.saved_form_answers = list;
+    return { deleted: true, id };
+  });
+}
+
+export function recordSavedFormAnswerUse(ledgerPath, id, { now = new Date().toISOString() } = {}) {
+  if (typeof id !== 'string' || !id.trim()) return null;
+  return mutate(ledgerPath, ledger => {
+    const list = Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers : [];
+    const entry = list.find(item => item && item.id === id);
+    if (!entry) return null;
+    entry.use_count = (Number.isFinite(entry.use_count) ? entry.use_count : 0) + 1;
+    entry.last_used_at = now;
+    return { ...entry, values: Array.isArray(entry.values) ? [...entry.values] : [] };
   });
 }

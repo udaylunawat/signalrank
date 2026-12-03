@@ -170,6 +170,7 @@ export async function runAutonomousBatch({
   capture,
   benchmark = new PilotBenchmark(),
   command = {},
+  requestHandover,
 }) {
   const execute = Boolean(command.execute);
   const limit = command.limit ?? 3;
@@ -235,7 +236,14 @@ export async function runAutonomousBatch({
       const adapter = await adapters[item.site]();
       const outcome = await benchmark.measure(
         `job.${item.site}`,
-        () => adapter.run({ context, ledgerPath, capture, benchmark: jobBenchmark, command: jobCommand }),
+        () => adapter.run({
+          context,
+          ledgerPath,
+          capture,
+          benchmark: jobBenchmark,
+          command: jobCommand,
+          requestHandover,
+        }),
         { category: 'execution' },
       );
       const elapsed_ms = performance.now() - t0;

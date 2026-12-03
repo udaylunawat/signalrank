@@ -1,0 +1,354 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  findSavedFormAnswer,
+  normalizeQuestionKey,
+  normalizeSavedAnswerValues,
+  resolveExtendedDeterministicFact,
+  resolveExtendedOptionSelection,
+} from '../autoapply/form_answers.mjs';
+import {
+  deleteSavedFormAnswer,
+  recordSavedFormAnswerUse,
+  updateCandidatePreferences,
+  upsertSavedFormAnswer,
+} from '../autoapply/pilot_guard.mjs';
+
+function makeLedgerFixture(t, initialLedger = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'form-answers-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify(initialLedger, null, 2));
+  return { dir, ledgerPath };
+}
+
+test('normalizeQuestionKey strips filler words, quotes, and punctuation while preserving tech tokens', () => {
+  assert.equal(
+    normalizeQuestionKey('  Please enter your "Current CTC" (in LPA)?  '),
+    'current ctc in lpa',
+  );
+  assert.equal(
+    normalizeQuestionKey('Kindly share your C++ / Node.js experience %'),
+    'c++ / node.js experience %',
+  );
+});
+
+test('normalizeSavedAnswerValues normalizes arrays and scalar answers', () => {
+  assert.deepEqual(normalizeSavedAnswerValues('ignored', [' Bengaluru ', '', 'Pune ']), ['Bengaluru', 'Pune']);
+  assert.deepEqual(normalizeSavedAnswerValues([' Java ', ' Playwright ']), ['Java', 'Playwright']);
+  assert.deepEqual(normalizeSavedAnswerValues('  60 days  '), ['60 days']);
+  assert.deepEqual(normalizeSavedAnswerValues('   ', []), []);
+  assert.deepEqual(normalizeSavedAnswerValues(null, undefined), []);
+});
+
+test('findSavedFormAnswer prioritizes site-specific and most-recent entries and matches control types', () => {
+  const savedAnswers = [
+    {
+      id: 'qa-all-old',
+      question: 'Current CTC',
+      normalized_question: 'current ctc',
+      answer: '18 LPA',
+      values: ['18 LPA'],
+      site: 'all',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'qa-naukri',
+      question: 'Please enter your current CTC',
+      normalized_question: 'current ctc',
+      answer: '20 LPA',
+      values: ['20 LPA'],
+      site: 'naukri',
+      updated_at: '2026-01-02T00:00:00.000Z',
+    },
+    {
+      id: 'qa-cutshort-only',
+      question: 'Desired work mode',
+      normalized_question: 'desired work mode',
+      answer: 'Remote',
+      values: ['Remote'],
+      site: 'cutshort',
+      updated_at: '2026-01-03T00:00:00.000Z',
+    },
+    {
+      id: 'qa-locations',
+      question: 'Preferred work locations',
+      normalized_question: 'preferred work locations',
+      answer: 'Bengaluru, Pune',
+      values: ['Bengaluru', 'Pune'],
+      site: 'all',
+      updated_at: '2026-01-04T00:00:00.000Z',
+    },
+    {
+      id: 'qa-short',
+      question: 'City',
+      normalized_question: 'city',
+      answer: 'Pune',
+      values: ['Pune'],
+      site: 'all',
+      updated_at: '2026-01-05T00:00:00.000Z',
+    },
+  ];
+
+  const naukriHit = findSavedFormAnswer(savedAnswers, 'Current CTC', {
+    site: 'naukri',
+    controlType: 'text',
+  });
+  assert.equal(naukriHit.id, 'qa-naukri');
+  assert.deepEqual(naukriHit.values, ['20 LPA']);
+  assert.equal(naukriHit.source, 'saved_qa');
+
+  const hiristHit = findSavedFormAnswer(savedAnswers, 'Current CTC', {
+    site: 'hirist',
+    controlType: 'text',
+  });
+  assert.equal(hiristHit.id, 'qa-all-old');
+
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Desired work mode', { site: 'naukri', controlType: 'text' }),
+    null,
+  );
+
+  // Containment match when >= 8 chars
+  const containmentHit = findSavedFormAnswer(savedAnswers, 'What are your preferred work locations in India?', {
+    site: 'naukri',
+    controlType: 'checkbox',
+    optionLabels: ['Mumbai', 'Bengaluru (BLR)', 'Pune', 'Hyderabad'],
+  });
+  assert.equal(containmentHit.id, 'qa-locations');
+  assert.deepEqual(containmentHit.values, ['Bengaluru (BLR)', 'Pune']);
+
+  // Radio returns single matched option
+  const radioHit = findSavedFormAnswer(savedAnswers, 'Preferred work locations', {
+    site: 'naukri',
+    controlType: 'radio',
+    optionLabels: ['Bengaluru', 'Pune'],
+  });
+  assert.deepEqual(radioHit.values, ['Bengaluru']);
+
+  // Short keys (< 8 chars) do not trigger containment false positives
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Current city of residence', { site: 'all', controlType: 'text' }),
+    null,
+  );
+});
+
+test('resolveExtendedDeterministicFact and resolveExtendedOptionSelection resolve extended facts', () => {
+  const facts = {
+    fixed_ctc_lpa: 18,
+    variable_ctc_lpa: 2.5,
+    notice_end_date: '2026-05-31',
+    serving_notice: 'Yes',
+    work_mode: 'Hybrid',
+    shift_flexible: 'No',
+    relevant_experience_years: 7,
+    preferred_locations: ['Bengaluru', 'Pune'],
+    linkedin_url: 'https://linkedin.com/in/synthetic-candidate',
+    college: 'Synthetic Institute of Technology',
+  };
+
+  assert.equal(resolveExtendedDeterministicFact('What is your variable CTC component in LPA?', facts), '2.5');
+  assert.equal(resolveExtendedDeterministicFact('Fixed CTC in LPA', facts), '18');
+  assert.equal(resolveExtendedDeterministicFact('Last working day', facts), '2026-05-31');
+  assert.equal(resolveExtendedDeterministicFact('Are you currently serving notice?', facts), 'Yes');
+  assert.equal(resolveExtendedDeterministicFact('Preferred work mode', facts), 'Hybrid');
+  assert.equal(resolveExtendedDeterministicFact('Are you flexible with rotational shift?', facts), 'No');
+  assert.equal(resolveExtendedDeterministicFact('Relevant work experience in years', facts), '7');
+  assert.equal(resolveExtendedDeterministicFact('Preferred work locations', facts), 'Bengaluru, Pune');
+  assert.equal(resolveExtendedDeterministicFact('LinkedIn profile URL', facts), 'https://linkedin.com/in/synthetic-candidate');
+  assert.equal(resolveExtendedDeterministicFact('College / University name', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Unrelated question', facts), null);
+
+  assert.deepEqual(
+    resolveExtendedOptionSelection('Are you currently serving notice?', ['Yes', 'No'], facts),
+    ['Yes'],
+  );
+  assert.deepEqual(
+    resolveExtendedOptionSelection('Flexible with night shift?', ['Yes', 'No'], facts),
+    ['No'],
+  );
+  assert.deepEqual(
+    resolveExtendedOptionSelection('Preferred work arrangement', ['Remote', 'Hybrid (3 days)', 'Onsite'], facts),
+    ['Hybrid (3 days)'],
+  );
+});
+
+test('updateCandidatePreferences updates facts, preserves historical fields, and syncs cutshort safely', t => {
+  const { ledgerPath } = makeLedgerFixture(t, {
+    candidate: 'Old Name',
+    email: 'old@synthetic.test',
+    playwright_batch: { id: 'batch-1', limits: { naukri: 1 }, deferred: ['instahyre'] },
+    playwright_batch_history: [{ id: 'batch-0', limits: { hirist: 1 }, deferred: [] }],
+    playwright_attempts: [{ id: 'att-1', batch_id: 'batch-1', site: 'naukri', key: 'naukri:123', status: 'submitted' }],
+    reconciliations: [{ attempt_id: 'att-1', key: 'naukri:123', status_observed: 'submitted_observed' }],
+    candidate_facts: {
+      stale_field: 'keep-until-cleared',
+      city: 'Mumbai',
+    },
+    sites: {
+      cutshort: {
+        uploaded_resume_sha256: 'a'.repeat(64),
+        uploaded_resume_account_hash: 'b'.repeat(64),
+        pending: ['college selection'],
+        status: 'submitted_and_history_verified',
+      },
+    },
+  });
+
+  const res = updateCandidatePreferences(ledgerPath, {
+    candidate: '  Synthetic Candidate  ',
+    email: '  candidate@synthetic.test  ',
+    candidateFacts: {
+      stale_field: '',
+      city: ' Bengaluru ',
+      current_ctc_lpa: ' 22.5 ',
+      fixed_ctc_lpa: 20,
+      variable_ctc_lpa: '2.5',
+      expected_ctc_lpa: '30',
+      notice_days: '60',
+      experience_years: '8',
+      relevant_experience_years: 6.5,
+      relocation_cities: [' Bengaluru ', '', 'Pune '],
+      preferred_locations: 'Bengaluru, Hyderabad, ',
+      skill_experience_years: { ' Playwright ': '4', Java: 7, empty: '' },
+      linkedin_url: ' https://linkedin.com/in/synthetic ',
+    },
+    cutshortPreferences: {
+      achievements: ' Built synthetic test harness ',
+      intro_message: ' Hello from synthetic candidate ',
+      employment_status: 'On notice period',
+      uploaded_resume_sha256: 'c'.repeat(64),
+      status: 'should_not_overwrite',
+    },
+    now: '2026-12-03T10:00:00.000Z',
+  });
+
+  assert.equal(res.candidate, 'Synthetic Candidate');
+  assert.equal(res.email, 'candidate@synthetic.test');
+  assert.equal(res.candidate_facts.stale_field, undefined);
+  assert.equal(res.candidate_facts.city, 'Bengaluru');
+  assert.equal(res.candidate_facts.current_ctc_lpa, 22.5);
+  assert.equal(res.candidate_facts.notice_days, 60);
+  assert.deepEqual(res.candidate_facts.relocation_cities, ['Bengaluru', 'Pune']);
+  assert.deepEqual(res.candidate_facts.preferred_locations, ['Bengaluru', 'Hyderabad']);
+  assert.deepEqual(res.candidate_facts.skill_experience_years, { Playwright: 4, Java: 7 });
+
+  assert.equal(res.cutshort.current_city, 'Bengaluru');
+  assert.equal(res.cutshort.current_salary_lpa, 22.5);
+  assert.equal(res.cutshort.desired_salary_lpa, 30);
+  assert.equal(res.cutshort.notice_period_days, 60);
+  assert.equal(res.cutshort.linkedin_url, 'https://linkedin.com/in/synthetic');
+  assert.equal(res.cutshort.achievements, 'Built synthetic test harness');
+  assert.equal(res.cutshort.intro_message, 'Hello from synthetic candidate');
+  assert.equal(res.cutshort.employment_status, 'On notice period');
+
+  // Protected fields must remain untouched
+  assert.equal(res.cutshort.uploaded_resume_sha256, 'a'.repeat(64));
+  assert.equal(res.cutshort.uploaded_resume_account_hash, 'b'.repeat(64));
+  assert.deepEqual(res.cutshort.pending, ['college selection']);
+  assert.equal(res.cutshort.status, 'submitted_and_history_verified');
+
+  const persisted = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(persisted.preferences_updated_at, '2026-12-03T10:00:00.000Z');
+  assert.equal(persisted.playwright_attempts.length, 1);
+  assert.equal(persisted.reconciliations.length, 1);
+  assert.equal(persisted.playwright_batch.id, 'batch-1');
+  assert.equal(persisted.playwright_batch_history.length, 1);
+});
+
+test('updateCandidatePreferences does not create sites.cutshort when absent and cutshortPreferences omitted', t => {
+  const { ledgerPath } = makeLedgerFixture(t, { sites: {} });
+  const res = updateCandidatePreferences(ledgerPath, {
+    candidateFacts: { city: 'Pune' },
+  });
+  assert.equal(res.cutshort, null);
+  const persisted = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(persisted.sites.cutshort, undefined);
+});
+
+test('upsertSavedFormAnswer, recordSavedFormAnswerUse, and deleteSavedFormAnswer manage Q&A lifecycle', t => {
+  const { ledgerPath } = makeLedgerFixture(t, {});
+
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { question: '  ', answer: 'Yes' }), /Question/);
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { question: 'Relocate?', answer: ' ' }), /Answer/);
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { question: 'Relocate?', answer: 'Yes', site: 'invalid' }), /site/);
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { question: 'Relocate?', answer: 'Yes', controlType: 'dropdown' }), /controlType/);
+
+  const created = upsertSavedFormAnswer(ledgerPath, {
+    question: 'Please specify your preferred locations',
+    values: ['Bengaluru', 'Pune'],
+    site: 'all',
+    controlType: 'checkbox',
+    source: 'manual',
+    now: '2026-12-03T10:00:00.000Z',
+  });
+  assert.ok(created.id);
+  assert.equal(created.normalized_question, 'preferred locations');
+  assert.equal(created.answer, 'Bengaluru, Pune');
+  assert.deepEqual(created.values, ['Bengaluru', 'Pune']);
+  assert.equal(created.use_count, 0);
+  assert.equal(created.last_used_at, null);
+
+  // Record use twice
+  const used1 = recordSavedFormAnswerUse(ledgerPath, created.id, { now: '2026-12-03T11:00:00.000Z' });
+  assert.equal(used1.use_count, 1);
+  assert.equal(used1.last_used_at, '2026-12-03T11:00:00.000Z');
+  assert.equal(recordSavedFormAnswerUse(ledgerPath, 'missing-id'), null);
+
+  // Deduplicate by (normalized_question, site) and preserve id/use_count/created_at/last_used_at
+  const deduped = upsertSavedFormAnswer(ledgerPath, {
+    question: 'Select your preferred locations',
+    values: ['Bengaluru', 'Hyderabad'],
+    site: 'all',
+    controlType: 'checkbox',
+    now: '2026-12-03T12:00:00.000Z',
+  });
+  assert.equal(deduped.id, created.id);
+  assert.equal(deduped.use_count, 1);
+  assert.equal(deduped.created_at, '2026-12-03T10:00:00.000Z');
+  assert.equal(deduped.last_used_at, '2026-12-03T11:00:00.000Z');
+  assert.deepEqual(deduped.values, ['Bengaluru', 'Hyderabad']);
+
+  // Different site creates distinct entry
+  const naukriOnly = upsertSavedFormAnswer(ledgerPath, {
+    question: 'Preferred locations',
+    answer: 'Remote',
+    site: 'naukri',
+    controlType: 'radio',
+    now: '2026-12-03T12:05:00.000Z',
+  });
+  assert.notEqual(naukriOnly.id, created.id);
+
+  // Update by id
+  const updatedById = upsertSavedFormAnswer(ledgerPath, {
+    id: naukriOnly.id,
+    question: 'Preferred locations',
+    answer: 'Hybrid',
+    site: 'naukri',
+    controlType: 'radio',
+    now: '2026-12-03T12:10:00.000Z',
+  });
+  assert.equal(updatedById.answer, 'Hybrid');
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { id: 'nonexistent', question: 'Q', answer: 'A' }), /Unknown saved form answer/);
+
+  // Delete
+  assert.deepEqual(deleteSavedFormAnswer(ledgerPath, created.id), { deleted: true, id: created.id });
+  assert.throws(() => deleteSavedFormAnswer(ledgerPath, created.id), /Unknown saved form answer/);
+
+  const persisted = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(persisted.saved_form_answers.length, 1);
+  assert.equal(persisted.saved_form_answers[0].id, naukriOnly.id);
+});
+
+test('preference and saved-answer mutations respect ledger lock without deleting it', t => {
+  const { ledgerPath } = makeLedgerFixture(t, {});
+  const lockPath = `${ledgerPath}.lock`;
+  writeFileSync(lockPath, 'locked');
+
+  assert.throws(() => updateCandidatePreferences(ledgerPath, { candidate: 'Test' }), /locked/);
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { question: 'Notice?', answer: '30' }), /locked/);
+  assert.equal(existsSync(lockPath), true);
+});

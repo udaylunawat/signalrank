@@ -3,7 +3,7 @@ import {
   canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
 } from '../pilot_guard.mjs';
 import {
-  normalize, reviewedResume, shouldReuseSharedProfileResume, validatePilotRun,
+  normalize, pauseForHumanGate, reviewedResume, shouldReuseSharedProfileResume, validatePilotRun,
   verifyExpectedHeading, writeAdapterEvidence,
 } from './_shared.mjs';
 
@@ -246,8 +246,23 @@ function attachUploadResponseLogger(page) {
   };
 }
 
-async function uploadResumeOnCutshort(page, resume, { skipIfAttached = false } = {}) {
+async function uploadResumeOnCutshort(page, resume, {
+  skipIfAttached = false,
+  requestHandover,
+  jobUrl = null,
+  recordGates = null,
+} = {}) {
   await page.goto('https://cutshort.io/profile/candidate-dashboard', { waitUntil: 'load', timeout: 45000 });
+  const gateRes = await pauseForHumanGate(page, {
+    site: 'cutshort',
+    stage: 'resume_upload',
+    jobUrl,
+    expectedPathPrefix: '/profile/',
+    requestHandover,
+    reloadUrl: 'https://cutshort.io/profile/candidate-dashboard',
+    notReadyMessage: 'Cutshort login or setup is required',
+  });
+  if (typeof recordGates === 'function') recordGates(gateRes);
   await page.locator('[data-intercom-target="tc-resume-button"], button:has-text("Update resume"), a[href*="/profile/edit-signal/"], :text("Step 2:")')
     .first().waitFor({ state: 'visible', timeout: 20000 }).catch(() => null);
   if (/\/profile\/matches\/|view=survey/i.test(page.url())) {
@@ -623,12 +638,16 @@ async function completeStep2IfPresent(page, cutshortLedger, candidateFacts, resu
   return { completed: !stillSurvey, missing: [], modalResumeUpload };
 }
 
-export async function run({ context, ledgerPath, capture, benchmark, command }) {
+export async function run({ context, ledgerPath, capture, benchmark, command, requestHandover }) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'cutshort', command);
   const resume = reviewedResume(command);
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   let attempt;
+  const resolvedGates = [];
+  const recordGates = res => {
+    if (res?.gates?.length) resolvedGates.push(...res.gates);
+  };
   const evidence = {
     site: 'cutshort',
     posting_id: job.posting_id,
@@ -641,6 +660,15 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       await page.goto('https://cutshort.io/profile/candidate-settings/profile', {
         waitUntil: 'domcontentloaded', timeout: 45000,
       });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'cutshort',
+        stage: 'identity_verification',
+        jobUrl: job.url,
+        expectedPathPrefix: '/profile/',
+        requestHandover,
+        reloadUrl: 'https://cutshort.io/profile/candidate-settings/profile',
+        notReadyMessage: 'Cutshort login or setup is required',
+      }));
       await page.waitForFunction(({ name, email }) => {
         const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
         const inputs = [...document.querySelectorAll('input')].map(el => el.value ?? '').join(' ');
@@ -657,6 +685,14 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
 
     await benchmark.measure('cutshort.job_preflight', async () => {
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'cutshort',
+        stage: 'job_preflight',
+        jobUrl: job.url,
+        requestHandover,
+        reloadUrl: job.url,
+        notReadyMessage: 'Cutshort login or setup is required',
+      }));
       await verifyJob(page, job, command.expectedTitle);
     });
     evidence.job_capture = await capture(page, 'cutshort-job-preflight');
@@ -665,6 +701,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       ? ledger.sites.cutshort.pending
       : [];
     if (command.execute !== true) {
+      if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
       return {
         status: 'ready',
         job,
@@ -693,6 +730,9 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       }
       evidence.resume_upload = await uploadResumeOnCutshort(page, resume, {
         skipIfAttached: command.skipDashboardResumeUpload === true,
+        requestHandover,
+        jobUrl: job.url,
+        recordGates,
       });
       if (evidence.resume_upload?.confirmed && evidence.resume_upload.via !== 'existing_profile_resume') {
         recordSharedProfileResumeUpload(ledgerPath, 'cutshort', {
@@ -715,6 +755,14 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
         await page.waitForLoadState('load', { timeout: 10000 }).catch(() => null);
       }
+      recordGates(await pauseForHumanGate(page, {
+        site: 'cutshort',
+        stage: 'final_job_validation',
+        jobUrl: job.url,
+        requestHandover,
+        reloadUrl: job.url,
+        notReadyMessage: 'Cutshort login or setup is required',
+      }));
       await verifyJob(page, job, command.expectedTitle);
     });
     const apply = await verifyJob(page, job, command.expectedTitle);
@@ -894,6 +942,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       };
     });
     evidence.history_capture = await capture(page, 'cutshort-dashboard-history');
+    if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
     evidence.status = 'submitted';
     const evidencePath = writeAdapterEvidence(ledgerPath, 'cutshort', attempt, evidence);
     updatePilotAttempt(ledgerPath, attempt.id, { status: 'submitted', evidencePath });

@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import { canonicalJob, claimPilotAttempt, updatePilotAttempt } from '../pilot_guard.mjs';
 import {
-  normalize, reviewedResume, validatePilotRun, verifyExpectedHeading, writeAdapterEvidence,
+  normalize, pauseForHumanGate, reviewedResume, validatePilotRun, verifyExpectedHeading, writeAdapterEvidence,
 } from './_shared.mjs';
 
 const closedPattern = /already applied|application (?:has been )?submitted|job (?:expired|closed|no longer accepting)/i;
@@ -34,12 +34,16 @@ async function verifyJob(page, job, expectedTitle) {
   return buttons.first();
 }
 
-export async function run({ context, ledgerPath, capture, benchmark, command }) {
+export async function run({ context, ledgerPath, capture, benchmark, command, requestHandover }) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'instahyre', command);
   const resume = reviewedResume(command);
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   let attempt;
+  const resolvedGates = [];
+  const recordGates = res => {
+    if (res?.gates?.length) resolvedGates.push(...res.gates);
+  };
   const evidence = {
     site: 'instahyre',
     posting_id: job.posting_id,
@@ -52,6 +56,15 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       await page.goto('https://www.instahyre.com/candidate/opportunities/', {
         waitUntil: 'domcontentloaded', timeout: 45000,
       });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'instahyre',
+        stage: 'identity_verification',
+        jobUrl: job.url,
+        expectedPathPrefix: '/candidate/',
+        requestHandover,
+        reloadUrl: 'https://www.instahyre.com/candidate/opportunities/',
+        notReadyMessage: 'Instahyre mobile OTP verification or login is required',
+      }));
       const body = normalize(await page.locator('body').innerText());
       if (isAuthOrOtpGate(page.url(), body, await page.locator('input[type="password"]').count() > 0)) {
         throw Error('Instahyre mobile OTP verification or login is required');
@@ -59,6 +72,15 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       await page.goto('https://www.instahyre.com/candidate/profile/', {
         waitUntil: 'domcontentloaded', timeout: 45000,
       });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'instahyre',
+        stage: 'identity_verification_profile',
+        jobUrl: job.url,
+        expectedPathPrefix: '/candidate/',
+        requestHandover,
+        reloadUrl: 'https://www.instahyre.com/candidate/profile/',
+        notReadyMessage: 'Instahyre mobile OTP verification or login is required',
+      }));
       await page.waitForFunction(({ name, email }) => {
         const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
         return text.includes(name) && text.toLowerCase().includes(email.toLowerCase());
@@ -68,11 +90,20 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
 
     await benchmark.measure('instahyre.job_preflight', async () => {
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'instahyre',
+        stage: 'job_preflight',
+        jobUrl: job.url,
+        requestHandover,
+        reloadUrl: job.url,
+        notReadyMessage: 'Instahyre mobile OTP verification or login is required',
+      }));
       await verifyJob(page, job, command.expectedTitle);
     });
     evidence.job_capture = await capture(page, 'instahyre-job-preflight');
 
     if (command.execute !== true) {
+      if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
       return {
         status: 'ready',
         job,
@@ -83,6 +114,15 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
 
     await benchmark.measure('instahyre.resume_upload', async () => {
       await page.goto('https://www.instahyre.com/candidate/profile/', { waitUntil: 'load', timeout: 45000 });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'instahyre',
+        stage: 'resume_upload',
+        jobUrl: job.url,
+        expectedPathPrefix: '/candidate/',
+        requestHandover,
+        reloadUrl: 'https://www.instahyre.com/candidate/profile/',
+        notReadyMessage: 'Instahyre mobile OTP verification or login is required',
+      }));
       const file = page.locator('input[type="file"][accept*=".pdf"]');
       await file.waitFor({ state: 'attached', timeout: 30000 });
       if (await file.count() !== 1) throw Error('Ambiguous Instahyre resume upload');
@@ -100,6 +140,14 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
 
     await benchmark.measure('instahyre.final_job_validation', async () => {
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      recordGates(await pauseForHumanGate(page, {
+        site: 'instahyre',
+        stage: 'final_job_validation',
+        jobUrl: job.url,
+        requestHandover,
+        reloadUrl: job.url,
+        notReadyMessage: 'Instahyre mobile OTP verification or login is required',
+      }));
       await verifyJob(page, job, command.expectedTitle);
     });
     const apply = await verifyJob(page, job, command.expectedTitle);
@@ -144,6 +192,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command }) 
       evidence.history = { url: page.url(), verified_applied_state: true };
     });
     evidence.history_capture = await capture(page, 'instahyre-applied-history');
+    if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
     evidence.status = 'submitted';
     const evidencePath = writeAdapterEvidence(ledgerPath, 'instahyre', attempt, evidence);
     updatePilotAttempt(ledgerPath, attempt.id, { status: 'submitted', evidencePath });
