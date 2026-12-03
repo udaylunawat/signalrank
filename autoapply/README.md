@@ -3,8 +3,8 @@
 Isolated Playwright CDP job-application automation workspace at the SignalRank repository root (`autoapply/`).
 `SOURCE_SNAPSHOT.json` records upstream Career-Ops revision `3a8f03f34e6a5140743451e83db59264fc2b05c4`.
 
-Read [CONTINUATION_PLAN.md](CONTINUATION_PLAN.md), [GOAL.md](GOAL.md), and
-[the fresh checkpoint](docs/CONTINUATION_CHECKPOINT_2026-12-02.md) first.
+Start with the **[Setup, Signup, Login & Usage Guide](SETUP_GUIDE.md)** to configure Chrome CDP, create/log into portal accounts manually, initialize `pilot-ledger.json`, and run guarded submissions. Also read [CONTINUATION_PLAN.md](CONTINUATION_PLAN.md), [GOAL.md](GOAL.md), and
+[the fresh checkpoint](docs/CONTINUATION_CHECKPOINT_2026-12-02.md).
 See [the remaining-issues fixes](docs/REMAINING_ISSUES_FIXES_2026-12-02.md) for earlier validation. Other
 copied historical documents describe earlier environments and may be stale.
 

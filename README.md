@@ -6,7 +6,7 @@ The active SignalRank application lives in [`signalrank/`](signalrank/). Histori
 
 ## AutoApply 2027 (`autoapply/`)
 
-On this `feat/autoapply-2027` branch, the standalone AutoApply 2027 workspace lives at the repository root in [`autoapply/`](autoapply/) (see [`autoapply/README.md`](autoapply/README.md) for setup and operational boundaries).
+On this `feat/autoapply-2027` branch, the standalone AutoApply 2027 workspace lives at the repository root in [`autoapply/`](autoapply/). See the step-by-step **[Setup, Signup, Login & Usage Guide (`autoapply/SETUP_GUIDE.md`)](autoapply/SETUP_GUIDE.md)** and [`autoapply/README.md`](autoapply/README.md) to get started.
 
 - **Portals & CDP Automation**: Guarded Chromium CDP adapters (`autoapply/pilot_adapters/`) for **Hirist**, **Naukri**, and **Cutshort**, with **Instahyre** intentionally gated/deferred on mobile OTP.
 - **Naukri Questionnaire & Live Handover**: Three-tier handling in `autoapply/pilot_adapters/naukri.mjs` — deterministic candidate-fact resolution, OpenRouter schema-only field mapping (`autoapply/generic_autofill.mjs`), and live `handover_required` → `op: "answer"` pause/resume back to Antigravity / Codex (`scripts/nikita_playwright_pilot.mjs`).
@@ -199,6 +199,7 @@ Tests use isolated dependencies where appropriate. The backend suite also verifi
 
 ## Project documentation
 
+- [AutoApply 2027 Setup, Signup, Login & Usage Guide](autoapply/SETUP_GUIDE.md)
 - [AutoApply 2027 (`autoapply/`)](autoapply/README.md)
 - [Changelog](CHANGELOG.md)
 - [Recall, relevance, and robustness roadmap](docs/2026-07-15-saas-recall-relevance-roadmap.md)
