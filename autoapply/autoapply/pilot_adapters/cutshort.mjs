@@ -3,8 +3,18 @@ import {
   canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
 } from '../pilot_guard.mjs';
 import {
-  normalize, pauseForHumanGate, reviewedResume, shouldReuseSharedProfileResume, validatePilotRun,
-  verifyExpectedHeading, writeAdapterEvidence,
+  attachSafeTrackerTrimming,
+  getCachedIdentity,
+  invalidateCachedIdentity,
+  normalize,
+  pauseForHumanGate,
+  resolveControlWithLadder,
+  reviewedResume,
+  setCachedIdentity,
+  shouldReuseSharedProfileResume,
+  validatePilotRun,
+  verifyExpectedHeading,
+  writeAdapterEvidence,
 } from './_shared.mjs';
 
 const closedPattern = /already applied|application (?:has been )?submitted|job (?:expired|closed|no longer accepting)/i;
@@ -130,7 +140,22 @@ async function clickAndWaitOutcome(page, locator, opts) {
   return outcome;
 }
 
-async function verifyJob(page, job, expectedTitle) {
+const CUTSHORT_APPLY_TIERS = [
+  {
+    name: 'role-button-Apply-to-this-job',
+    locator: page => page.getByRole('button', { name: /^Apply to this job$/i }).filter({ visible: true }),
+  },
+  {
+    name: 'role-button-Apply-now',
+    locator: page => page.getByRole('button', { name: /^Apply now$/i }).filter({ visible: true }),
+  },
+  {
+    name: 'button-hasText-Apply',
+    locator: page => page.locator('button, [role="button"]').filter({ hasText: /^Apply(?: to this job| now)?$/i }).filter({ visible: true }),
+  },
+];
+
+async function verifyJob(page, job, expectedTitle, { ledgerPath = null } = {}) {
   if (canonicalJob('cutshort', page.url()).key !== job.key) {
     throw Error('Cutshort posting identity changed');
   }
@@ -143,18 +168,14 @@ async function verifyJob(page, job, expectedTitle) {
   if (await applied.count() > 0) {
     throw Error('Posting already shows Applied');
   }
-  let buttons = page.getByRole('button', { name: /^Apply to this job$/i }).filter({ visible: true });
-  if (await buttons.count() === 0) {
-    buttons = page.getByRole('button', { name: /^Apply now$/i }).filter({ visible: true });
-  }
-  const count = await buttons.count();
-  if (count < 1) throw Error('Unqualified Cutshort Apply controls');
-  for (let i = count - 1; i >= 0; i--) {
-    const candidate = buttons.nth(i);
-    const box = await candidate.boundingBox().catch(() => null);
-    if (box && box.width > 0 && box.height > 0) return candidate;
-  }
-  return buttons.first();
+  const resolved = await resolveControlWithLadder(page, {
+    site: 'cutshort',
+    controlName: 'apply_button',
+    tiers: CUTSHORT_APPLY_TIERS,
+    ledgerPath,
+    url: page.url(),
+  });
+  return resolved.locator;
 }
 
 async function attachPdfViaTrigger(page, trigger, resume) {
@@ -263,8 +284,11 @@ async function uploadResumeOnCutshort(page, resume, {
     notReadyMessage: 'Cutshort login or setup is required',
   });
   if (typeof recordGates === 'function') recordGates(gateRes);
-  await page.locator('[data-intercom-target="tc-resume-button"], button:has-text("Update resume"), a[href*="/profile/edit-signal/"], :text("Step 2:")')
-    .first().waitFor({ state: 'visible', timeout: 20000 }).catch(() => null);
+  await Promise.race([
+    page.locator('[data-intercom-target="tc-resume-button"], button:has-text("Update resume"), a[href*="/profile/edit-signal/"], :text("Step 2:")')
+      .first().waitFor({ state: 'visible', timeout: 20000 }),
+    page.locator('input[type="file"]').first().waitFor({ state: 'attached', timeout: 20000 }),
+  ]).catch(() => null);
   if (/\/profile\/matches\/|view=survey/i.test(page.url())) {
     throw Error('Cutshort talent card Step 2 onboarding must be completed before upload');
   }
@@ -633,20 +657,39 @@ async function completeStep2IfPresent(page, cutshortLedger, candidateFacts, resu
   if (!/\/profile\/matches\/|view=survey/i.test(page.url())) {
     return { completed: true, missing: [], modalResumeUpload };
   }
-  await page.waitForTimeout(1500);
+  await page.waitForFunction(() => {
+    if (!/\/profile\/matches\/|view=survey/i.test(location.href)) return true;
+    const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
+    return /application(?: has been)? submitted|successfully applied|you have applied|applied successfully/i.test(text);
+  }, null, { timeout: 1500 }).catch(() => null);
   const stillSurvey = /\/profile\/matches\/|view=survey/i.test(page.url());
   return { completed: !stillSurvey, missing: [], modalResumeUpload };
 }
 
-export async function run({ context, ledgerPath, capture, benchmark, command, requestHandover }) {
+export async function run({
+  context,
+  page: reusedPage = null,
+  ledgerPath,
+  capture,
+  benchmark,
+  command,
+  requestHandover,
+  rateGovernor = null,
+}) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'cutshort', command);
   const resume = reviewedResume(command);
-  const page = await context.newPage();
-  page.setDefaultTimeout(15000);
+  const ownPage = !reusedPage;
+  const page = reusedPage ?? await context.newPage();
+  if (ownPage) page.setDefaultTimeout(15000);
+  const unsubscribeRate = rateGovernor?.attachResponseTelemetry?.(page, 'cutshort') ?? null;
+  if (command.trimTrackers === true) {
+    await attachSafeTrackerTrimming(page);
+  }
   let attempt;
   const resolvedGates = [];
   const recordGates = res => {
     if (res?.gates?.length) resolvedGates.push(...res.gates);
+    return res;
   };
   const evidence = {
     site: 'cutshort',
@@ -655,8 +698,10 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     title: command.expectedTitle,
     resume_sha256: resume.sha256,
   };
-  try {
+
+  const runIdentityVerification = async () => {
     await benchmark.measure('cutshort.identity_verification', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('cutshort');
       await page.goto('https://cutshort.io/profile/candidate-settings/profile', {
         waitUntil: 'domcontentloaded', timeout: 45000,
       });
@@ -668,6 +713,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: 'https://cutshort.io/profile/candidate-settings/profile',
         notReadyMessage: 'Cutshort login or setup is required',
+        rateGovernor,
       }));
       await page.waitForFunction(({ name, email }) => {
         const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
@@ -680,21 +726,50 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
           !url.pathname.startsWith('/profile/')) {
         throw Error('Cutshort login or setup is required');
       }
+      setCachedIdentity(context, 'cutshort', { candidate: ledger.candidate, email: ledger.email });
     }, { category: 'setup' });
     evidence.profile_capture = await capture(page, 'cutshort-profile-verified');
+  };
 
+  try {
+    await rateGovernor?.acquire?.('cutshort');
+    const cachedIdentity = command.forceProfileCheck !== true
+      ? getCachedIdentity(context, 'cutshort')
+      : null;
+    if (cachedIdentity) {
+      evidence.identity_cached = true;
+    } else {
+      await runIdentityVerification();
+    }
+
+    let needsIdentityFallback = false;
     await benchmark.measure('cutshort.job_preflight', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('cutshort');
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      recordGates(await pauseForHumanGate(page, {
+      const gateRes = recordGates(await pauseForHumanGate(page, {
         site: 'cutshort',
         stage: 'job_preflight',
         jobUrl: job.url,
         requestHandover,
         reloadUrl: job.url,
         notReadyMessage: 'Cutshort login or setup is required',
+        rateGovernor,
       }));
-      await verifyJob(page, job, command.expectedTitle);
+      if (gateRes?.triggered && cachedIdentity) {
+        invalidateCachedIdentity(context, 'cutshort');
+        needsIdentityFallback = true;
+        return;
+      }
+      await verifyJob(page, job, command.expectedTitle, { ledgerPath });
     });
+    if (needsIdentityFallback) {
+      await runIdentityVerification();
+      await benchmark.measure('cutshort.job_preflight_recheck', async () => {
+        await rateGovernor?.waitIfCoolingDown?.('cutshort');
+        await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await verifyJob(page, job, command.expectedTitle, { ledgerPath });
+      });
+    }
     evidence.job_capture = await capture(page, 'cutshort-job-preflight');
 
     const pendingOnboarding = Array.isArray(ledger.sites?.cutshort?.pending)
@@ -752,6 +827,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
 
     await benchmark.measure('cutshort.final_job_validation', async () => {
       if (!evidence.resume_upload?.skipped) {
+        await rateGovernor?.waitIfCoolingDown?.('cutshort');
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
         await page.waitForLoadState('load', { timeout: 10000 }).catch(() => null);
       }
@@ -762,10 +838,11 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: job.url,
         notReadyMessage: 'Cutshort login or setup is required',
+        rateGovernor,
       }));
-      await verifyJob(page, job, command.expectedTitle);
+      await verifyJob(page, job, command.expectedTitle, { ledgerPath });
     });
-    const apply = await verifyJob(page, job, command.expectedTitle);
+    const apply = await verifyJob(page, job, command.expectedTitle, { ledgerPath });
 
     attempt = claimPilotAttempt(ledgerPath, {
       site: 'cutshort',
@@ -777,6 +854,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     evidence.attempt_id = attempt.id;
 
     await benchmark.measure('cutshort.submit_to_confirmation', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('cutshort');
       let outcome = await clickAndWaitOutcome(page, apply, {
         includeAllJobsRedirect: true,
         includeModal: true,
@@ -925,10 +1003,17 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         signal: outcome,
         observed_at: new Date().toISOString(),
       };
+      rateGovernor?.recordSuccess?.('cutshort');
     });
     evidence.confirmation_capture = await capture(page, 'cutshort-submitted-confirmation');
 
     await benchmark.measure('cutshort.history_reconciliation', async () => {
+      if (command.deferHistoryReconciliation === true &&
+          ['confirmed_text', 'applied_button', 'card_dismissed', 'post_save_redirect'].includes(evidence.confirmation?.signal)) {
+        evidence.history = { deferred_to_batch_end: true, confirmed_url: page.url() };
+        return;
+      }
+      await rateGovernor?.waitIfCoolingDown?.('cutshort');
       await page.goto('https://cutshort.io/profile/candidate-dashboard', {
         waitUntil: 'domcontentloaded', timeout: 45000,
       });
@@ -959,6 +1044,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     }
     throw error;
   } finally {
-    await page.close().catch(() => null);
+    unsubscribeRate?.();
+    if (ownPage) await page.close().catch(() => null);
   }
 }

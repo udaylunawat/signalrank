@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
@@ -7,6 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
+
+let sharedBrowser;
+before(async () => {
+  sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
+});
+after(async () => {
+  if (sharedBrowser) await sharedBrowser.close();
+});
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import { advancePilotBatch } from '../autoapply/pilot_guard.mjs';
 import { run as runCutshort } from '../autoapply/pilot_adapters/cutshort.mjs';
@@ -84,8 +92,7 @@ async function startLoopbackFixture(t, handler) {
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
 
 test('naukri login wall pauses via requestHandover, resumes, and submits the exact same job', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   let loggedIn = false;
   let applied = false;
@@ -127,7 +134,8 @@ test('naukri login wall pauses via requestHandover, resumes, and submits the exa
   });
 
   const env = makeFixtureEnv(t);
-  const context = await browser.newContext();
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
   await attachRoute(context, ['www.naukri.com', 'naukri.com']);
 
   const handovers = [];
@@ -163,8 +171,7 @@ test('naukri login wall pauses via requestHandover, resumes, and submits the exa
 });
 
 test('instahyre mobile OTP gate pauses via requestHandover, resumes, and submits the exact same job', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   let otpCleared = false;
   let applied = false;
@@ -209,7 +216,8 @@ test('instahyre mobile OTP gate pauses via requestHandover, resumes, and submits
   });
 
   const env = makeFixtureEnv(t);
-  const context = await browser.newContext();
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
   await attachRoute(context, ['www.instahyre.com', 'instahyre.com']);
 
   const handovers = [];
@@ -244,8 +252,7 @@ test('instahyre mobile OTP gate pauses via requestHandover, resumes, and submits
 });
 
 test('cutshort Cloudflare Turnstile / CAPTCHA gate pauses via requestHandover, resumes, and submits', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   let captchaSolved = false;
   let applied = false;
@@ -287,7 +294,8 @@ test('cutshort Cloudflare Turnstile / CAPTCHA gate pauses via requestHandover, r
   });
 
   const env = makeFixtureEnv(t);
-  const context = await browser.newContext();
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
   await attachRoute(context, ['cutshort.io', 'www.cutshort.io']);
 
   const handovers = [];
@@ -322,8 +330,7 @@ test('cutshort Cloudflare Turnstile / CAPTCHA gate pauses via requestHandover, r
 });
 
 test('hirist CAPTCHA gate submits on resume, and aborting fails closed with no submission', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   let captchaSolved = false;
   const attachRoute = await startLoopbackFixture(t, url => {
@@ -368,7 +375,8 @@ test('hirist CAPTCHA gate submits on resume, and aborting fails closed with no s
 
   // Case 1: Abort fails closed without claiming an attempt.
   const abortEnv = makeFixtureEnv(t);
-  const abortContext = await browser.newContext();
+  const abortContext = await sharedBrowser.newContext();
+  t.after(() => abortContext.close());
   await attachRoute(abortContext, ['www.hirist.com', 'hirist.com']);
 
   await assert.rejects(
@@ -396,7 +404,8 @@ test('hirist CAPTCHA gate submits on resume, and aborting fails closed with no s
 
   // Case 2: Resume clears gate and submits.
   const resumeEnv = makeFixtureEnv(t);
-  const resumeContext = await browser.newContext();
+  const resumeContext = await sharedBrowser.newContext();
+  t.after(() => resumeContext.close());
   await attachRoute(resumeContext, ['www.hirist.com', 'hirist.com']);
 
   const handovers = [];
@@ -441,8 +450,7 @@ test('naukri handover auto-saves unknown Q&A for reuse on second job, and Fixed/
   assert.equal(await resolveDeterministicFact('What is your Variable / Bonus CTC component?', facts), '2');
   assert.equal(await resolveDeterministicFact('What is your current CTC?', facts), '12');
 
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   const submittedJobs = new Set();
   const loadCounts = new Map();
@@ -499,7 +507,8 @@ test('naukri handover auto-saves unknown Q&A for reuse on second job, and Fixed/
   });
 
   const env = makeFixtureEnv(t);
-  const context = await browser.newContext();
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
   await attachRoute(context, ['www.naukri.com', 'naukri.com']);
 
   const handovers = [];

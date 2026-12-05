@@ -1,7 +1,16 @@
 import { basename } from 'node:path';
 import { canonicalJob, claimPilotAttempt, updatePilotAttempt } from '../pilot_guard.mjs';
 import {
-  normalize, pauseForHumanGate, reviewedResume, validatePilotRun, verifyExpectedHeading, writeAdapterEvidence,
+  attachSafeTrackerTrimming,
+  getCachedIdentity,
+  invalidateCachedIdentity,
+  normalize,
+  pauseForHumanGate,
+  reviewedResume,
+  setCachedIdentity,
+  validatePilotRun,
+  verifyExpectedHeading,
+  writeAdapterEvidence,
 } from './_shared.mjs';
 
 const closedPattern = /already applied|application (?:has been )?submitted|job (?:expired|closed|no longer accepting)/i;
@@ -34,15 +43,30 @@ async function verifyJob(page, job, expectedTitle) {
   return buttons.first();
 }
 
-export async function run({ context, ledgerPath, capture, benchmark, command, requestHandover }) {
+export async function run({
+  context,
+  page: reusedPage = null,
+  ledgerPath,
+  capture,
+  benchmark,
+  command,
+  requestHandover,
+  rateGovernor = null,
+}) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'instahyre', command);
   const resume = reviewedResume(command);
-  const page = await context.newPage();
-  page.setDefaultTimeout(15000);
+  const ownPage = !reusedPage;
+  const page = reusedPage ?? await context.newPage();
+  if (ownPage) page.setDefaultTimeout(15000);
+  const unsubscribeRate = rateGovernor?.attachResponseTelemetry?.(page, 'instahyre') ?? null;
+  if (command.trimTrackers === true) {
+    await attachSafeTrackerTrimming(page);
+  }
   let attempt;
   const resolvedGates = [];
   const recordGates = res => {
     if (res?.gates?.length) resolvedGates.push(...res.gates);
+    return res;
   };
   const evidence = {
     site: 'instahyre',
@@ -51,8 +75,10 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     title: command.expectedTitle,
     resume_sha256: resume.sha256,
   };
-  try {
+
+  const runIdentityVerification = async () => {
     await benchmark.measure('instahyre.identity_verification', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('instahyre');
       await page.goto('https://www.instahyre.com/candidate/opportunities/', {
         waitUntil: 'domcontentloaded', timeout: 45000,
       });
@@ -64,11 +90,13 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: 'https://www.instahyre.com/candidate/opportunities/',
         notReadyMessage: 'Instahyre mobile OTP verification or login is required',
+        rateGovernor,
       }));
       const body = normalize(await page.locator('body').innerText());
       if (isAuthOrOtpGate(page.url(), body, await page.locator('input[type="password"]').count() > 0)) {
         throw Error('Instahyre mobile OTP verification or login is required');
       }
+      await rateGovernor?.waitIfCoolingDown?.('instahyre');
       await page.goto('https://www.instahyre.com/candidate/profile/', {
         waitUntil: 'domcontentloaded', timeout: 45000,
       });
@@ -80,26 +108,56 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: 'https://www.instahyre.com/candidate/profile/',
         notReadyMessage: 'Instahyre mobile OTP verification or login is required',
+        rateGovernor,
       }));
       await page.waitForFunction(({ name, email }) => {
         const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
         return text.includes(name) && text.toLowerCase().includes(email.toLowerCase());
       }, { name: ledger.candidate, email: ledger.email }, { timeout: 30000 });
+      setCachedIdentity(context, 'instahyre', { candidate: ledger.candidate, email: ledger.email });
     }, { category: 'setup' });
     evidence.profile_capture = await capture(page, 'instahyre-profile-verified');
+  };
 
+  try {
+    await rateGovernor?.acquire?.('instahyre');
+    const cachedIdentity = command.forceProfileCheck !== true
+      ? getCachedIdentity(context, 'instahyre')
+      : null;
+    if (cachedIdentity) {
+      evidence.identity_cached = true;
+    } else {
+      await runIdentityVerification();
+    }
+
+    let needsIdentityFallback = false;
     await benchmark.measure('instahyre.job_preflight', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('instahyre');
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      recordGates(await pauseForHumanGate(page, {
+      const gateRes = recordGates(await pauseForHumanGate(page, {
         site: 'instahyre',
         stage: 'job_preflight',
         jobUrl: job.url,
         requestHandover,
         reloadUrl: job.url,
         notReadyMessage: 'Instahyre mobile OTP verification or login is required',
+        rateGovernor,
       }));
+      if (gateRes?.triggered && cachedIdentity) {
+        invalidateCachedIdentity(context, 'instahyre');
+        needsIdentityFallback = true;
+        return;
+      }
       await verifyJob(page, job, command.expectedTitle);
     });
+    if (needsIdentityFallback) {
+      await runIdentityVerification();
+      await benchmark.measure('instahyre.job_preflight_recheck', async () => {
+        await rateGovernor?.waitIfCoolingDown?.('instahyre');
+        await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await verifyJob(page, job, command.expectedTitle);
+      });
+    }
     evidence.job_capture = await capture(page, 'instahyre-job-preflight');
 
     if (command.execute !== true) {
@@ -113,6 +171,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     }
 
     await benchmark.measure('instahyre.resume_upload', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('instahyre');
       await page.goto('https://www.instahyre.com/candidate/profile/', { waitUntil: 'load', timeout: 45000 });
       recordGates(await pauseForHumanGate(page, {
         site: 'instahyre',
@@ -122,6 +181,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: 'https://www.instahyre.com/candidate/profile/',
         notReadyMessage: 'Instahyre mobile OTP verification or login is required',
+        rateGovernor,
       }));
       const file = page.locator('input[type="file"][accept*=".pdf"]');
       await file.waitFor({ state: 'attached', timeout: 30000 });
@@ -139,6 +199,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     evidence.resume_capture = await capture(page, 'instahyre-resume-uploaded');
 
     await benchmark.measure('instahyre.final_job_validation', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('instahyre');
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
       recordGates(await pauseForHumanGate(page, {
         site: 'instahyre',
@@ -147,6 +208,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: job.url,
         notReadyMessage: 'Instahyre mobile OTP verification or login is required',
+        rateGovernor,
       }));
       await verifyJob(page, job, command.expectedTitle);
     });
@@ -162,6 +224,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     evidence.attempt_id = attempt.id;
 
     await benchmark.measure('instahyre.submit_to_confirmation', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('instahyre');
       await apply.click();
       const handle = await page.waitForFunction(() => {
         const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -179,10 +242,17 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         signal,
         observed_at: new Date().toISOString(),
       };
+      rateGovernor?.recordSuccess?.('instahyre');
     });
     evidence.confirmation_capture = await capture(page, 'instahyre-submitted-confirmation');
 
     await benchmark.measure('instahyre.history_reconciliation', async () => {
+      if (command.deferHistoryReconciliation === true &&
+          ['confirmed_text', 'applied_button'].includes(evidence.confirmation?.signal)) {
+        evidence.history = { deferred_to_batch_end: true, confirmed_url: page.url() };
+        return;
+      }
+      await rateGovernor?.waitIfCoolingDown?.('instahyre');
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
       await page.waitForFunction(() => {
         const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -207,5 +277,8 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
       updatePilotAttempt(ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });
     }
     throw error;
+  } finally {
+    unsubscribeRate?.();
+    if (ownPage) await page.close().catch(() => null);
   }
 }

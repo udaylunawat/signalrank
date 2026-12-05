@@ -4,7 +4,16 @@ import { basename, dirname, join, resolve } from 'node:path';
 import {
   canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
 } from '../pilot_guard.mjs';
-import { pauseForHumanGate, shouldReuseSharedProfileResume, validatePilotRun } from './_shared.mjs';
+import {
+  attachSafeTrackerTrimming,
+  getCachedIdentity,
+  invalidateCachedIdentity,
+  pauseForHumanGate,
+  resolveControlWithLadder,
+  setCachedIdentity,
+  shouldReuseSharedProfileResume,
+  validatePilotRun,
+} from './_shared.mjs';
 
 const successMessage = 'Your application has been submitted successfully!';
 const normalize = text => String(text).replace(/\s+/g, ' ').trim();
@@ -21,7 +30,22 @@ function reviewedResume(command) {
   return { path, buffer, sha256 };
 }
 
-async function verifyJob(page, job, expectedTitle) {
+const HIRIST_APPLY_TIERS = [
+  {
+    name: 'role-button-Apply-exact',
+    locator: page => page.getByRole('button', { name: 'Apply', exact: true }).filter({ visible: true }),
+  },
+  {
+    name: 'button-hasText-Apply',
+    locator: page => page.locator('button, [role="button"]').filter({ hasText: /^Apply$/i }).filter({ visible: true }),
+  },
+  {
+    name: 'button-hasText-ApplyNow',
+    locator: page => page.locator('button, [role="button"]').filter({ hasText: /^Apply(?:\s*Now)?$/i }).filter({ visible: true }),
+  },
+];
+
+async function verifyJob(page, job, expectedTitle, { ledgerPath = null } = {}) {
   if (canonicalJob('hirist', page.url()).key !== job.key) {
     throw Error('Hirist posting identity changed');
   }
@@ -32,10 +56,16 @@ async function verifyJob(page, job, expectedTitle) {
   if (/already applied|application (?:has been )?submitted|job (?:expired|closed|no longer available)/i.test(body)) {
     throw Error('Posting is already applied, unavailable or uncertain');
   }
-  const buttons = page.getByRole('button', { name: 'Apply', exact: true }).filter({ visible: true });
-  const count = await buttons.count();
-  if (count < 1 || count > 2) throw Error('Unqualified Hirist Apply controls');
-  return buttons.first();
+  const primary = page.getByRole('button', { name: 'Apply', exact: true }).filter({ visible: true });
+  if (await primary.count() > 2) throw Error('Unqualified Hirist Apply controls');
+  const resolved = await resolveControlWithLadder(page, {
+    site: 'hirist',
+    controlName: 'apply_button',
+    tiers: HIRIST_APPLY_TIERS,
+    ledgerPath,
+    url: page.url(),
+  });
+  return resolved.locator;
 }
 
 async function historyRow(page, title, postingId) {
@@ -58,7 +88,7 @@ async function historyRow(page, title, postingId) {
     });
     const smallest = matches.filter(node => !matches.some(other => other !== node && node.contains(other)));
     return smallest.length === 1 ? { text: norm(smallest[0].textContent) } : false;
-  }, { expectedTitle: title, expectedId: postingId }, { timeout: 10000 });
+  }, { expectedTitle: title, expectedId: postingId }, { timeout: 1800 });
   try { return await handle.jsonValue(); }
   finally { await handle.dispose(); }
 }
@@ -69,20 +99,37 @@ function writeEvidence(ledgerPath, attempt, evidence) {
   return path;
 }
 
-export async function run({ context, ledgerPath, capture, benchmark, command, requestHandover }) {
+export async function run({
+  context,
+  page: reusedPage = null,
+  ledgerPath,
+  capture,
+  benchmark,
+  command,
+  requestHandover,
+  rateGovernor = null,
+}) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'hirist', command);
   const resume = reviewedResume(command);
-  const page = await context.newPage();
-  page.setDefaultTimeout(15000);
+  const ownPage = !reusedPage;
+  const page = reusedPage ?? await context.newPage();
+  if (ownPage) page.setDefaultTimeout(15000);
+  const unsubscribeRate = rateGovernor?.attachResponseTelemetry?.(page, 'hirist') ?? null;
+  if (command.trimTrackers === true) {
+    await attachSafeTrackerTrimming(page);
+  }
   let attempt;
   const resolvedGates = [];
   const recordGates = res => {
     if (res?.gates?.length) resolvedGates.push(...res.gates);
+    return res;
   };
   const evidence = { site: 'hirist', posting_id: job.posting_id, job_url: job.url,
     title: command.expectedTitle, resume_sha256: resume.sha256 };
-  try {
+
+  const runIdentityVerification = async () => {
     await benchmark.measure('hirist.identity_verification', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('hirist');
       await page.goto('https://www.hirist.com/myprofile', { waitUntil: 'domcontentloaded', timeout: 45000 });
       recordGates(await pauseForHumanGate(page, {
         site: 'hirist',
@@ -92,6 +139,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: 'https://www.hirist.com/myprofile',
         notReadyMessage: 'Hirist login or setup is required',
+        rateGovernor,
       }));
       await page.waitForFunction(({ name, email }) => {
         const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
@@ -101,20 +149,50 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
       if (!['hirist.com', 'www.hirist.com'].includes(url.hostname) || url.pathname !== '/myprofile') {
         throw Error('Hirist login or setup is required');
       }
+      setCachedIdentity(context, 'hirist', { candidate: ledger.candidate, email: ledger.email });
     }, { category: 'setup' });
     evidence.profile_capture = await capture(page, 'hirist-profile-verified');
+  };
+
+  try {
+    await rateGovernor?.acquire?.('hirist');
+    const cachedIdentity = command.forceProfileCheck !== true
+      ? getCachedIdentity(context, 'hirist')
+      : null;
+    if (cachedIdentity) {
+      evidence.identity_cached = true;
+    } else {
+      await runIdentityVerification();
+    }
+
+    let needsIdentityFallback = false;
     await benchmark.measure('hirist.job_preflight', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('hirist');
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      recordGates(await pauseForHumanGate(page, {
+      const gateRes = recordGates(await pauseForHumanGate(page, {
         site: 'hirist',
         stage: 'job_preflight',
         jobUrl: job.url,
         requestHandover,
         reloadUrl: job.url,
         notReadyMessage: 'Hirist login or setup is required',
+        rateGovernor,
       }));
-      await verifyJob(page, job, command.expectedTitle);
+      if (gateRes?.triggered && cachedIdentity) {
+        invalidateCachedIdentity(context, 'hirist');
+        needsIdentityFallback = true;
+        return;
+      }
+      await verifyJob(page, job, command.expectedTitle, { ledgerPath });
     });
+    if (needsIdentityFallback) {
+      await runIdentityVerification();
+      await benchmark.measure('hirist.job_preflight_recheck', async () => {
+        await rateGovernor?.waitIfCoolingDown?.('hirist');
+        await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await verifyJob(page, job, command.expectedTitle, { ledgerPath });
+      });
+    }
     evidence.job_capture = await capture(page, 'hirist-job-preflight');
     if (command.execute !== true) {
       if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
@@ -134,6 +212,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         };
         return;
       }
+      await rateGovernor?.waitIfCoolingDown?.('hirist');
       await page.goto('https://www.hirist.com/registration/addPersonalDetails', {
         waitUntil: 'load', timeout: 45000,
       });
@@ -145,6 +224,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: 'https://www.hirist.com/registration/addPersonalDetails',
         notReadyMessage: 'Hirist login or setup is required',
+        rateGovernor,
       }));
       await page.waitForFunction(
         expectedName => document.querySelector('input[name="name"]')?.value?.includes(expectedName),
@@ -179,6 +259,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     }
     await benchmark.measure('hirist.final_job_validation', async () => {
       if (!evidence.resume_upload?.skipped) {
+        await rateGovernor?.waitIfCoolingDown?.('hirist');
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
       }
       recordGates(await pauseForHumanGate(page, {
@@ -188,16 +269,18 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: job.url,
         notReadyMessage: 'Hirist login or setup is required',
+        rateGovernor,
       }));
-      await verifyJob(page, job, command.expectedTitle);
+      await verifyJob(page, job, command.expectedTitle, { ledgerPath });
     });
-    const apply = await verifyJob(page, job, command.expectedTitle);
+    const apply = await verifyJob(page, job, command.expectedTitle, { ledgerPath });
     attempt = claimPilotAttempt(ledgerPath, {
       site: 'hirist', jobUrl: job.url, resumePath: resume.path,
       resumeSha256: resume.sha256, batchId: command.batchId,
     });
     evidence.attempt_id = attempt.id;
     await benchmark.measure('hirist.submit_to_confirmation', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('hirist');
       await Promise.all([
         page.waitForURL(url => ['hirist.com', 'www.hirist.com'].includes(url.hostname) &&
           ((url.pathname === '/job/applied' && url.searchParams.get('jobId') === job.posting_id) ||
@@ -210,9 +293,17 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
       }
       await page.getByText(successMessage, { exact: false }).waitFor({ state: 'visible', timeout: 30000 });
       evidence.confirmation = { url: page.url(), text: successMessage, observed_at: new Date().toISOString() };
+      rateGovernor?.recordSuccess?.('hirist');
     });
     evidence.confirmation_capture = await capture(page, 'hirist-submitted-confirmation');
     await benchmark.measure('hirist.history_reconciliation', async () => {
+      if (command.deferHistoryReconciliation === true &&
+          new URL(page.url()).pathname === '/job/applied' &&
+          evidence.confirmation?.text === successMessage) {
+        evidence.history = { deferred_to_batch_end: true, confirmed_url: page.url() };
+        return;
+      }
+      await rateGovernor?.waitIfCoolingDown?.('hirist');
       await page.goto('https://www.hirist.com/applied-jobs', { waitUntil: 'domcontentloaded', timeout: 45000 });
       try {
         evidence.history = { url: page.url(), ...await historyRow(page, command.expectedTitle, job.posting_id) };
@@ -242,6 +333,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     }
     throw error;
   } finally {
-    await page.close().catch(() => null);
+    unsubscribeRate?.();
+    if (ownPage) await page.close().catch(() => null);
   }
 }

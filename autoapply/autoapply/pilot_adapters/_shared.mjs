@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { canonicalJob, isAttemptKeyBlocked, isSharedProfileResumeCurrent } from '../pilot_guard.mjs';
+import { canonicalJob, isAttemptKeyBlocked, isSharedProfileResumeCurrent, recordReconciliation } from '../pilot_guard.mjs';
 
 export const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
 
@@ -40,13 +40,17 @@ export function validatePilotRun(ledgerPath, site, command) {
   }
   if (command.execute === true) {
     const batch = ledger.playwright_batch;
-    if (!batch || batch.id !== command.batchId || batch.limits?.[site] !== 1 ||
+    const limit = batch?.limits?.[site];
+    if (!batch || batch.id !== command.batchId ||
+        !Number.isInteger(limit) || limit < 1 || limit > 25 ||
         batch.deferred?.includes(site)) {
       throw Error(`${site} batch is not authorized`);
     }
     const attempts = ledger.playwright_attempts ?? [];
-    if (!Array.isArray(attempts) || isAttemptKeyBlocked(ledger, job.key) ||
-        attempts.some(item => item.batch_id === command.batchId && item.site === site)) {
+    const siteBatchAttempts = Array.isArray(attempts)
+      ? attempts.filter(item => item.batch_id === command.batchId && item.site === site).length
+      : 0;
+    if (!Array.isArray(attempts) || isAttemptKeyBlocked(ledger, job.key) || siteBatchAttempts >= limit) {
       throw Error(`${site} application was already attempted or the batch limit was consumed`);
     }
   }
@@ -154,10 +158,12 @@ export async function pauseForHumanGate(page, {
   maxRounds = 3,
   reloadUrl = null,
   notReadyMessage = null,
+  rateGovernor = null,
 } = {}) {
   let gate = await detectHumanGate(page, { site, expectedPathPrefix });
   if (!gate) return { triggered: false, gates: [] };
 
+  rateGovernor?.tripHumanGate?.(site, gate);
   if (typeof requestHandover !== 'function') {
     throw Error(notReadyMessage || `${site} ${gate.kind} verification or login is required`);
   }
@@ -189,5 +195,252 @@ export async function pauseForHumanGate(page, {
   if (gate) {
     throw Error(notReadyMessage || `${site} ${gate.kind} gate remained active after ${maxRounds} resume attempts`);
   }
+  rateGovernor?.resumePortal?.(site);
   return { triggered: true, gates };
+}
+
+// --- Session Identity Cache (WeakMap<BrowserContext, Map<site, entry>>) ---
+
+const sessionIdentityCache = new WeakMap();
+
+export function getCachedIdentity(context, site, { ttlMs = 15 * 60 * 1000, nowMs = Date.now() } = {}) {
+  if (!context || !site) return null;
+  const siteMap = sessionIdentityCache.get(context);
+  if (!siteMap) return null;
+  const entry = siteMap.get(site);
+  if (!entry) return null;
+  if (ttlMs >= 0 && (nowMs - entry.verifiedAtMs) > ttlMs) {
+    siteMap.delete(site);
+    return null;
+  }
+  return entry;
+}
+
+export function setCachedIdentity(context, site, info, { nowMs = Date.now() } = {}) {
+  if (!context || !site) return null;
+  let siteMap = sessionIdentityCache.get(context);
+  if (!siteMap) {
+    siteMap = new Map();
+    sessionIdentityCache.set(context, siteMap);
+  }
+  const entry = {
+    ...(info && typeof info === 'object' ? info : {}),
+    verifiedAtMs: nowMs,
+  };
+  siteMap.set(site, entry);
+  return entry;
+}
+
+export function invalidateCachedIdentity(context, site) {
+  if (!context) return false;
+  const siteMap = sessionIdentityCache.get(context);
+  if (!siteMap) return false;
+  if (site) return siteMap.delete(site);
+  sessionIdentityCache.delete(context);
+  return true;
+}
+
+// --- Ranked Self-Healing Locator Ladder ---
+
+const winningTierCache = new Map();
+
+export async function resolveControlWithLadder(scope, {
+  site,
+  controlName,
+  tiers,
+  ledgerPath = null,
+  url = null,
+  timeout = 8000,
+  unique = false,
+} = {}) {
+  if (!Array.isArray(tiers) || tiers.length === 0) {
+    throw Error(`No locator tiers configured for ${site}:${controlName}`);
+  }
+  const cacheKey = `${site}:${controlName}`;
+  const cachedTier = winningTierCache.get(cacheKey);
+  const orderedIndices = [];
+  if (Number.isInteger(cachedTier) && cachedTier >= 0 && cachedTier < tiers.length) {
+    orderedIndices.push(cachedTier);
+  }
+  for (let i = 0; i < tiers.length; i++) {
+    if (i !== cachedTier) orderedIndices.push(i);
+  }
+
+  const perTierTimeout = tiers.length === 1
+    ? timeout
+    : Math.max(150, Math.min(1500, Math.floor(timeout / tiers.length)));
+
+  for (const tierIndex of orderedIndices) {
+    const tier = tiers[tierIndex];
+    const loc = tier.locator(scope);
+    await loc.first().waitFor({ state: 'visible', timeout: perTierTimeout }).catch(() => null);
+    const count = await loc.count();
+    if (count < 1) continue;
+    if (unique && count > 1) {
+      throw Error(`Ambiguous ${site} ${controlName} control (found ${count})`);
+    }
+    const visible = await loc.first().isVisible().catch(() => false);
+    if (!visible) continue;
+
+    winningTierCache.set(cacheKey, tierIndex);
+    if (tierIndex > 0 && ledgerPath) {
+      try {
+        const mod = await import('../pilot_guard.mjs');
+        mod.recordSelectorDrift?.(ledgerPath, {
+          site,
+          control: controlName,
+          tierUsed: tierIndex,
+          fallbackSelector: tier.name,
+          url,
+        });
+      } catch {
+        // Telemetry must never break an application attempt.
+      }
+    }
+    return { locator: loc.first(), tierIndex, tierName: tier.name };
+  }
+
+  throw Error(`Unqualified ${site} ${controlName} control`);
+}
+
+// --- Safe Third-Party Tracker Trimmer ---
+
+const TRACKER_HOSTS = [
+  'doubleclick.net',
+  'googlesyndication.com',
+  'google-analytics.com',
+  'googletagmanager.com',
+  'connect.facebook.net',
+  'hotjar.com',
+  'mixpanel.com',
+  'clarity.ms',
+  'segment.io',
+];
+
+const ALLOWED_FIRST_PARTY_AND_GATE_HOSTS = [
+  'hirist.com',
+  'naukri.com',
+  'cutshort.io',
+  'instahyre.com',
+  '127.0.0.1',
+  'localhost',
+  'challenges.cloudflare.com',
+  'google.com',
+  'gstatic.com',
+  'hcaptcha.com',
+];
+
+function hostMatches(hostname, list) {
+  const low = String(hostname || '').toLowerCase();
+  return list.some(h => low === h || low.endsWith(`.${h}`));
+}
+
+const trimmedPages = new WeakSet();
+
+export async function attachSafeTrackerTrimming(page) {
+  if (!page || trimmedPages.has(page)) {
+    const noop = async () => {};
+    noop.alreadyAttached = true;
+    return noop;
+  }
+  trimmedPages.add(page);
+  const handler = async route => {
+    let hostname = '';
+    try {
+      hostname = new URL(route.request().url()).hostname.toLowerCase();
+    } catch {
+      return route.fallback();
+    }
+    if (hostMatches(hostname, ALLOWED_FIRST_PARTY_AND_GATE_HOSTS)) {
+      return route.fallback();
+    }
+    if (hostMatches(hostname, TRACKER_HOSTS)) {
+      return route.abort();
+    }
+    return route.fallback();
+  };
+  await page.route('**/*', handler);
+  let detached = false;
+  const detach = async () => {
+    if (detached) return;
+    detached = true;
+    trimmedPages.delete(page);
+    await page.unroute('**/*', handler).catch(() => null);
+  };
+  detach.alreadyAttached = false;
+  return detach;
+}
+
+// --- Read-Only Auto-Reconciler ---
+
+export async function autoReconcileUnconfirmedAttempt({
+  context,
+  page = null,
+  ledgerPath,
+  attemptId,
+  site,
+  jobUrl,
+  now = new Date().toISOString(),
+}) {
+  const ownPage = !page;
+  const targetPage = page ?? await context.newPage();
+  if (ownPage) targetPage.setDefaultTimeout(15000);
+  try {
+    await targetPage.goto(jobUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await targetPage.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => null);
+
+    const inspection = await targetPage.evaluate(() => {
+      const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+      const isVisible = el => Boolean(
+        el && el.getClientRects().length > 0 &&
+        getComputedStyle(el).visibility !== 'hidden' &&
+        getComputedStyle(el).display !== 'none',
+      );
+      const bodyText = norm(document.body?.innerText);
+      const buttons = [...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')]
+        .filter(isVisible)
+        .map(el => norm(el.innerText))
+        .filter(Boolean);
+      const hasAppliedBtn = buttons.some(text => /^(?:already )?applied$/i.test(text)) ||
+        [...document.querySelectorAll('#already-applied, .already-applied')].some(isVisible);
+      const hasApplyBtn = buttons.some(text => /^apply(?: now| to this job)?$/i.test(text));
+      return { bodyText, hasAppliedBtn, hasApplyBtn };
+    });
+
+    let statusObserved;
+    if (inspection.hasAppliedBtn ||
+        /\b(?:already applied|application (?:has been )?submitted|you have successfully applied|applied successfully)\b/i.test(inspection.bodyText)) {
+      statusObserved = 'submitted_observed';
+    } else if (/\b(?:job (?:expired|closed|no longer accepting|no longer available)|no longer accepting|posting (?:is )?closed)\b/i.test(inspection.bodyText)) {
+      statusObserved = 'closed_observed';
+    } else if (inspection.hasApplyBtn) {
+      statusObserved = 'not_applied_observed';
+    } else {
+      throw Error('Reconciliation state ambiguous; inspect manually');
+    }
+
+    const evidencePath = join(dirname(resolve(ledgerPath)), `${site}-${attemptId}-auto-reconcile.json`);
+    const evidence = {
+      site,
+      attempt_id: attemptId,
+      job_url: jobUrl,
+      observed_url: targetPage.url(),
+      status_observed: statusObserved,
+      checked_at: now,
+      read_only: true,
+    };
+    writeFileSync(evidencePath, `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
+
+    const reconciliation = recordReconciliation(ledgerPath, {
+      attemptId,
+      key: canonicalJob(site, jobUrl).key,
+      statusObserved,
+      evidencePath,
+      note: 'auto_reconcile_readonly',
+      now,
+    });
+    return { status_observed: statusObserved, evidence_path: evidencePath, reconciliation };
+  } finally {
+    if (ownPage) await targetPage.close().catch(() => null);
+  }
 }

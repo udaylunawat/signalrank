@@ -35,7 +35,7 @@ npm test
 python3 -m unittest discover -s tests -v
 ```
 
-Expected baseline: `140/140` Node tests passing and `24/24` Python tests passing.
+Expected baseline: `161/161` Node tests passing and `24/24` Python tests passing.
 
 ---
 
@@ -188,7 +188,7 @@ Use only **truthful, user-confirmed facts** (unknown facts intentionally block s
 
 > [!WARNING]
 > **Ledger Batch & Retry Guard (`autoapply/pilot_guard.mjs` + `scripts/pilot_ledger.mjs`)**
-> - Every `run` attempt validates `command.batchId === ledger.playwright_batch.id` and enforces per-site batch `limits` (1 attempt per site per batch ID in the template above).
+> - Every `run` attempt validates `command.batchId === ledger.playwright_batch.id` and enforces per-site batch `limits` (`1..25` submissions per portal per batch; `1` per site in the starter template above).
 > - Never hand-edit `pilot-ledger.json` while a runner is active. Use the locked atomic CLI `scripts/pilot_ledger.mjs` to inspect status, rotate batches, or record reconciliations:
 >   ```bash
 >   # Inspect current batch, per-site counts, and blocked/reconciled summary
@@ -222,7 +222,7 @@ This reuses the live Chrome session where you manually signed into Hirist, Naukr
    ```bash
    node scripts/playwright_pilot.mjs --pilot-dir "$AUTOAPPLY_PILOT_DIR" --attach-existing
    ```
-   *(Optional flags: `--ledger <path>`, `--cdp-url <ws-url>`, `--allowed-hosts <csv>`.)*
+   *(Optional flags: `--ledger <path>`, `--cdp-url <ws-url>`, `--allowed-hosts <csv>`, `--capture-mode balanced|minimal|full` [default `balanced`], `--pace-profile balanced|conservative`, `--trim-trackers`.)*
 3. Chrome will show a one-time **"Allow remote debugging?"** dialog — click **Allow**.
 4. Wait for the stdout handshake line:
    ```json
@@ -261,10 +261,10 @@ node scripts/playwright_pilot.mjs \
 ```
 
 The dashboard provides:
-- **Overview & Batch Control**: Live KPIs, per-portal status, batch rotation (`advance-batch`), and reconciliation (`reconcile`) backed by locked atomic `pilot_guard.mjs` mutations.
-- **Assistance Inbox (Pause & Resume)**: When an adapter encounters a **CAPTCHA / Cloudflare Turnstile**, **login/session expiry**, **mobile OTP**, or an **unknown form question**, AutoApply **never bypasses** the gate — it pauses the run and surfaces a card in the Assistance Inbox. Complete the challenge or login manually in Chrome and click **Resume** (or click **Abort** to fail closed).
-- **Candidate Preferences**: Edit `candidate`, `email`, `fixed_ctc_lpa`, `variable_ctc_lpa`, `current_ctc_lpa`, `expected_ctc_lpa`, `notice_days`, `notice_period_label`, `serving_notice`, `work_mode`, `preferred_locations`, `relocation_cities`, `skill_experience_years`, and Cutshort onboarding preferences directly in the UI.
-- **Saved Q&A Bank (`saved_form_answers`)**: View, add, edit, or delete reusable form answers (`all` or per-portal). Answers submitted through the Assistance Inbox `form_question` prompt are automatically saved to `saved_form_answers` in `pilot-ledger.json` and reused deterministically on future applications.
+- **Overview, Portal Health & Batch Control**: Live KPIs, per-portal Health/AIMD Pace/Hourly Budget strip (with one-click **Pause / Resume**), **Selector Drift Alerts** (when self-healing fallback tiers fire), **One-Click Auto-Reconcile** on `unconfirmed` attempts, batch rotation (`advance-batch`), and manual reconciliation (`reconcile`) backed by locked atomic `pilot_guard.mjs` mutations.
+- **Assistance Inbox (Pause & Resume + Sound/Desktop Alerts)**: When an adapter encounters a **CAPTCHA / Cloudflare Turnstile**, **login/session expiry**, **mobile OTP**, or an **unknown form question**, AutoApply **never bypasses** the gate — it pauses the run, surfaces a card in the Assistance Inbox, and optionally plays a synthesized Web Audio chime + Desktop `Notification` when **Sound & Desktop Alerts** is enabled. Complete the challenge or login manually in Chrome and click **Resume** (or click **Abort** to fail closed).
+- **Candidate Preferences, Job Skip Filters & Rate Pacing**: Edit `candidate`, `email`, `fixed_ctc_lpa`, `variable_ctc_lpa`, `current_ctc_lpa`, `expected_ctc_lpa`, `notice_days`, `notice_period_label`, `serving_notice`, `work_mode`, `preferred_locations`, `relocation_cities`, `skill_experience_years`, Cutshort onboarding preferences, **Job Skip Filters** (`excluded_companies`, `excluded_title_keywords`, `min_salary_lpa`), and **Rate Pacing Profile** (`balanced` vs `conservative`) directly in the UI.
+- **Saved Q&A Bank (`saved_form_answers`) & Profile JSON Export/Import**: View, add, edit, or delete reusable form answers (`all` or per-portal, matched with exact, containment, and fuzzy synonym Jaccard matching), and **Export / Import** a sanitized profile JSON snapshot (excluding attempts, reconciliations, resume paths/hashes, and secrets).
 
 ---
 
@@ -301,7 +301,17 @@ Always preflight first when validating a new session or posting. This checks pro
 
 Expected response: `{"status":"ready",...}`.
 
-### 6.4 Execute Live Submissions (`"execute": true`)
+### 6.4 Execute Live Submissions (`"execute": true`) & Parallel Autonomous Batches
+
+Multi-portal autonomous batches (`op: "autonomous"`) run **cross-portal parallel lanes** (one persistent reused tab per portal, strictly sequential within each portal) with per-portal AIMD pacing, `Retry-After` obedience, and up to `1..25` authorized submissions per portal per batch.
+
+You can also inspect or control pacing and reconciliation at runtime via stdin ops:
+```json
+{"op":"rate_status"}
+{"op":"pause_portal","site":"naukri","reason":"manual_check"}
+{"op":"resume_portal","site":"naukri"}
+{"op":"reconcile_auto","attemptId":"<uuid>","site":"naukri","jobUrl":"https://www.naukri.com/job-listings-example-000000000000"}
+```
 
 **Hirist:**
 ```json

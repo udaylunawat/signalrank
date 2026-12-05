@@ -8,8 +8,18 @@ import {
   recordSharedProfileResumeUpload, updatePilotAttempt, upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
 import {
-  normalize, pauseForHumanGate, reviewedResume, shouldReuseSharedProfileResume, validatePilotRun,
-  verifyExpectedHeading, writeAdapterEvidence,
+  attachSafeTrackerTrimming,
+  getCachedIdentity,
+  invalidateCachedIdentity,
+  normalize,
+  pauseForHumanGate,
+  resolveControlWithLadder,
+  reviewedResume,
+  setCachedIdentity,
+  shouldReuseSharedProfileResume,
+  validatePilotRun,
+  verifyExpectedHeading,
+  writeAdapterEvidence,
 } from './_shared.mjs';
 
 async function inspectJob(page, job, expectedTitle) {
@@ -258,6 +268,31 @@ async function resolveWithOpenRouterIfConfigured(questionText, controlType, opti
   return null;
 }
 
+async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, timeout = 2500 } = {}) {
+  await page.waitForFunction(({ prevCount, prevSig }) => {
+    if (/\/myapply\/saveApply/i.test(location.pathname)) return true;
+    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+    const bodyText = norm(document.body?.innerText);
+    if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(bodyText)) {
+      return true;
+    }
+    if ([...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')]
+      .some(b => /^(?:already )?applied$/i.test(norm(b.innerText)) && b.getClientRects().length > 0)) {
+      return true;
+    }
+    const drawer = document.querySelector('[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]');
+    if (!drawer) return true;
+    const drawerText = norm(drawer.innerText);
+    if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(drawerText)) {
+      return true;
+    }
+    const botMsgs = drawer.querySelectorAll('.botMsg, .botItem .msg');
+    if (botMsgs.length !== prevCount) return true;
+    const latestMsg = botMsgs.length > 0 ? norm(botMsgs[botMsgs.length - 1].innerText) : '';
+    return Boolean(prevSig && latestMsg && !prevSig.startsWith(`${latestMsg}::`));
+  }, { prevCount: prevBotMsgCount, prevSig: prevSignature }, { timeout, polling: 40 }).catch(() => null);
+}
+
 export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
   let previousSignature = '';
   for (let round = 0; round < 12; round++) {
@@ -492,12 +527,13 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
       }
     }
 
+    const prevBotMsgCount = await drawer.locator('.botMsg, .botItem .msg').count();
     const submitBtn = drawer.locator('button:visible, [role="button"]:visible, .sendMsg:visible')
       .filter({ hasText: /^(?:save|submit|next|send|continue)$/i }).first();
     if (await submitBtn.count() === 0) {
       if (controlType === 'radio' || controlType === 'chip') {
         previousSignature = signature;
-        await page.waitForTimeout(1000);
+        await waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature: previousSignature, timeout: 2500 });
         continue;
       }
       stepLog.note = 'no_submit_btn';
@@ -515,7 +551,7 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
     previousSignature = signature;
     await submitBtn.click();
     stepLog.clicked = true;
-    await page.waitForTimeout(1000);
+    await waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature: previousSignature, timeout: 2500 });
   }
   return 'unverified_questionnaire';
 }
@@ -548,17 +584,47 @@ async function clickApplyButton(page, applyLocator) {
   }
 }
 
-export async function run({ context, ledgerPath, capture, benchmark, command, requestHandover }) {
+const NAUKRI_APPLY_TIERS = [
+  {
+    name: 'role-button-Apply-exact',
+    locator: page => page.getByRole('button', { name: 'Apply', exact: true }).filter({ visible: true }),
+  },
+  {
+    name: 'id-apply-button',
+    locator: page => page.locator('#apply-button').filter({ hasText: /^Apply$/i }).filter({ visible: true }),
+  },
+  {
+    name: 'button-hasText-Apply',
+    locator: page => page.locator('button, [role="button"]').filter({ hasText: /^Apply$/i }).filter({ visible: true }),
+  },
+];
+
+export async function run({
+  context,
+  page: reusedPage = null,
+  ledgerPath,
+  capture,
+  benchmark,
+  command,
+  requestHandover,
+  rateGovernor = null,
+}) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'naukri', command);
   const resume = reviewedResume(command);
-  const page = await context.newPage();
-  page.setDefaultTimeout(15000);
+  const ownPage = !reusedPage;
+  const page = reusedPage ?? await context.newPage();
+  if (ownPage) page.setDefaultTimeout(15000);
+  const unsubscribeRate = rateGovernor?.attachResponseTelemetry?.(page, 'naukri') ?? null;
+  if (command.trimTrackers === true) {
+    await attachSafeTrackerTrimming(page);
+  }
   let attempt;
   let profileMatchesLedger = false;
   let observedProfile = null;
   const resolvedGates = [];
   const recordGates = res => {
     if (res?.gates?.length) resolvedGates.push(...res.gates);
+    return res;
   };
   const evidence = {
     site: 'naukri',
@@ -567,8 +633,10 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     title: command.expectedTitle,
     resume_sha256: resume.sha256,
   };
-  try {
+
+  const runIdentityVerification = async () => {
     await benchmark.measure('naukri.identity_verification', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('naukri');
       await page.goto('https://www.naukri.com/mnjuser/profile', {
         waitUntil: 'domcontentloaded', timeout: 45000,
       });
@@ -580,6 +648,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: 'https://www.naukri.com/mnjuser/profile',
         notReadyMessage: 'Naukri login or setup is required',
+        rateGovernor,
       }));
       await page.waitForFunction(() => {
         const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
@@ -606,23 +675,70 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         mixed_profile_test_authorized: mixedAuthorized,
         observed_email_domain: observedProfile?.observed_email?.split('@')[1] ?? null,
       };
+      if (profileMatchesLedger) {
+        setCachedIdentity(context, 'naukri', {
+          candidate: ledger.candidate,
+          email: ledger.email,
+          siteStatus: ledger.sites?.naukri?.status ?? null,
+          profileMatchesLedger,
+          observedProfile,
+        });
+      }
     }, { category: 'setup' });
     evidence.profile_capture = await capture(page, 'naukri-profile-verified');
+  };
+
+  try {
+    await rateGovernor?.acquire?.('naukri');
+    const rawCached = command.forceProfileCheck !== true
+      ? getCachedIdentity(context, 'naukri')
+      : null;
+    const cachedIdentity = rawCached &&
+      rawCached.profileMatchesLedger === true &&
+      rawCached.candidate === ledger.candidate &&
+      rawCached.email === ledger.email &&
+      rawCached.siteStatus === (ledger.sites?.naukri?.status ?? null)
+      ? rawCached
+      : null;
+    if (cachedIdentity) {
+      profileMatchesLedger = Boolean(cachedIdentity.profileMatchesLedger);
+      observedProfile = cachedIdentity.observedProfile ?? null;
+      evidence.identity_cached = true;
+    } else {
+      await runIdentityVerification();
+    }
 
     let classification;
+    let needsIdentityFallback = false;
     await benchmark.measure('naukri.job_preflight', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('naukri');
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      recordGates(await pauseForHumanGate(page, {
+      const gateRes = recordGates(await pauseForHumanGate(page, {
         site: 'naukri',
         stage: 'job_preflight',
         jobUrl: job.url,
         requestHandover,
         reloadUrl: job.url,
         notReadyMessage: 'Naukri login or setup is required',
+        rateGovernor,
       }));
+      if (gateRes?.triggered && cachedIdentity) {
+        invalidateCachedIdentity(context, 'naukri');
+        needsIdentityFallback = true;
+        return;
+      }
       classification = await inspectJob(page, job, command.expectedTitle);
       evidence.classification = classification;
     });
+    if (needsIdentityFallback) {
+      await runIdentityVerification();
+      await benchmark.measure('naukri.job_preflight_recheck', async () => {
+        await rateGovernor?.waitIfCoolingDown?.('naukri');
+        await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        classification = await inspectJob(page, job, command.expectedTitle);
+        evidence.classification = classification;
+      });
+    }
     evidence.job_capture = await capture(page, 'naukri-job-preflight');
 
     if (command.execute !== true) {
@@ -657,6 +773,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         };
         return;
       }
+      await rateGovernor?.waitIfCoolingDown?.('naukri');
       await page.goto('https://www.naukri.com/mnjuser/profile', { waitUntil: 'load', timeout: 45000 });
       recordGates(await pauseForHumanGate(page, {
         site: 'naukri',
@@ -666,6 +783,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: 'https://www.naukri.com/mnjuser/profile',
         notReadyMessage: 'Naukri login or setup is required',
+        rateGovernor,
       }));
       await page.getByText('Resume headline', { exact: false }).first().waitFor({ state: 'visible', timeout: 30000 });
       const file = page.locator('#attachCV, input[type="file"][accept*=".pdf"]').first();
@@ -706,6 +824,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
 
     await benchmark.measure('naukri.final_job_validation', async () => {
       if (!evidence.resume_upload?.skipped) {
+        await rateGovernor?.waitIfCoolingDown?.('naukri');
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
       }
       recordGates(await pauseForHumanGate(page, {
@@ -715,14 +834,21 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         requestHandover,
         reloadUrl: job.url,
         notReadyMessage: 'Naukri login or setup is required',
+        rateGovernor,
       }));
       const fresh = await inspectJob(page, job, command.expectedTitle);
       if (fresh.status !== 'native_apply_entry') {
         throw Error('Naukri posting switched away from native Apply');
       }
     });
-    const apply = page.getByRole('button', { name: 'Apply', exact: true }).filter({ visible: true });
-    if (await apply.count() < 1) throw Error('Naukri Apply button unavailable');
+    const resolvedApply = await resolveControlWithLadder(page, {
+      site: 'naukri',
+      controlName: 'apply_button',
+      tiers: NAUKRI_APPLY_TIERS,
+      ledgerPath,
+      url: page.url(),
+    });
+    const apply = resolvedApply.locator;
 
     attempt = claimPilotAttempt(ledgerPath, {
       site: 'naukri',
@@ -734,6 +860,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     evidence.attempt_id = attempt.id;
 
     await benchmark.measure('naukri.submit_to_confirmation', async () => {
+      await rateGovernor?.waitIfCoolingDown?.('naukri');
       await clickApplyButton(page, apply);
       const handle = await page.waitForFunction(() => {
         if (/\/myapply\/saveApply/i.test(location.pathname)) {
@@ -781,10 +908,17 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
         signal: outcome,
         observed_at: new Date().toISOString(),
       };
+      rateGovernor?.recordSuccess?.('naukri');
     });
     evidence.confirmation_capture = await capture(page, 'naukri-submitted-confirmation');
 
     await benchmark.measure('naukri.history_reconciliation', async () => {
+      if (command.deferHistoryReconciliation === true &&
+          ['confirmed_text', 'applied_button', 'confirmed_save_apply', 'chatbot_confirmed_text', 'chatbot_applied_button'].includes(evidence.confirmation?.signal)) {
+        evidence.history = { deferred_to_batch_end: true, confirmed_url: page.url() };
+        return;
+      }
+      await rateGovernor?.waitIfCoolingDown?.('naukri');
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
       await page.waitForFunction(() => {
         const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -811,6 +945,7 @@ export async function run({ context, ledgerPath, capture, benchmark, command, re
     }
     throw error;
   } finally {
-    await page.close().catch(() => null);
+    unsubscribeRate?.();
+    if (ownPage) await page.close().catch(() => null);
   }
 }
