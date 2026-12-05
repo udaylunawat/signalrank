@@ -101,6 +101,36 @@ function createSyntheticPilotDir() {
       },
     },
     reconciliations: [],
+    selector_drift: [
+      {
+        site: 'naukri',
+        control: 'apply_button',
+        tier_used: 2,
+        fallback_selector: 'button:has-text("Apply")',
+        first_seen_at: '2026-12-03T10:09:00.000Z',
+        last_seen_at: '2026-12-03T10:09:00.000Z',
+      },
+    ],
+    job_filters: {
+      excluded_companies: ['Legacy Corp'],
+      excluded_title_keywords: ['Intern', 'Contract'],
+      min_salary_lpa: 15,
+    },
+    rate_profile: 'balanced',
+    portal_rate_state: {
+      hirist: {
+        state: 'closed',
+        currentGapMs: 1500,
+        consecutive429s: 0,
+        counts: { last1m: 1, last1h: 3, last24h: 3 },
+      },
+      naukri: {
+        state: 'backing_off',
+        currentGapMs: 3200,
+        consecutive429s: 1,
+        counts: { last1m: 2, last1h: 12, last24h: 12 },
+      },
+    },
   };
   writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2));
   return { dir, ledgerPath };
@@ -323,11 +353,118 @@ test('createHandoverRequester bridges to dashboard server and resolves via dashb
   }
 });
 
+test('dashboard API handles rate-telemetry, control queue, profile export/import, jobFilters, rateProfile, and selector_drift', async () => {
+  const { dir, ledgerPath } = createSyntheticPilotDir();
+  const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
+  try {
+    // 1. Initial state includes selector_drift, job_filters, rate_profile, rate_telemetry
+    const initialState = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.equal(initialState.selector_drift.length, 1);
+    assert.equal(initialState.selector_drift[0].control, 'apply_button');
+    assert.equal(initialState.rate_profile, 'balanced');
+    assert.deepEqual(initialState.job_filters.excluded_title_keywords, ['Intern', 'Contract']);
+    assert.equal(initialState.rate_telemetry.hirist.counts.last1h, 3);
+
+    // 2. POST /api/rate-telemetry
+    const rtRes = await fetch(`${srv.url}/api/rate-telemetry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        portals: {
+          cutshort: { current_delay_ms: 1800, hourly_used: 5, hourly_max: 60 },
+        },
+      }),
+    });
+    assert.equal(rtRes.status, 200);
+    const stateAfterRt = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.equal(stateAfterRt.rate_telemetry.cutshort.current_delay_ms, 1800);
+
+    // 3. POST /api/control + GET /api/control/poll
+    const ctrl1 = await fetch(`${srv.url}/api/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'pause_portal', payload: { site: 'naukri' } }),
+    });
+    assert.equal(ctrl1.status, 201);
+    const ctrl2 = await fetch(`${srv.url}/api/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'auto_reconcile', payload: { attemptId: 'att-synth-2', site: 'naukri' } }),
+    });
+    assert.equal(ctrl2.status, 201);
+
+    const stateWithCtrl = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.equal(stateWithCtrl.pending_controls.length, 2);
+
+    const poll1 = await (await fetch(`${srv.url}/api/control/poll`)).json();
+    assert.equal(poll1.controls.length, 2);
+    assert.equal(poll1.controls[0].action, 'pause_portal');
+    assert.equal(poll1.controls[1].action, 'auto_reconcile');
+
+    const poll2 = await (await fetch(`${srv.url}/api/control/poll`)).json();
+    assert.equal(poll2.controls.length, 0);
+
+    // 4. PUT /api/preferences with jobFilters & rateProfile
+    const prefRes = await fetch(`${srv.url}/api/preferences`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rateProfile: 'conservative',
+        jobFilters: {
+          excluded_companies: ['OldCo'],
+          excluded_title_keywords: ['Intern', 'PHP'],
+          min_salary_lpa: 20,
+        },
+      }),
+    });
+    assert.equal(prefRes.status, 200);
+    const stateAfterPref = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.equal(stateAfterPref.rate_profile, 'conservative');
+    assert.equal(stateAfterPref.job_filters.min_salary_lpa, 20);
+    assert.deepEqual(stateAfterPref.job_filters.excluded_companies, ['OldCo']);
+
+    // 5. GET /api/export/profile (sanitized) & POST /api/import/profile
+    const exportRes = await fetch(`${srv.url}/api/export/profile`);
+    assert.equal(exportRes.status, 200);
+    assert.match(exportRes.headers.get('content-disposition') || '', /autoapply-profile-export\.json/);
+    const exported = await exportRes.json();
+    assert.equal(exported.playwright_attempts, undefined);
+    assert.equal(exported.reconciliations, undefined);
+    assert.equal(exported.ledger_path, undefined);
+    assert.equal(exported.pilot_dir, undefined);
+    assert.equal(exported.rate_profile, 'conservative');
+    assert.ok(Array.isArray(exported.saved_form_answers));
+
+    // Import into a second fresh ledger
+    const { dir: dir2, ledgerPath: ledgerPath2 } = createSyntheticPilotDir();
+    const srv2 = await startDashboardServer({ pilotDir: dir2, ledgerPath: ledgerPath2, port: 0 });
+    try {
+      const importRes = await fetch(`${srv2.url}/api/import/profile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(exported),
+      });
+      assert.equal(importRes.status, 200);
+      const importedSummary = await importRes.json();
+      assert.equal(importedSummary.ok, true);
+      const state2 = await (await fetch(`${srv2.url}/api/state`)).json();
+      assert.equal(state2.rate_profile, 'conservative');
+      assert.equal(state2.job_filters.min_salary_lpa, 20);
+    } finally {
+      await srv2.close();
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('headless Playwright browser test renders all 4 tabs, edits prefs & Q&A, resolves CAPTCHA, and captures 1440x900 screenshots', async () => {
   const { dir, ledgerPath } = createSyntheticPilotDir();
   const screenshotDir = process.env.DASHBOARD_SCREENSHOT_DIR || dir;
-  const screenshot1 = join(screenshotDir, 'dashboard-overview.png');
-  const screenshot2 = join(screenshotDir, 'dashboard-preferences.png');
+  const screenshot1 = join(screenshotDir, 'dashboard-overview-v2.png');
+  const screenshot2 = join(screenshotDir, 'dashboard-preferences-v2.png');
   const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
   let browser = null;
   try {
@@ -345,6 +482,24 @@ test('headless Playwright browser test renders all 4 tabs, edits prefs & Q&A, re
     await page.goto(srv.url, { waitUntil: 'networkidle' });
     await page.waitForSelector('#kpiConfirmed');
     assert.equal(await page.textContent('#kpiBatch'), 'batch-synthetic-1');
+
+    // Verify QOL.2/QOL.3 Portal Health/Budget strip & Selector Drift card & QOL.4 Auto-Reconcile button
+    await page.waitForSelector('.portal-card .budget-bar');
+    const naukriCardText = await page.textContent('.portal-card[data-site="naukri"]');
+    assert.ok(naukriCardText.includes('Backing Off'));
+    assert.ok(naukriCardText.includes('3.2s gap'));
+    assert.ok(naukriCardText.includes('12 / 60/hr'));
+    const driftVisible = await page.isVisible('#selectorDriftCard');
+    assert.equal(driftVisible, true);
+    const driftText = await page.textContent('#selectorDriftTableBody');
+    assert.ok(driftText.includes('apply_button'));
+    assert.ok(driftText.includes('button:has-text("Apply")'));
+    assert.ok(driftText.includes('2026-12-03 10:09:00'));
+    await page.waitForSelector('.btn-auto-reconcile');
+    await page.click('.btn-auto-reconcile');
+    await page.waitForFunction(() => document.getElementById('toast')?.classList.contains('show'));
+    const polled = await (await fetch(`${srv.url}/api/control/poll`)).json();
+    assert.equal(polled.controls.some((c) => c.action === 'auto_reconcile'), true);
 
     // Create a live CAPTCHA handover so the Overview badge & Inbox both reflect it
     await fetch(`${srv.url}/api/handover`, {
@@ -369,10 +524,14 @@ test('headless Playwright browser test renders all 4 tabs, edits prefs & Q&A, re
     await page.click('.handover-card button.btn-primary');
     await page.waitForFunction(() => document.getElementById('inboxBadge')?.textContent === '0');
 
-    // Switch to Candidate Preferences, edit Fixed CTC, save, and capture Screenshot 2
+    // Switch to Candidate Preferences, verify Job Filters & Export button, edit Fixed CTC & Rate Profile, save, and capture Screenshot 2
     await page.click('button.nav-btn[data-view="preferences"]');
     await page.waitForSelector('#prefFixedCtc');
+    await page.waitForSelector('#jobFiltersCard');
+    await page.waitForSelector('#exportProfileBtn');
     await page.fill('#prefFixedCtc', '19');
+    await page.selectOption('#prefRateProfile', 'conservative');
+    await page.fill('#prefMinSalaryLpa', '18');
     await page.click('#savePrefsTopBtn');
     await page.waitForFunction(() => document.getElementById('toast')?.classList.contains('show'));
     await page.screenshot({ path: screenshot2, fullPage: false });
@@ -390,6 +549,8 @@ test('headless Playwright browser test renders all 4 tabs, edits prefs & Q&A, re
 
     const updatedLedger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
     assert.equal(updatedLedger.candidate_facts.fixed_ctc_lpa, 19);
+    assert.equal(updatedLedger.rate_profile, 'conservative');
+    assert.equal(updatedLedger.job_filters.min_salary_lpa, 18);
     assert.ok(
       updatedLedger.saved_form_answers.some((q) => q.question === 'Preferred shift timing?'),
     );

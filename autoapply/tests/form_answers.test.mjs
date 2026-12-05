@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   findSavedFormAnswer,
+  matchesJobFilters,
   normalizeQuestionKey,
   normalizeSavedAnswerValues,
   resolveExtendedDeterministicFact,
@@ -351,4 +352,96 @@ test('preference and saved-answer mutations respect ledger lock without deleting
   assert.throws(() => updateCandidatePreferences(ledgerPath, { candidate: 'Test' }), /locked/);
   assert.throws(() => upsertSavedFormAnswer(ledgerPath, { question: 'Notice?', answer: '30' }), /locked/);
   assert.equal(existsSync(lockPath), true);
+});
+
+test('findSavedFormAnswer Pass 3 fuzzy synonym Jaccard matching and aliases', () => {
+  const savedAnswers = [
+    {
+      id: 'qa-ctc',
+      question: 'Current CTC in LPA',
+      normalized_question: 'current ctc in lpa',
+      answer: '24 LPA',
+      values: ['24 LPA'],
+      site: 'all',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'qa-exp',
+      question: 'Total experience years',
+      normalized_question: 'total experience years',
+      aliases: ['Overall work tenure'],
+      answer: '8',
+      values: ['8'],
+      site: 'all',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'qa-short-city',
+      question: 'City',
+      normalized_question: 'city',
+      answer: 'Pune',
+      values: ['Pune'],
+      site: 'all',
+      updated_at: '2026-12-02T00:00:00.000Z',
+    },
+  ];
+
+  // Synonym match: compensation -> salary <- ctc
+  const ctcHit = findSavedFormAnswer(savedAnswers, 'What is your current compensation in LPA?', {
+    site: 'naukri',
+    controlType: 'text',
+  });
+  assert.equal(ctcHit.id, 'qa-ctc');
+  assert.deepEqual(ctcHit.values, ['24 LPA']);
+
+  // Synonym match: exp / yrs -> experience / years
+  const expHit = findSavedFormAnswer(savedAnswers, 'Total exp yrs', {
+    site: 'hirist',
+    controlType: 'text',
+  });
+  assert.equal(expHit.id, 'qa-exp');
+  assert.deepEqual(expHit.values, ['8']);
+
+  // Alias match
+  const aliasHit = findSavedFormAnswer(savedAnswers, 'Overall work tenure', {
+    site: 'cutshort',
+    controlType: 'text',
+  });
+  assert.equal(aliasHit.id, 'qa-exp');
+
+  // Unrelated short string must NOT match
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Preferred location for vacation', { site: 'all', controlType: 'text' }),
+    null,
+  );
+});
+
+test('matchesJobFilters checks excluded_companies, excluded_title_keywords, and min_salary_lpa', () => {
+  const filters = {
+    excluded_companies: ['Acme', 'LegacySoft'],
+    excluded_title_keywords: ['Intern', 'Trainee'],
+    min_salary_lpa: 20,
+  };
+
+  assert.deepEqual(
+    matchesJobFilters({ company: 'TechNova', title: 'Senior SDET', max_salary_lpa: 28 }, filters),
+    { allowed: true, reason: null },
+  );
+  assert.deepEqual(
+    matchesJobFilters({ company: 'Acme Corp India', title: 'QA Lead', max_salary_lpa: 30 }, filters),
+    { allowed: false, reason: 'excluded_company:Acme' },
+  );
+  assert.deepEqual(
+    matchesJobFilters({ company: 'TechNova', title: 'QA Intern', max_salary_lpa: 25 }, filters),
+    { allowed: false, reason: 'excluded_title_keyword:Intern' },
+  );
+  assert.deepEqual(
+    matchesJobFilters({ company: 'TechNova', title: 'QA Engineer', salary_lpa: 15 }, filters),
+    { allowed: false, reason: 'below_min_salary_lpa:15<20' },
+  );
+  // Missing salary does not fail min_salary_lpa filter
+  assert.deepEqual(
+    matchesJobFilters({ company: 'TechNova', title: 'QA Engineer' }, filters),
+    { allowed: true, reason: null },
+  );
 });

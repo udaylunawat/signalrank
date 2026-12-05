@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import {
   DEFAULT_ALLOWED_HOSTS,
   DEFAULT_CDP_URL,
   createBenchmarkFilename,
   createHandoverRequester,
+  createStageCapture,
   parsePilotArgs,
+  resolveHandoverAnswer,
+  shouldTakeScreenshot,
 } from '../scripts/playwright_pilot.mjs';
 import { buildCompatArgv } from '../scripts/nikita_playwright_pilot.mjs';
 
@@ -142,4 +146,121 @@ test('nikita_playwright_pilot.mjs compat shim injects defaults only when absent'
   assert.equal(parsedOverride.pilotDir, resolve('private/other'));
   assert.equal(parsedOverride.attachExisting, true);
   assert.equal(parsedOverride.profileDir, null);
+});
+
+test('parsePilotArgs parses --capture-mode, --pace-profile, and --trim-trackers with env fallbacks and defaults', () => {
+  const defaults = parsePilotArgs(['--pilot-dir', 'private/p1', '--attach-existing'], {});
+  assert.equal(defaults.captureMode, 'balanced');
+  assert.equal(defaults.paceProfile, 'balanced');
+  assert.equal(defaults.trimTrackers, false);
+
+  const cli = parsePilotArgs([
+    '--pilot-dir', 'private/p1',
+    '--attach-existing',
+    '--capture-mode', 'minimal',
+    '--pace-profile', 'conservative',
+    '--trim-trackers',
+  ], {});
+  assert.equal(cli.captureMode, 'minimal');
+  assert.equal(cli.paceProfile, 'conservative');
+  assert.equal(cli.trimTrackers, true);
+
+  const envParsed = parsePilotArgs(['--pilot-dir', 'private/p1', '--attach-existing'], {
+    AUTOAPPLY_CAPTURE_MODE: 'full',
+    AUTOAPPLY_PACE_PROFILE: 'fast_test',
+    AUTOAPPLY_TRIM_TRACKERS: '1',
+  });
+  assert.equal(envParsed.captureMode, 'full');
+  assert.equal(envParsed.paceProfile, 'fast_test');
+  assert.equal(envParsed.trimTrackers, true);
+
+  assert.throws(
+    () => parsePilotArgs(['--pilot-dir', 'private/p1', '--attach-existing', '--capture-mode', 'invalid'], {}),
+    /Invalid --capture-mode/
+  );
+  assert.throws(
+    () => parsePilotArgs(['--pilot-dir', 'private/p1', '--attach-existing', '--pace-profile', 'turbo'], {}),
+    /Invalid --pace-profile/
+  );
+});
+
+test('shouldTakeScreenshot and createStageCapture skip unnecessary PNGs in balanced and minimal modes', async (t) => {
+  assert.equal(shouldTakeScreenshot('balanced', 'profile-verified'), false);
+  assert.equal(shouldTakeScreenshot('balanced', 'job-preflight'), false);
+  assert.equal(shouldTakeScreenshot('balanced', 'resume-uploaded'), false);
+  assert.equal(shouldTakeScreenshot('balanced', 'history'), false);
+  assert.equal(shouldTakeScreenshot('balanced', 'confirm'), true);
+  assert.equal(shouldTakeScreenshot('balanced', 'submit-confirmed'), true);
+  assert.equal(shouldTakeScreenshot('balanced', 'human-gate'), true);
+  assert.equal(shouldTakeScreenshot('minimal', 'submit-confirmed'), false);
+  assert.equal(shouldTakeScreenshot('minimal', 'error-state'), true);
+  assert.equal(shouldTakeScreenshot('full', 'profile-verified'), true);
+
+  const capturesDir = mkdtempSync(join(tmpdir(), 'pilot-cap-'));
+  t.after(() => rmSync(capturesDir, { recursive: true, force: true }));
+
+  const screenshotCalls = [];
+  const fakePage = {
+    url: () => 'https://www.hirist.com/j/sdet-12345',
+    isClosed: () => false,
+    locator: () => ({ count: async () => 0 }),
+    content: async () => '<html><body><h1>SDET</h1></body></html>',
+    screenshot: async (opts) => {
+      screenshotCalls.push(opts);
+      return Buffer.from('fake-png');
+    },
+  };
+
+  const balancedCapture = createStageCapture({
+    capturesDir,
+    isAllowedPortal: () => true,
+    captureMode: 'balanced',
+    extractFormFn: async () => ({ fields: [] }),
+  });
+
+  const r1 = await balancedCapture(fakePage, 'profile-verified');
+  const r2 = await balancedCapture(fakePage, 'job-preflight');
+  const r3 = await balancedCapture(fakePage, 'submit-confirmed');
+  await balancedCapture.flush();
+
+  assert.equal(r1.screenshot_taken, false);
+  assert.equal(r2.screenshot_taken, false);
+  assert.equal(r3.screenshot_taken, true);
+  assert.equal(screenshotCalls.length, 1);
+  assert.equal(screenshotCalls[0].fullPage, false);
+
+  const files = readdirSync(capturesDir);
+  assert.equal(files.filter((f) => f.endsWith('.json')).length, 3);
+  assert.equal(files.filter((f) => f.endsWith('.png')).length, 1);
+});
+
+test('createHandoverRequester + resolveHandoverAnswer support concurrent Map<token> handovers', async () => {
+  const handoverResolvers = new Map();
+  const announced = [];
+  const requestHandover = createHandoverRequester(5000, {
+    announce: (msg) => announced.push(msg),
+    handoverResolvers,
+  });
+
+  const p1 = requestHandover({ site: 'hirist', question: 'Expected CTC?' });
+  const p2 = requestHandover({ site: 'naukri', question: 'Notice period?' });
+
+  assert.equal(announced.length, 2);
+  assert.equal(handoverResolvers.size, 2);
+  const token1 = announced[0].token;
+  const token2 = announced[1].token;
+  assert.notEqual(token1, token2);
+
+  // Omitted token must NOT guess when multiple handovers are pending.
+  assert.equal(resolveHandoverAnswer(handoverResolvers, { op: 'answer', value: 'ambiguous' }), false);
+
+  // Resolve out of order by token.
+  assert.equal(resolveHandoverAnswer(handoverResolvers, { op: 'answer', token: token2, value: '30 days' }), true);
+  assert.deepEqual(await p2, { op: 'answer', token: token2, value: '30 days' });
+  assert.equal(handoverResolvers.size, 1);
+
+  // Now size === 1, omitted token fallback works.
+  assert.equal(resolveHandoverAnswer(handoverResolvers, { op: 'answer', value: '25 LPA' }), true);
+  assert.deepEqual(await p1, { op: 'answer', value: '25 LPA' });
+  assert.equal(handoverResolvers.size, 0);
 });

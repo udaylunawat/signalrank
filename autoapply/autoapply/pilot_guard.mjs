@@ -22,6 +22,10 @@ const statuses = new Set(['submit_intent', 'submitted', 'unconfirmed']);
 const reconciliationStatuses = new Set(['not_applied_observed', 'submitted_observed', 'closed_observed']);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
+export const MAX_BATCH_SITE_LIMIT = 25;
+const LOCK_RETRY_DELAYS_MS = [15, 18, 20, 20, 22, 25];
+const LOCK_WAIT_SAB = new Int32Array(new SharedArrayBuffer(4));
+
 export function canonicalJob(site, rawUrl) {
   const url = new URL(rawUrl);
   if (!Object.hasOwn(hosts, site) || url.protocol !== 'https:' ||
@@ -40,8 +44,18 @@ function mutate(ledgerPath, operation) {
   const path = resolve(ledgerPath);
   const lockPath = `${path}.lock`;
   let lock;
-  try { lock = openSync(lockPath, 'wx', 0o600); }
-  catch { throw Error('Pilot ledger is locked; reconcile before continuing'); }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      lock = openSync(lockPath, 'wx', 0o600);
+      break;
+    } catch (err) {
+      if (err?.code === 'EEXIST' && attempt < LOCK_RETRY_DELAYS_MS.length) {
+        Atomics.wait(LOCK_WAIT_SAB, 0, 0, LOCK_RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      throw Error('Pilot ledger is locked; reconcile before continuing');
+    }
+  }
   try {
     const ledger = JSON.parse(readFileSync(path, 'utf8'));
     if (!ledger || typeof ledger !== 'object' || Array.isArray(ledger)) {
@@ -115,8 +129,17 @@ export function claimPilotAttempt(ledgerPath, {
   }
   return mutate(ledgerPath, ledger => {
     const batch = ledger.playwright_batch;
-    if (!batch || batch.id !== batchId || batch.limits?.[site] !== 1 ||
-        batch.deferred?.includes(site)) throw Error('Application batch is not authorized');
+    const siteLimit = batch?.limits?.[site];
+    if (
+      !batch ||
+      batch.id !== batchId ||
+      !Number.isInteger(siteLimit) ||
+      siteLimit < 1 ||
+      siteLimit > MAX_BATCH_SITE_LIMIT ||
+      batch.deferred?.includes(site)
+    ) {
+      throw Error('Application batch is not authorized');
+    }
     const attempts = attemptsOf(ledger);
     if (isAttemptKeyBlocked(ledger, job.key)) {
       throw Error('Posting already has an attempt; reconcile before retrying');
@@ -126,7 +149,7 @@ export function claimPilotAttempt(ledgerPath, {
         (prior.submissions > 0 || /submit|unconfirmed/i.test(prior.status ?? ''))) {
       throw Error('Posting was already submitted or has an uncertain outcome');
     }
-    if (attempts.filter(attempt => attempt.batch_id === batchId && attempt.site === site).length >= 1) {
+    if (attempts.filter(attempt => attempt.batch_id === batchId && attempt.site === site).length >= siteLimit) {
       throw Error('Application limit reached for this site and batch');
     }
     const attempt = {
@@ -212,8 +235,8 @@ export function advancePilotBatch(ledgerPath, {
   const normalizedLimits = {};
   for (const [site, limit] of Object.entries(limits)) {
     if (!Object.hasOwn(hosts, site)) throw Error(`Unsupported site in limits: ${site}`);
-    if (!Number.isInteger(limit) || limit < 0) {
-      throw Error(`Invalid limit for ${site}; non-negative integer required`);
+    if (!Number.isInteger(limit) || limit < 0 || limit > MAX_BATCH_SITE_LIMIT) {
+      throw Error(`Invalid limit for ${site}; integer 0..${MAX_BATCH_SITE_LIMIT} required`);
     }
     normalizedLimits[site] = limit;
   }
@@ -437,69 +460,136 @@ function applyCutshortField(cutshort, field, rawVal) {
   else cutshort[field] = trimmed;
 }
 
+const ALLOWED_RATE_PROFILES = new Set(['conservative', 'balanced']);
+
+function normalizeJobFilters(rawFilters) {
+  if (!rawFilters || typeof rawFilters !== 'object' || Array.isArray(rawFilters)) {
+    throw Error('Invalid jobFilters object');
+  }
+  const excluded_companies = normalizeStringArray(rawFilters.excluded_companies ?? []) ?? [];
+  const excluded_title_keywords = normalizeStringArray(rawFilters.excluded_title_keywords ?? []) ?? [];
+  let min_salary_lpa = null;
+  if (rawFilters.min_salary_lpa !== undefined && rawFilters.min_salary_lpa !== null && rawFilters.min_salary_lpa !== '') {
+    const parsed = Number(rawFilters.min_salary_lpa);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw Error('Invalid min_salary_lpa; non-negative number required');
+    }
+    min_salary_lpa = parsed;
+  }
+  return {
+    excluded_companies,
+    excluded_title_keywords,
+    min_salary_lpa,
+  };
+}
+
+function applyPreferencesToLedger(ledger, {
+  candidate,
+  email,
+  candidateFacts,
+  cutshortPreferences,
+  jobFilters,
+  rateProfile,
+  now,
+}) {
+  if (typeof candidate === 'string' && candidate.trim()) {
+    ledger.candidate = candidate.trim();
+  }
+  if (typeof email === 'string' && email.trim()) {
+    ledger.email = email.trim();
+  }
+
+  if (!ledger.candidate_facts || typeof ledger.candidate_facts !== 'object' || Array.isArray(ledger.candidate_facts)) {
+    ledger.candidate_facts = {};
+  }
+  const hasFactsInput = candidateFacts && typeof candidateFacts === 'object' && !Array.isArray(candidateFacts);
+  if (hasFactsInput) {
+    for (const [key, rawVal] of Object.entries(candidateFacts)) {
+      applyFactField(ledger.candidate_facts, key, rawVal);
+    }
+  }
+
+  const hasCutshortInput = cutshortPreferences && typeof cutshortPreferences === 'object' && !Array.isArray(cutshortPreferences);
+  const hasExistingCutshort = ledger.sites?.cutshort && typeof ledger.sites.cutshort === 'object' && !Array.isArray(ledger.sites.cutshort);
+  if (hasCutshortInput || hasExistingCutshort) {
+    if (!ledger.sites || typeof ledger.sites !== 'object' || Array.isArray(ledger.sites)) {
+      ledger.sites = {};
+    }
+    if (!ledger.sites.cutshort || typeof ledger.sites.cutshort !== 'object' || Array.isArray(ledger.sites.cutshort)) {
+      ledger.sites.cutshort = {};
+    }
+    const cutshort = ledger.sites.cutshort;
+
+    for (const [factKey, cutshortKey] of FACT_TO_CUTSHORT_MAP) {
+      const overriddenByCutshort = hasCutshortInput && Object.hasOwn(cutshortPreferences, cutshortKey) && cutshortPreferences[cutshortKey] !== undefined;
+      if (overriddenByCutshort) continue;
+      if (hasFactsInput && Object.hasOwn(candidateFacts, factKey) && candidateFacts[factKey] !== undefined) {
+        applyCutshortField(cutshort, cutshortKey, ledger.candidate_facts[factKey] ?? null);
+      } else if (cutshort[cutshortKey] === undefined && ledger.candidate_facts[factKey] !== undefined) {
+        applyCutshortField(cutshort, cutshortKey, ledger.candidate_facts[factKey]);
+      }
+    }
+
+    if (hasCutshortInput) {
+      for (const field of CUTSHORT_PREF_FIELDS) {
+        if (Object.hasOwn(cutshortPreferences, field)) {
+          applyCutshortField(cutshort, field, cutshortPreferences[field]);
+        }
+      }
+    }
+  }
+
+  if (jobFilters !== undefined) {
+    if (jobFilters === null) {
+      delete ledger.job_filters;
+    } else {
+      ledger.job_filters = normalizeJobFilters(jobFilters);
+    }
+  }
+
+  if (rateProfile !== undefined) {
+    if (rateProfile === null || rateProfile === '') {
+      delete ledger.rate_profile;
+    } else if (typeof rateProfile === 'string' && ALLOWED_RATE_PROFILES.has(rateProfile)) {
+      ledger.rate_profile = rateProfile;
+    } else {
+      throw Error(`Unsupported rateProfile: ${rateProfile}`);
+    }
+  }
+
+  ledger.preferences_updated_at = now;
+  return {
+    candidate: ledger.candidate,
+    email: ledger.email,
+    candidate_facts: { ...ledger.candidate_facts },
+    cutshort: ledger.sites?.cutshort ? { ...ledger.sites.cutshort } : null,
+    job_filters: ledger.job_filters ? {
+      excluded_companies: [...(ledger.job_filters.excluded_companies ?? [])],
+      excluded_title_keywords: [...(ledger.job_filters.excluded_title_keywords ?? [])],
+      min_salary_lpa: ledger.job_filters.min_salary_lpa ?? null,
+    } : null,
+    rate_profile: ledger.rate_profile ?? null,
+  };
+}
+
 export function updateCandidatePreferences(ledgerPath, {
   candidate,
   email,
   candidateFacts,
   cutshortPreferences,
+  jobFilters,
+  rateProfile,
   now = new Date().toISOString(),
 } = {}) {
-  return mutate(ledgerPath, ledger => {
-    if (typeof candidate === 'string' && candidate.trim()) {
-      ledger.candidate = candidate.trim();
-    }
-    if (typeof email === 'string' && email.trim()) {
-      ledger.email = email.trim();
-    }
-
-    if (!ledger.candidate_facts || typeof ledger.candidate_facts !== 'object' || Array.isArray(ledger.candidate_facts)) {
-      ledger.candidate_facts = {};
-    }
-    const hasFactsInput = candidateFacts && typeof candidateFacts === 'object' && !Array.isArray(candidateFacts);
-    if (hasFactsInput) {
-      for (const [key, rawVal] of Object.entries(candidateFacts)) {
-        applyFactField(ledger.candidate_facts, key, rawVal);
-      }
-    }
-
-    const hasCutshortInput = cutshortPreferences && typeof cutshortPreferences === 'object' && !Array.isArray(cutshortPreferences);
-    const hasExistingCutshort = ledger.sites?.cutshort && typeof ledger.sites.cutshort === 'object' && !Array.isArray(ledger.sites.cutshort);
-    if (hasCutshortInput || hasExistingCutshort) {
-      if (!ledger.sites || typeof ledger.sites !== 'object' || Array.isArray(ledger.sites)) {
-        ledger.sites = {};
-      }
-      if (!ledger.sites.cutshort || typeof ledger.sites.cutshort !== 'object' || Array.isArray(ledger.sites.cutshort)) {
-        ledger.sites.cutshort = {};
-      }
-      const cutshort = ledger.sites.cutshort;
-
-      for (const [factKey, cutshortKey] of FACT_TO_CUTSHORT_MAP) {
-        const overriddenByCutshort = hasCutshortInput && Object.hasOwn(cutshortPreferences, cutshortKey) && cutshortPreferences[cutshortKey] !== undefined;
-        if (overriddenByCutshort) continue;
-        if (hasFactsInput && Object.hasOwn(candidateFacts, factKey) && candidateFacts[factKey] !== undefined) {
-          applyCutshortField(cutshort, cutshortKey, ledger.candidate_facts[factKey] ?? null);
-        } else if (cutshort[cutshortKey] === undefined && ledger.candidate_facts[factKey] !== undefined) {
-          applyCutshortField(cutshort, cutshortKey, ledger.candidate_facts[factKey]);
-        }
-      }
-
-      if (hasCutshortInput) {
-        for (const field of CUTSHORT_PREF_FIELDS) {
-          if (Object.hasOwn(cutshortPreferences, field)) {
-            applyCutshortField(cutshort, field, cutshortPreferences[field]);
-          }
-        }
-      }
-    }
-
-    ledger.preferences_updated_at = now;
-    return {
-      candidate: ledger.candidate,
-      email: ledger.email,
-      candidate_facts: { ...ledger.candidate_facts },
-      cutshort: ledger.sites?.cutshort ? { ...ledger.sites.cutshort } : null,
-    };
-  });
+  return mutate(ledgerPath, ledger => applyPreferencesToLedger(ledger, {
+    candidate,
+    email,
+    candidateFacts,
+    cutshortPreferences,
+    jobFilters,
+    rateProfile,
+    now,
+  }));
 }
 
 export function upsertSavedFormAnswer(ledgerPath, {
@@ -603,5 +693,223 @@ export function recordSavedFormAnswerUse(ledgerPath, id, { now = new Date().toIS
     entry.use_count = (Number.isFinite(entry.use_count) ? entry.use_count : 0) + 1;
     entry.last_used_at = now;
     return { ...entry, values: Array.isArray(entry.values) ? [...entry.values] : [] };
+  });
+}
+
+export function updatePortalRateState(ledgerPath, site, ratePatch, { now = new Date().toISOString() } = {}) {
+  if (!Object.hasOwn(hosts, site)) throw Error(`Unsupported site: ${site}`);
+  if (!ratePatch || typeof ratePatch !== 'object' || Array.isArray(ratePatch)) {
+    throw Error('Valid ratePatch object required');
+  }
+  return mutate(ledgerPath, ledger => {
+    if (!ledger.portal_rate_state || typeof ledger.portal_rate_state !== 'object' || Array.isArray(ledger.portal_rate_state)) {
+      ledger.portal_rate_state = {};
+    }
+    const existing = ledger.portal_rate_state[site] && typeof ledger.portal_rate_state[site] === 'object'
+      ? ledger.portal_rate_state[site]
+      : {};
+    ledger.portal_rate_state[site] = {
+      ...existing,
+      ...ratePatch,
+      updated_at: now,
+    };
+    return { ...ledger.portal_rate_state[site] };
+  });
+}
+
+const MAX_SELECTOR_DRIFT_ENTRIES = 50;
+
+export function recordSelectorDrift(ledgerPath, {
+  site,
+  control,
+  tierUsed = null,
+  fallbackSelector = null,
+  url = null,
+  now = new Date().toISOString(),
+} = {}) {
+  if (!Object.hasOwn(hosts, site)) throw Error(`Unsupported site: ${site}`);
+  const trimmedControl = typeof control === 'string' ? control.trim() : '';
+  if (!trimmedControl) throw Error('Control name required');
+
+  return mutate(ledgerPath, ledger => {
+    if (!Array.isArray(ledger.selector_drift)) ledger.selector_drift = [];
+    const list = ledger.selector_drift;
+    const normalizedTier = tierUsed ?? null;
+    const normalizedSelector = fallbackSelector ? String(fallbackSelector) : null;
+    const normalizedUrl = url ? String(url) : null;
+
+    const existingIdx = list.findIndex(item =>
+      item &&
+      item.site === site &&
+      item.control === trimmedControl &&
+      (item.tier_used ?? null) === normalizedTier &&
+      (item.fallback_selector ?? null) === normalizedSelector,
+    );
+
+    if (existingIdx !== -1) {
+      const existing = list[existingIdx];
+      existing.count = (Number.isFinite(existing.count) ? existing.count : 1) + 1;
+      existing.last_seen_at = now;
+      if (normalizedUrl) existing.url = normalizedUrl;
+      list.splice(existingIdx, 1);
+      list.push(existing);
+      return { ...existing };
+    }
+
+    const entry = {
+      site,
+      control: trimmedControl,
+      tier_used: normalizedTier,
+      fallback_selector: normalizedSelector,
+      url: normalizedUrl,
+      count: 1,
+      first_seen_at: now,
+      last_seen_at: now,
+    };
+    list.push(entry);
+    if (list.length > MAX_SELECTOR_DRIFT_ENTRIES) {
+      ledger.selector_drift = list.slice(-MAX_SELECTOR_DRIFT_ENTRIES);
+    }
+    return { ...entry };
+  });
+}
+
+export function exportPreferencesSnapshot(ledger) {
+  if (!ledger || typeof ledger !== 'object' || Array.isArray(ledger)) {
+    throw Error('Valid pilot ledger object required');
+  }
+  const rawCutshort = ledger.sites?.cutshort && typeof ledger.sites.cutshort === 'object'
+    ? ledger.sites.cutshort
+    : null;
+  let cutshort_preferences = null;
+  if (rawCutshort) {
+    const sanitized = {};
+    for (const field of CUTSHORT_PREF_FIELDS) {
+      if (rawCutshort[field] !== undefined) {
+        sanitized[field] = rawCutshort[field];
+      }
+    }
+    if (Object.keys(sanitized).length > 0) {
+      cutshort_preferences = sanitized;
+    }
+  }
+
+  const saved_form_answers = Array.isArray(ledger.saved_form_answers)
+    ? ledger.saved_form_answers
+      .filter(item => item && typeof item === 'object' && typeof item.question === 'string')
+      .map(item => ({
+        question: item.question,
+        normalized_question: item.normalized_question ?? normalizeQuestionKey(item.question),
+        answer: item.answer,
+        values: Array.isArray(item.values) ? [...item.values] : normalizeSavedAnswerValues(item.answer),
+        site: item.site ?? 'all',
+        control_type: item.control_type ?? 'any',
+        source: item.source ?? 'manual',
+        ...(Array.isArray(item.aliases) ? { aliases: [...item.aliases] } : {}),
+      }))
+    : [];
+
+  return {
+    version: 1,
+    exported_at: new Date().toISOString(),
+    candidate: typeof ledger.candidate === 'string' ? ledger.candidate : null,
+    email: typeof ledger.email === 'string' ? ledger.email : null,
+    candidate_facts: ledger.candidate_facts && typeof ledger.candidate_facts === 'object' && !Array.isArray(ledger.candidate_facts)
+      ? structuredClone(ledger.candidate_facts)
+      : {},
+    cutshort_preferences,
+    job_filters: ledger.job_filters && typeof ledger.job_filters === 'object' && !Array.isArray(ledger.job_filters)
+      ? {
+        excluded_companies: [...(ledger.job_filters.excluded_companies ?? [])],
+        excluded_title_keywords: [...(ledger.job_filters.excluded_title_keywords ?? [])],
+        min_salary_lpa: ledger.job_filters.min_salary_lpa ?? null,
+      }
+      : null,
+    rate_profile: ledger.rate_profile ?? null,
+    saved_form_answers,
+  };
+}
+
+export function importPreferencesSnapshot(ledgerPath, snapshot, { now = new Date().toISOString() } = {}) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    throw Error('Valid preferences snapshot required');
+  }
+  if (snapshot.version !== undefined && snapshot.version !== 1) {
+    throw Error(`Unsupported snapshot version: ${snapshot.version}`);
+  }
+
+  return mutate(ledgerPath, ledger => {
+    const prefSummary = applyPreferencesToLedger(ledger, {
+      candidate: snapshot.candidate,
+      email: snapshot.email,
+      candidateFacts: snapshot.candidate_facts,
+      cutshortPreferences: snapshot.cutshort_preferences ?? undefined,
+      jobFilters: snapshot.job_filters !== undefined ? snapshot.job_filters : undefined,
+      rateProfile: snapshot.rate_profile !== undefined ? snapshot.rate_profile : undefined,
+      now,
+    });
+
+    let importedAnswers = 0;
+    if (Array.isArray(snapshot.saved_form_answers)) {
+      if (!Array.isArray(ledger.saved_form_answers)) ledger.saved_form_answers = [];
+      const list = ledger.saved_form_answers;
+      for (const rawEntry of snapshot.saved_form_answers) {
+        if (!rawEntry || typeof rawEntry !== 'object') continue;
+        const trimmedQuestion = typeof rawEntry.question === 'string' ? rawEntry.question.trim() : '';
+        if (!trimmedQuestion) continue;
+        const normalizedValues = normalizeSavedAnswerValues(rawEntry.answer, rawEntry.values);
+        if (normalizedValues.length === 0) continue;
+        const site = ALLOWED_QA_SITES.has(rawEntry.site) ? rawEntry.site : 'all';
+        const controlType = ALLOWED_QA_CONTROL_TYPES.has(rawEntry.control_type) ? rawEntry.control_type : 'any';
+        const source = typeof rawEntry.source === 'string' && rawEntry.source.trim() ? rawEntry.source.trim() : 'imported';
+        const normalized_question = normalizeQuestionKey(trimmedQuestion);
+        const aliases = Array.isArray(rawEntry.aliases)
+          ? rawEntry.aliases.map(a => String(a ?? '').trim()).filter(Boolean)
+          : undefined;
+
+        const existing = list.find(item =>
+          item &&
+          item.site === site &&
+          (normalized_question
+            ? item.normalized_question === normalized_question
+            : String(item.question ?? '').trim().toLowerCase() === trimmedQuestion.toLowerCase()),
+        );
+        if (existing) {
+          Object.assign(existing, {
+            question: trimmedQuestion,
+            normalized_question,
+            answer: normalizedValues.join(', '),
+            values: normalizedValues,
+            site,
+            control_type: controlType,
+            source,
+            ...(aliases ? { aliases } : {}),
+            updated_at: now,
+          });
+        } else {
+          list.push({
+            id: randomUUID(),
+            question: trimmedQuestion,
+            normalized_question,
+            answer: normalizedValues.join(', '),
+            values: normalizedValues,
+            site,
+            control_type: controlType,
+            source,
+            ...(aliases ? { aliases } : {}),
+            use_count: 0,
+            created_at: now,
+            updated_at: now,
+            last_used_at: null,
+          });
+        }
+        importedAnswers += 1;
+      }
+    }
+
+    return {
+      ...prefSummary,
+      imported_answers: importedAnswers,
+    };
   });
 }

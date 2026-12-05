@@ -43,6 +43,76 @@ function matchValuesToOptions(savedValues, optionLabels) {
   return matched.length > 0 ? matched : null;
 }
 
+const TOKEN_SYNONYMS = Object.freeze({
+  ctc: 'salary',
+  salary: 'salary',
+  compensation: 'salary',
+  package: 'salary',
+  notice: 'notice',
+  lwd: 'notice',
+  joining: 'notice',
+  city: 'location',
+  location: 'location',
+  relocate: 'location',
+  relocation: 'location',
+  exp: 'experience',
+  experience: 'experience',
+  yrs: 'experience',
+  years: 'experience',
+  fixed: 'fixed',
+  base: 'fixed',
+  variable: 'variable',
+  bonus: 'variable',
+  incentive: 'variable',
+});
+
+const FUZZY_STOP_WORDS = new Set([
+  'a', 'an', 'the', 'is', 'are', 'was', 'were', 'do', 'does', 'did',
+  'you', 'have', 'what', 'which', 'who', 'how', 'many', 'much',
+  'in', 'of', 'for', 'to', 'on', 'at', 'with', 'or', 'and',
+]);
+
+function tokenizeForFuzzyMatch(text) {
+  const norm = normalizeQuestionKey(text);
+  if (!norm) return new Set();
+  const tokens = new Set();
+  for (const raw of norm.split(' ')) {
+    if (!raw || FUZZY_STOP_WORDS.has(raw)) continue;
+    tokens.add(TOKEN_SYNONYMS[raw] ?? raw);
+  }
+  return tokens;
+}
+
+function jaccardSimilarity(setA, setB) {
+  if (setA.size === 0 || setB.size === 0) return { score: 0, shared: 0 };
+  let shared = 0;
+  for (const token of setA) {
+    if (setB.has(token)) shared += 1;
+  }
+  const union = setA.size + setB.size - shared;
+  return { score: union > 0 ? shared / union : 0, shared };
+}
+
+function entryCandidateQuestions(entry) {
+  const list = [];
+  if (typeof entry.question === 'string' && entry.question.trim()) {
+    list.push({
+      raw: normalizeSpaces(entry.question).toLowerCase(),
+      norm: entry.normalized_question || normalizeQuestionKey(entry.question),
+    });
+  }
+  if (Array.isArray(entry.aliases)) {
+    for (const alias of entry.aliases) {
+      if (typeof alias !== 'string' || !alias.trim()) continue;
+      list.push({
+        raw: normalizeSpaces(alias).toLowerCase(),
+        norm: normalizeQuestionKey(alias),
+      });
+    }
+  }
+  return list;
+}
+
 export function findSavedFormAnswer(savedAnswers, questionText, {
   site = 'all',
   controlType = 'text',
@@ -83,24 +153,47 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
     return { id: entry.id, values: matchedOpts, source: 'saved_qa', entry };
   };
 
-  // Pass 1: exact raw or normalized key match.
+  // Pass 1: exact raw or normalized key match (including aliases).
   for (const entry of eligible) {
-    const entryRaw = normalizeSpaces(entry.question).toLowerCase();
-    const entryNorm = entry.normalized_question || normalizeQuestionKey(entry.question);
-    if ((rawTarget && entryRaw === rawTarget) || (normalizedTarget && entryNorm === normalizedTarget)) {
-      const hit = tryMatchEntry(entry);
-      if (hit) return hit;
+    for (const candidate of entryCandidateQuestions(entry)) {
+      if ((rawTarget && candidate.raw === rawTarget) || (normalizedTarget && candidate.norm === normalizedTarget)) {
+        const hit = tryMatchEntry(entry);
+        if (hit) return hit;
+      }
     }
   }
 
   // Pass 2: high-confidence containment match (min 8 chars to avoid false matches on short strings).
   for (const entry of eligible) {
-    const entryNorm = entry.normalized_question || normalizeQuestionKey(entry.question);
-    if (!entryNorm || entryNorm.length < 8 || normalizedTarget.length < 8) continue;
-    if (normalizedTarget.includes(entryNorm) || entryNorm.includes(normalizedTarget)) {
-      const hit = tryMatchEntry(entry);
-      if (hit) return hit;
+    for (const candidate of entryCandidateQuestions(entry)) {
+      if (!candidate.norm || candidate.norm.length < 8 || normalizedTarget.length < 8) continue;
+      if (normalizedTarget.includes(candidate.norm) || candidate.norm.includes(normalizedTarget)) {
+        const hit = tryMatchEntry(entry);
+        if (hit) return hit;
+      }
     }
+  }
+
+  // Pass 3: fuzzy token/synonym Jaccard matching (>= 0.68 and >= 2 shared tokens).
+  const targetTokens = tokenizeForFuzzyMatch(questionText);
+  if (targetTokens.size >= 2) {
+    let bestHit = null;
+    let bestScore = 0;
+    for (const entry of eligible) {
+      for (const candidate of entryCandidateQuestions(entry)) {
+        const candidateTokens = tokenizeForFuzzyMatch(candidate.norm || candidate.raw);
+        if (candidateTokens.size < 2) continue;
+        const { score, shared } = jaccardSimilarity(targetTokens, candidateTokens);
+        if (shared >= 2 && score >= 0.68 && score > bestScore) {
+          const hit = tryMatchEntry(entry);
+          if (hit) {
+            bestScore = score;
+            bestHit = hit;
+          }
+        }
+      }
+    }
+    if (bestHit) return bestHit;
   }
 
   return null;
@@ -196,4 +289,48 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
   }
 
   return null;
+}
+
+export function matchesJobFilters(job, filters = {}) {
+  if (!job || typeof job !== 'object') {
+    return { allowed: false, reason: 'Invalid job payload' };
+  }
+  if (!filters || typeof filters !== 'object') {
+    return { allowed: true, reason: null };
+  }
+
+  const company = normalizeSpaces(job.company).toLowerCase();
+  const title = normalizeSpaces(job.title).toLowerCase();
+
+  if (Array.isArray(filters.excluded_companies)) {
+    for (const rawExcluded of filters.excluded_companies) {
+      const excluded = normalizeSpaces(rawExcluded).toLowerCase();
+      if (!excluded) continue;
+      if ((company && company.includes(excluded)) || (title && title.includes(excluded))) {
+        return { allowed: false, reason: `excluded_company:${rawExcluded}` };
+      }
+    }
+  }
+
+  if (Array.isArray(filters.excluded_title_keywords)) {
+    for (const rawKw of filters.excluded_title_keywords) {
+      const kw = normalizeSpaces(rawKw).toLowerCase();
+      if (!kw) continue;
+      if (title && title.includes(kw)) {
+        return { allowed: false, reason: `excluded_title_keyword:${rawKw}` };
+      }
+    }
+  }
+
+  if (Number.isFinite(filters.min_salary_lpa) && filters.min_salary_lpa > 0) {
+    const candidateSalary =
+      typeof job.max_salary_lpa === 'number' && Number.isFinite(job.max_salary_lpa)
+        ? job.max_salary_lpa
+        : (typeof job.salary_lpa === 'number' && Number.isFinite(job.salary_lpa) ? job.salary_lpa : null);
+    if (candidateSalary !== null && candidateSalary < filters.min_salary_lpa) {
+      return { allowed: false, reason: `below_min_salary_lpa:${candidateSalary}<${filters.min_salary_lpa}` };
+    }
+  }
+
+  return { allowed: true, reason: null };
 }

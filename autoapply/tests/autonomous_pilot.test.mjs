@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
@@ -7,6 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
+
+let sharedBrowser;
+before(async () => {
+  sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
+});
+after(async () => {
+  if (sharedBrowser) await sharedBrowser.close();
+});
 import { buildDiscoveryFeedUrl, discoverPortalJobs, runAutonomousBatch } from '../autoapply/autonomous_pilot.mjs';
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
@@ -38,8 +46,7 @@ async function startLoopbackMultiPortal(t, handler) {
 }
 
 test('discoverPortalJobs deduplicates links, filters prior ledger jobs, and resolves h1 titles', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   const dir = mkdtempSync(join(tmpdir(), 'auto-discover-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -72,7 +79,7 @@ test('discoverPortalJobs deduplicates links, filters prior ledger jobs, and reso
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await routePortal(ctx);
 
@@ -87,8 +94,7 @@ test('discoverPortalJobs deduplicates links, filters prior ledger jobs, and reso
 });
 
 test('discoverPortalJobs on naukri skips employer_redirect_entry and picks native_apply_entry', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   const dir = mkdtempSync(join(tmpdir(), 'auto-naukri-discover-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -113,7 +119,7 @@ test('discoverPortalJobs on naukri skips employer_redirect_entry and picks nativ
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await routePortal(ctx);
 
@@ -124,8 +130,7 @@ test('discoverPortalJobs on naukri skips employer_redirect_entry and picks nativ
 });
 
 test('runAutonomousBatch discovers and submits 3 jobs across hirist, cutshort, and naukri with full 3-job benchmark', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   const dir = mkdtempSync(join(tmpdir(), 'auto-3job-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -246,7 +251,7 @@ test('runAutonomousBatch discovers and submits 3 jobs across hirist, cutshort, a
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await routePortal(ctx);
 
@@ -343,4 +348,220 @@ test('buildDiscoveryFeedUrl resolves searchUrl override, query/location params, 
   assert.equal(buildDiscoveryFeedUrl('hirist'), 'https://www.hirist.com/jobfeed');
   assert.equal(buildDiscoveryFeedUrl('cutshort'), 'https://cutshort.io/profile/all-jobs');
   assert.equal(buildDiscoveryFeedUrl('instahyre'), 'https://www.instahyre.com/candidate/opportunities/');
+});
+
+test('discoverPortalJobs zero-reload mode skips per-job page.goto and applies job_filters + already-applied badges', async t => {
+  // uses sharedBrowser
+
+  const dir = mkdtempSync(join(tmpdir(), 'auto-zero-reload-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    job_filters: {
+      excluded_companies: ['BadCorp'],
+      excluded_title_keywords: ['Intern', 'PHP'],
+      min_salary_lpa: 18,
+    },
+  }));
+
+  const visitedJobPaths = [];
+  const routePortal = await startLoopbackMultiPortal(t, url => {
+    if (url.pathname === '/jobfeed') {
+      return {
+        body: `
+          <article class="job-card">
+            <h3>Senior SDET</h3>
+            <div class="company">BadCorp India</div>
+            <span class="salary">25 LPA</span>
+            <a href="/j/senior-sdet-badcorp-900001">Apply</a>
+          </article>
+          <article class="job-card">
+            <h3>QA Intern</h3>
+            <div class="company">GoodTech</div>
+            <span class="salary">22 LPA</span>
+            <a href="/j/qa-intern-900002">Apply</a>
+          </article>
+          <article class="job-card">
+            <h3>QA Engineer</h3>
+            <div class="company">LowPay Inc</div>
+            <span class="salary">10-12 LPA</span>
+            <a href="/j/qa-lowpay-900003">Apply</a>
+          </article>
+          <article class="job-card">
+            <h3>Staff SDET</h3>
+            <div class="company">AlreadyCo</div>
+            <span class="salary">30 LPA</span>
+            <button>Already Applied</button>
+            <a href="/j/staff-sdet-applied-900004">View</a>
+          </article>
+          <article class="job-card">
+            <h3>Principal SDET</h3>
+            <div class="company">TargetCorp</div>
+            <span class="salary">24-30 LPA</span>
+            <a href="/j/principal-sdet-900005">View</a>
+          </article>
+        `,
+      };
+    }
+    visitedJobPaths.push(url.pathname);
+    return { status: 404, body: 'Should not have navigated to job URL' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await routePortal(ctx);
+
+  const discovered = await discoverPortalJobs({
+    context: ctx,
+    site: 'hirist',
+    ledgerPath,
+    limit: 3,
+  });
+
+  assert.equal(visitedJobPaths.length, 0, `Expected 0 per-job page.goto calls, got: ${visitedJobPaths.join(', ')}`);
+  assert.equal(discovered.zero_reload_count, 1);
+  assert.equal(discovered.skipped_applied, 1);
+  assert.equal(discovered.skipped_filtered, 3);
+  assert.deepEqual(discovered.jobs.map(j => [j.posting_id, j.expectedTitle, j.discovery_mode]), [
+    ['900005', 'Principal SDET', 'zero_reload'],
+  ]);
+});
+
+test('runAutonomousBatch runs 3 portals in parallel so 1 portal handover does not stall the other 2 portals', async t => {
+  // uses sharedBrowser
+
+  const dir = mkdtempSync(join(tmpdir(), 'auto-parallel-handover-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  const resumePath = join(dir, 'resume.pdf');
+  const bytes = Buffer.from('%PDF-1.4\nsynthetic parallel handover resume\n');
+  writeFileSync(resumePath, bytes);
+  const resumeSha256 = createHash('sha256').update(bytes).digest('hex');
+
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    sites: {},
+    playwright_batch: {
+      id: 'batch-parallel-handover',
+      limits: { hirist: 1, cutshort: 1, naukri: 1 },
+      deferred: ['instahyre'],
+    },
+  }, null, 2));
+
+  const state = {
+    hiristApplied: false,
+    cutshortApplied: false,
+    naukriApplied: false,
+  };
+
+  const routePortal = await startLoopbackMultiPortal(t, url => {
+    // Hirist triggers a login human gate on job page
+    if (url.hostname.includes('hirist.com')) {
+      if (url.pathname === '/jobfeed') {
+        return { body: '<article class="job-card"><h3>SDET Engineer</h3><a href="/j/sdet-engineer-1687363">View</a></article>' };
+      }
+      if (url.pathname === '/myprofile') {
+        return { body: '<p>Asha Test</p><p>asha.test@example.invalid</p>' };
+      }
+      if (url.pathname === '/registration/addPersonalDetails') {
+        return { body: '<input name="name" value="Asha Test" /><input type="file" accept=".pdf" />' };
+      }
+      if (url.pathname === '/j/sdet-engineer-1687363') {
+        return { body: '<h1>Sign in to Hirist</h1><input type="password" name="password" />' };
+      }
+    }
+
+    // Cutshort succeeds cleanly
+    if (url.hostname.includes('cutshort.io')) {
+      if (url.pathname === '/profile/all-jobs') {
+        return { body: '<article class="job-card"><h3>SDET GenAI</h3><a href="https://cutshort.io/job/SDET-GenAI-abc12345">View</a></article>' };
+      }
+      if (url.pathname === '/profile/candidate-settings/profile') {
+        return { body: '<input name="fullName" value="Asha Test" /><p>Connected Google as (asha.test@example.invalid)</p>' };
+      }
+      if (url.pathname === '/profile/candidate-dashboard') {
+        return { body: '<p>Your talent card</p><p>Asha Test</p><p>Conversations with companies</p><button>Update resume</button><input type="file" accept=".pdf" />' };
+      }
+      if (url.pathname === '/job/SDET-GenAI-abc12345') {
+        return {
+          body: `<h1>SDET GenAI</h1>
+            ${state.cutshortApplied ? '<button>Applied</button>' : '<button id="capply">Apply to this job</button>'}
+            <script>
+              document.getElementById('capply')?.addEventListener('click', () => {
+                document.getElementById('capply').outerHTML = '<button>Applied</button>';
+              });
+            </script>`,
+        };
+      }
+    }
+
+    // Naukri succeeds cleanly
+    if (url.hostname.includes('naukri.com')) {
+      if (url.pathname === '/jobs-in-india') {
+        return { body: '<article class="job-card"><h3>Lead SDET</h3><button>Apply</button><a href="https://www.naukri.com/job-listings-lead-sdet-pune-123456789012">View</a></article>' };
+      }
+      if (url.pathname === '/mnjuser/profile') {
+        return {
+          body: `<p>Asha Test</p><p>asha.test@example.invalid</p><p>Resume headline</p>
+            <input id="attachCV" type="file" accept=".pdf" />
+            <div id="ntoast" style="display:none">Resume has been successfully uploaded</div>
+            <script>document.getElementById('attachCV').addEventListener('change', () => { document.getElementById('ntoast').style.display = 'block'; });</script>`,
+        };
+      }
+      if (url.pathname === '/job-listings-lead-sdet-pune-123456789012') {
+        return {
+          body: `<h1>Lead SDET</h1>
+            ${state.naukriApplied ? '<button>Applied</button>' : '<button id="napply">Apply</button>'}
+            <script>
+              document.getElementById('napply')?.addEventListener('click', () => {
+                document.body.insertAdjacentHTML('beforeend', '<p>You have successfully applied</p>');
+              });
+            </script>`,
+        };
+      }
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await routePortal(ctx);
+
+  const timeline = [];
+  const requestHandover = async (payload) => {
+    timeline.push(`handover_start:${payload.site}`);
+    // Wait long enough that cutshort and naukri finish while hirist is paused on handover.
+    await new Promise(r => setTimeout(r, 400));
+    timeline.push(`handover_abort:${payload.site}`);
+    return { op: 'answer', abort: true, reason: 'user_paused_hirist' };
+  };
+
+  const result = await runAutonomousBatch({
+    context: ctx,
+    ledgerPath,
+    capture: noopCapture,
+    requestHandover,
+    command: {
+      sites: ['hirist', 'cutshort', 'naukri'],
+      execute: true,
+      paceProfile: 'fast_test',
+      batchId: 'batch-parallel-handover',
+      limit: 3,
+      resumePath,
+      resumeSha256,
+    },
+  });
+
+  assert.equal(result.parallel_portals, true);
+  assert.equal(result.jobs_processed, 3);
+  assert.equal(result.jobs_submitted, 2, JSON.stringify(result.results));
+  assert.equal(result.jobs_blocked, 1, JSON.stringify(result.results));
+  assert.ok(result.rate_telemetry && typeof result.rate_telemetry === 'object');
+  assert.equal(result.portal_statuses.cutshort.submitted, 1);
+  assert.equal(result.portal_statuses.naukri.submitted, 1);
+  assert.equal(result.portal_statuses.hirist.blocked, 1);
+  assert.ok(timeline.includes('handover_start:hirist'));
 });

@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
@@ -7,6 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
+
+let sharedBrowser;
+before(async () => {
+  sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
+});
+after(async () => {
+  if (sharedBrowser) await sharedBrowser.close();
+});
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import {
   buildCollegeMatcher,
@@ -80,8 +88,7 @@ async function startLoopbackFixture(t, handler) {
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
 
 test('cutshort adapter supports preflight, pending onboarding guard, submit, and survey unconfirmed handling', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   let applied = false;
   let surveyRedirect = false;
@@ -129,7 +136,7 @@ test('cutshort adapter supports preflight, pending onboarding guard, submit, and
   });
 
   const env = makeFixtureEnv(t, { sites: { cutshort: { pending: ['college selection'] } } });
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await attachRoute(ctx, ['cutshort.io', 'www.cutshort.io']);
 
@@ -182,8 +189,7 @@ test('cutshort adapter supports preflight, pending onboarding guard, submit, and
 });
 
 test('naukri adapter classifies employer redirect, enforces mixed-profile opt-in, submits native Apply, and catches questionnaires', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   let profileName = 'Raj Synthetic';
   let profileEmail = 'raj.synthetic@example.invalid';
@@ -229,7 +235,7 @@ test('naukri adapter classifies employer redirect, enforces mixed-profile opt-in
   });
 
   const env = makeFixtureEnv(t, { sites: { naukri: { status: 'mixed_profile_test_authorized' } } });
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await attachRoute(ctx, ['naukri.com', 'www.naukri.com']);
 
@@ -271,7 +277,7 @@ test('naukri adapter classifies employer redirect, enforces mixed-profile opt-in
   // Override handler response after click so reload shows Applied
   const envSubmit = makeFixtureEnv(t);
   appliedNative = false;
-  const ctx2 = await browser.newContext();
+  const ctx2 = await sharedBrowser.newContext();
   t.after(() => ctx2.close());
   const attachRoute2 = await startLoopbackFixture(t, url => {
     if (url.pathname === '/mnjuser/profile') {
@@ -331,7 +337,7 @@ test('naukri adapter classifies employer redirect, enforces mixed-profile opt-in
   assert.equal(JSON.parse(readFileSync(envChat.ledgerPath, 'utf8')).playwright_attempts[0].status, 'unconfirmed');
 
   // Verify Naukri contenteditable chatbot answers verified skill/CTC/notice facts and submits
-  const ctx4 = await browser.newContext();
+  const ctx4 = await sharedBrowser.newContext();
   t.after(() => ctx4.close());
   let chatPageLoads = 0;
   let postConfirm = false;
@@ -390,7 +396,7 @@ test('naukri adapter classifies employer redirect, enforces mixed-profile opt-in
   assert.equal(chatRes.status, 'submitted');
 
   // Verify Naukri multi-checkbox relocation + interactive handover pause/resume on unknown radio
-  const ctx5 = await browser.newContext();
+  const ctx5 = await sharedBrowser.newContext();
   t.after(() => ctx5.close());
   let handoverConfirmed = false;
   const handoverPrompts = [];
@@ -535,8 +541,7 @@ test('naukri deterministic fact and option resolvers cover CTC, notice, relocati
 });
 
 test('naukri chatbot clears .send.disabled, handles chips, confirms /myapply/saveApply, and uses schema-only OpenRouter', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   const openRouterBodies = [];
   const openRouterFetcher = async (url, init) => {
@@ -566,7 +571,7 @@ test('naukri chatbot clears .send.disabled, handles chips, confirms /myapply/sav
   };
 
   let applied = false;
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   const attachRoute = await startLoopbackFixture(t, url => {
     if (url.pathname === '/mnjuser/profile') {
@@ -664,9 +669,8 @@ test('naukri chatbot clears .send.disabled, handles chips, confirms /myapply/sav
 });
 
 test('naukri handover abort marks attempt unconfirmed and blocks submit', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
-  const ctx = await browser.newContext();
+  // uses sharedBrowser
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   const attachRoute = await startLoopbackFixture(t, url => {
     if (url.pathname === '/mnjuser/profile') {
@@ -712,9 +716,8 @@ test('naukri handover abort marks attempt unconfirmed and blocks submit', async 
 });
 
 test('naukri #apply-button falls back cleanly when intercepted by sticky header', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
-  const ctx = await browser.newContext();
+  // uses sharedBrowser
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   let submitted = false;
   const attachRoute = await startLoopbackFixture(t, url => {
@@ -764,8 +767,7 @@ test('naukri #apply-button falls back cleanly when intercepted by sticky header'
 });
 
 test('instahyre adapter blocks on mobile OTP gate, enforces deferred batch, and submits when authorized', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   let otpVerified = false;
   let jobApplied = false;
@@ -804,7 +806,7 @@ test('instahyre adapter blocks on mobile OTP gate, enforces deferred batch, and 
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await attachRoute(ctx, ['instahyre.com', 'www.instahyre.com']);
 
@@ -859,8 +861,7 @@ test('instahyre adapter blocks on mobile OTP gate, enforces deferred batch, and 
 });
 
 test('cutshort adapter falls back to edit-signal Change upload when dashboard lacks direct input', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   const attachRoute = await startLoopbackFixture(t, url => {
     if (url.pathname === '/profile/candidate-settings/profile') {
@@ -885,7 +886,7 @@ test('cutshort adapter falls back to edit-signal Change upload when dashboard la
   });
 
   const env = makeFixtureEnv(t);
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await attachRoute(ctx, ['cutshort.io', 'www.cutshort.io']);
 
@@ -901,8 +902,7 @@ test('cutshort adapter falls back to edit-signal Change upload when dashboard la
 });
 
 test('cutshort adapter handles all-jobs modal with dd-mm-yyyy notice date and custom label declaration checkbox', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   const attachRoute = await startLoopbackFixture(t, url => {
     if (url.pathname === '/profile/candidate-settings/profile') {
@@ -994,7 +994,7 @@ test('cutshort adapter handles all-jobs modal with dd-mm-yyyy notice date and cu
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await attachRoute(ctx, ['cutshort.io', 'www.cutshort.io']);
 
@@ -1037,8 +1037,7 @@ test('cutshort adapter handles all-jobs modal with dd-mm-yyyy notice date and cu
 });
 
 test('cutshort adapter supports skipDashboardResumeUpload and redacts 400 /save-resume-in-user bodySnippet', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   const attachRoute = await startLoopbackFixture(t, url => {
     if (url.pathname === '/profile/candidate-settings/profile') {
@@ -1093,7 +1092,7 @@ test('cutshort adapter supports skipDashboardResumeUpload and redacts 400 /save-
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await attachRoute(ctx, ['cutshort.io', 'www.cutshort.io']);
   await ctx.route('**/save-resume-in-user', route => route.fulfill({
@@ -1123,8 +1122,7 @@ test('cutshort adapter supports skipDashboardResumeUpload and redacts 400 /save-
 });
 
 test('cutshort adapter handles 2-screen verification modal with achievements and blocks when achievements missing', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   const attachRoute = await startLoopbackFixture(t, url => {
     if (url.pathname === '/profile/candidate-settings/profile') {
@@ -1221,7 +1219,7 @@ test('cutshort adapter handles 2-screen verification modal with achievements and
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await attachRoute(ctx, ['cutshort.io', 'www.cutshort.io']);
   await ctx.route('**/updatejssignal', route => route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' }));
@@ -1266,8 +1264,7 @@ test('cutshort adapter handles 2-screen verification modal with achievements and
 });
 
 test('cutshort adapter submits Direct Apply Dialog (You are applying for + intro_message + Send) and reconciles history', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   const attachRoute = await startLoopbackFixture(t, url => {
     if (url.pathname === '/profile/candidate-settings/profile') {
@@ -1316,7 +1313,7 @@ test('cutshort adapter submits Direct Apply Dialog (You are applying for + intro
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await attachRoute(ctx, ['cutshort.io', 'www.cutshort.io']);
   await ctx.route('**/apply-job', route => route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' }));
@@ -1360,8 +1357,7 @@ function advanceFixtureBatch(ledgerPath, nextBatchId, extraSitesPatch = {}) {
 }
 
 test('naukri skips redundant profile resume upload when SHA-256 matches and re-uploads on new hash, forceResumeUpload, or account switch', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
   let uploadVisits = 0;
   let activeEmail = 'asha.test@example.invalid';
   const appliedNaukri = new Set();
@@ -1393,7 +1389,7 @@ test('naukri skips redundant profile resume upload when SHA-256 matches and re-u
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await attachRoute(ctx, ['naukri.com', 'www.naukri.com']);
   await ctx.route('**/upload-cv-endpoint', route => {
@@ -1478,8 +1474,7 @@ test('naukri skips redundant profile resume upload when SHA-256 matches and re-u
 });
 
 test('hirist and cutshort skip redundant shared-profile uploads when resume SHA-256 is unchanged', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
   let hiristUploadPages = 0;
   let cutshortDashboardUploads = 0;
 
@@ -1540,7 +1535,7 @@ test('hirist and cutshort skip redundant shared-profile uploads when resume SHA-
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await attachRoute(ctx, ['hirist.com', 'www.hirist.com', 'cutshort.io', 'www.cutshort.io']);
   await ctx.route('**/save-resume-in-user', route => {
@@ -1638,8 +1633,7 @@ test('cutshort deterministic helpers buildCollegeMatcher and formatNoticeEndDate
 });
 
 test('cutshort adapter selects arbitrary college and toggles hash-free custom checkbox without double-toggling', async t => {
-  const browser = await chromium.launch(browserOptions({ headless: true }));
-  t.after(() => browser.close());
+  // uses sharedBrowser
 
   let submittedCollege = '';
   let declaredOnSubmit = false;
@@ -1730,7 +1724,7 @@ test('cutshort adapter selects arbitrary college and toggles hash-free custom ch
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await browser.newContext();
+  const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
   await attachRoute(ctx, ['cutshort.io', 'www.cutshort.io']);
 

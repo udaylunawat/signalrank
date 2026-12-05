@@ -257,6 +257,91 @@
       font-weight: 600;
       font-size: 14px;
     }
+    .portal-metrics {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .portal-metric-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .budget-bar {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .budget-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--primary);
+      transition: width 0.2s ease;
+    }
+    .budget-fill.warn { background: var(--warning); }
+    .budget-fill.danger { background: var(--danger); }
+    .portal-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    .quick-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow-sm);
+    }
+    .quick-controls-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .drift-card {
+      margin-bottom: 24px;
+      border-color: #fde68a;
+      border-left: 4px solid var(--warning);
+    }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+    }
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .action-btn-group {
+      display: inline-flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
 
     .pill {
       display: inline-flex;
@@ -546,6 +631,10 @@
       <div class="sidebar-footer">
         <div><span class="conn-dot" id="sseDot"></span><span id="sseStatus">Live SSE connected</span></div>
         <div class="mono" id="candidateLabel" style="margin-top:6px; word-break:break-word;"></div>
+        <label class="toggle-row" for="alertsToggle">
+          <input type="checkbox" id="alertsToggle" />
+          <span>Sound &amp; Desktop Alerts</span>
+        </label>
       </div>
     </aside>
 
@@ -583,7 +672,39 @@
           </div>
         </div>
 
+        <div class="quick-controls" id="quickControlsBar">
+          <div style="display:flex; align-items:center; gap:10px;">
+            <strong style="font-size:13.5px;">Quick Controls</strong>
+            <span class="pill pill-muted" id="pendingControlsPill">0 queued</span>
+          </div>
+          <div class="quick-controls-actions">
+            <button class="btn btn-sm" id="btnDryRun" type="button">Dry-Run Preflight</button>
+            <button class="btn btn-primary btn-sm" id="btnRunBatch" type="button">Run Authorized Batch</button>
+            <button class="btn btn-danger btn-sm" id="btnPauseAll" type="button">Pause All Portals</button>
+          </div>
+        </div>
+
         <div class="portal-grid" id="portalGrid"></div>
+
+        <div class="card drift-card" id="selectorDriftCard" style="display:none;">
+          <div class="card-title">
+            <span>Selector Drift Alerts</span>
+            <span class="pill pill-warning" id="selectorDriftCountPill">0 alerts</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Portal</th>
+                  <th>Control</th>
+                  <th>Fallback Tier</th>
+                  <th>Timestamp</th>
+                </tr>
+              </thead>
+              <tbody id="selectorDriftTableBody"></tbody>
+            </table>
+          </div>
+        </div>
 
         <div class="two-col">
           <div class="card">
@@ -664,7 +785,12 @@
             <h1 class="page-title">Candidate Preferences</h1>
             <p class="page-subtitle">Stored atomically in pilot-ledger.json for portal form auto-fill</p>
           </div>
-          <button class="btn btn-primary" id="savePrefsTopBtn" type="button">Save Preferences</button>
+          <div class="header-actions">
+            <button class="btn" id="exportProfileBtn" type="button">Export JSON</button>
+            <button class="btn" id="importProfileBtn" type="button">Import JSON</button>
+            <input type="file" id="importProfileFile" accept="application/json,.json" hidden />
+            <button class="btn btn-primary" id="savePrefsTopBtn" type="button">Save Preferences</button>
+          </div>
         </div>
 
         <form id="preferencesForm">
@@ -833,6 +959,31 @@
             </div>
           </div>
 
+          <div class="card pref-section" id="jobFiltersCard">
+            <div class="card-title">Job Filters &amp; Rate Pacing</div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="prefRateProfile">Pacing Profile</label>
+                <select id="prefRateProfile">
+                  <option value="balanced">Balanced — 1.5–3s gap, 60/hr</option>
+                  <option value="conservative">Conservative — 2–4s gap, 30/hr</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="prefMinSalaryLpa">Minimum Salary Floor (LPA)</label>
+                <input type="number" id="prefMinSalaryLpa" min="0" step="0.5" placeholder="e.g. 18" />
+              </div>
+              <div class="field">
+                <label for="prefExcludedCompanies">Excluded Companies (comma-separated)</label>
+                <input type="text" id="prefExcludedCompanies" placeholder="e.g. Acme Corp, Legacy Consulting" />
+              </div>
+              <div class="field">
+                <label for="prefExcludedKeywords">Excluded Title Keywords (comma-separated)</label>
+                <input type="text" id="prefExcludedKeywords" placeholder="e.g. Intern, Contract, PHP" />
+              </div>
+            </div>
+          </div>
+
           <div style="display:flex; justify-content:flex-end;">
             <button class="btn btn-primary" type="submit">Save Preferences</button>
           </div>
@@ -845,6 +996,10 @@
           <div>
             <h1 class="page-title">Saved Q&amp;A Bank</h1>
             <p class="page-subtitle">Manage reusable answers for portal application questions</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn" id="exportQaProfileBtn" type="button">Export JSON</button>
+            <button class="btn" id="importQaProfileBtn" type="button">Import JSON</button>
           </div>
         </div>
 
@@ -960,6 +1115,72 @@
         toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
       }
 
+      // QOL.1: Sound & Desktop Alerts (Web Audio API chime, zero external audio)
+      const ALERTS_STORAGE_KEY = 'autoapply_alerts_enabled';
+      const alertsToggle = el('alertsToggle');
+      try {
+        alertsToggle.checked = localStorage.getItem(ALERTS_STORAGE_KEY) === '1';
+      } catch {}
+      alertsToggle.addEventListener('change', () => {
+        try {
+          localStorage.setItem(ALERTS_STORAGE_KEY, alertsToggle.checked ? '1' : '0');
+        } catch {}
+        if (alertsToggle.checked && 'Notification' in window && Notification.permission === 'default') {
+          try {
+            Notification.requestPermission().catch(() => null);
+          } catch {}
+        }
+      });
+
+      function playAlertChime() {
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          const ctx = new Ctx();
+          const now = ctx.currentTime;
+          const notes = [587.33, 880];
+          notes.forEach((freq, idx) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, now + idx * 0.12);
+            gain.gain.setValueAtTime(0.001, now + idx * 0.12);
+            gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.12 + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.12 + 0.16);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now + idx * 0.12);
+            osc.stop(now + idx * 0.12 + 0.18);
+          });
+          setTimeout(() => ctx.close().catch(() => null), 500);
+        } catch {}
+      }
+
+      function triggerHandoverAlert(detail = {}) {
+        if (!alertsToggle?.checked) return;
+        playAlertChime();
+        try {
+          if ('Notification' in window && Notification.permission === 'granted') {
+            const h = detail.handover || detail;
+            const site = h.site ? `[${h.site}] ` : '';
+            const kind = h.kind || 'assistance';
+            new Notification(`AutoApply ${site}${kind}`, {
+              body: h.questionText || h.instructions || h.reason || 'Human assistance requested.',
+            });
+          }
+        } catch {}
+      }
+
+      async function sendControl(action, payload = {}, toastMsg = 'Control queued') {
+        const res = await api('/api/control', {
+          method: 'POST',
+          body: JSON.stringify({ action, payload }),
+        });
+        showToast(toastMsg);
+        await loadState();
+        return res;
+      }
+
       async function api(path, options = {}) {
         const res = await fetch(path, {
           headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
@@ -1057,6 +1278,10 @@
         inboxBadge.textContent = String(pending.length);
         inboxBadge.classList.toggle('alert', pending.length > 0);
 
+        // Quick Controls pending count
+        const pendingControls = Array.isArray(d.pending_controls) ? d.pending_controls : [];
+        el('pendingControlsPill').textContent = `${pendingControls.length} queued`;
+
         // Portals
         const portalGrid = el('portalGrid');
         portalGrid.replaceChildren();
@@ -1066,43 +1291,156 @@
           { key: 'cutshort', label: 'Cutshort' },
           { key: 'instahyre', label: 'Instahyre' },
         ];
+        const rateMap = d.rate_telemetry || {};
         for (const p of portals) {
           const cache = d.portal_resume_cache?.[p.key] || {};
           const summaryPortal = d.summary?.portals?.[p.key] || null;
           const jobs = (d.summary?.jobs || []).filter((j) => j.site === p.key);
           const latencies = jobs.map((j) => j.elapsed_ms).filter((n) => typeof n === 'number').sort((a, b) => a - b);
           const medianMs = latencies.length > 0 ? Math.round(latencies[Math.floor(latencies.length / 2)]) : null;
+          const rt = rateMap[p.key] || {};
+          const rtState = String(rt.state || rt.circuit_state || rt.circuit || '').toLowerCase();
+
+          const isPaused = Boolean(
+            rt.paused
+            || rtState === 'paused'
+            || rtState === 'paused_manual'
+            || rtState === 'paused_human_gate',
+          );
+          const isRateLimited = Boolean(
+            rt.rate_limited
+            || rtState === 'open'
+            || rtState === 'open_rate_limit',
+          );
+          const isBackingOff = Boolean(
+            !isPaused && !isRateLimited && (
+              rtState === 'backing_off'
+              || rtState === 'half_open'
+              || (typeof rt.backoff_ms === 'number' && rt.backoff_ms > 0)
+              || (typeof rt.consecutive_429 === 'number' && rt.consecutive_429 > 0)
+              || (typeof rt.consecutive429s === 'number' && rt.consecutive429s > 0)
+            ),
+          );
+
+          let healthLabel = 'Healthy';
+          let healthClass = 'pill-success';
+          if (isPaused) {
+            healthLabel = 'Paused';
+            healthClass = 'pill-muted';
+          } else if (isRateLimited) {
+            healthLabel = 'Rate Limited';
+            healthClass = 'pill-danger';
+          } else if (isBackingOff) {
+            healthLabel = 'Backing Off';
+            healthClass = 'pill-warning';
+          }
 
           const card = document.createElement('div');
           card.className = 'portal-card';
+          card.dataset.site = p.key;
 
           const head = document.createElement('div');
           head.className = 'portal-head';
           const nameSpan = document.createElement('span');
           nameSpan.textContent = p.label;
           const statusPill = document.createElement('span');
-          const isDeferred = batch?.deferred?.includes(p.key);
-          statusPill.className = `pill ${isDeferred ? 'pill-muted' : 'pill-primary'}`;
-          statusPill.textContent = isDeferred ? 'deferred' : (cache.status || 'ready');
+          statusPill.className = `pill ${healthClass}`;
+          statusPill.textContent = healthLabel;
           head.append(nameSpan, statusPill);
 
+          const paceMs = rt.currentGapMs ?? rt.current_delay_ms ?? rt.pace_ms ?? rt.gap_ms ?? (d.rate_profile === 'conservative' ? 2000 : 1500);
+          const paceSec = (Number(paceMs) / 1000).toFixed(1);
+          const budgetUsed = Number(rt.counts?.last1h ?? rt.hourly_used ?? rt.requests_last_hour ?? rt.used_hour ?? 0);
+          const budgetMax = Number(rt.hourly_max ?? rt.hourly_limit ?? rt.max_per_hour ?? (d.rate_profile === 'conservative' ? 30 : 60));
+          const budgetPct = budgetMax > 0 ? Math.min(100, Math.round((budgetUsed / budgetMax) * 100)) : 0;
+
+          const metricsDiv = document.createElement('div');
+          metricsDiv.className = 'portal-metrics';
+
+          const paceRow = document.createElement('div');
+          paceRow.className = 'portal-metric-row';
+          const paceSpan = document.createElement('span');
+          paceSpan.textContent = `Pace: ${paceSec}s gap`;
+          const budgetSpan = document.createElement('span');
+          budgetSpan.className = 'mono';
+          budgetSpan.textContent = `${budgetUsed} / ${budgetMax}/hr`;
+          paceRow.append(paceSpan, budgetSpan);
+
+          const bar = document.createElement('div');
+          bar.className = 'budget-bar';
+          const fill = document.createElement('div');
+          fill.className = `budget-fill ${budgetPct >= 90 ? 'danger' : budgetPct >= 70 ? 'warn' : ''}`;
+          fill.style.width = `${budgetPct}%`;
+          bar.appendChild(fill);
+
           const latencyDiv = document.createElement('div');
-          latencyDiv.style.fontSize = '12.5px';
-          latencyDiv.style.color = 'var(--text-muted)';
           const count = summaryPortal?.count ?? 0;
           latencyDiv.textContent = medianMs !== null
-            ? `Median: ${medianMs} ms (${count} confirmed)`
+            ? `Median: ${medianMs} ms · ${count} confirmed`
             : `Confirmed: ${count} · Median: n/a`;
 
-          const shaDiv = document.createElement('div');
+          metricsDiv.append(paceRow, bar, latencyDiv);
+
+          const actionsRow = document.createElement('div');
+          actionsRow.className = 'portal-actions';
+
           const sha = cache.uploaded_resume_sha256;
           const shaPill = document.createElement('span');
           shaPill.className = `pill mono ${sha ? 'pill-success' : 'pill-muted'}`;
-          shaPill.textContent = sha ? `SHA ${sha.slice(0, 10)}…` : 'No cached resume';
-          shaDiv.appendChild(shaPill);
+          shaPill.textContent = sha ? `SHA ${sha.slice(0, 8)}…` : 'No cached resume';
 
-          card.append(head, latencyDiv, shaDiv);
+          const pauseBtn = document.createElement('button');
+          pauseBtn.type = 'button';
+          pauseBtn.className = 'btn btn-sm';
+          pauseBtn.textContent = isPaused ? 'Resume' : 'Pause';
+          pauseBtn.addEventListener('click', () => {
+            const action = isPaused ? 'resume_portal' : 'pause_portal';
+            sendControl(action, { site: p.key }, `${p.label} ${isPaused ? 'resume' : 'pause'} queued`)
+              .catch((err) => showToast(err.message));
+          });
+
+          actionsRow.append(shaPill, pauseBtn);
+          card.append(head, metricsDiv, actionsRow);
           portalGrid.appendChild(card);
+        }
+
+        // Selector Drift Alerts
+        const driftList = Array.isArray(d.selector_drift) ? d.selector_drift : [];
+        const driftCard = el('selectorDriftCard');
+        const driftBody = el('selectorDriftTableBody');
+        driftBody.replaceChildren();
+        if (driftList.length > 0) {
+          driftCard.style.display = 'block';
+          el('selectorDriftCountPill').textContent = `${driftList.length} alert${driftList.length === 1 ? '' : 's'}`;
+          for (const item of [...driftList].reverse().slice(0, 15)) {
+            const tr = document.createElement('tr');
+            const tdSite = document.createElement('td');
+            tdSite.textContent = item.site || 'unknown';
+            const tdCtrl = document.createElement('td');
+            tdCtrl.className = 'mono';
+            tdCtrl.textContent = item.control || item.control_name || item.selector || 'control';
+            const tdTier = document.createElement('td');
+            const tierPill = document.createElement('span');
+            tierPill.className = 'pill pill-warning';
+            tierPill.textContent = String(
+              item.fallback_selector
+              || (item.tier_used != null ? `Tier ${item.tier_used}` : null)
+              || item.fallback_tier
+              || item.tier
+              || 'fallback',
+            );
+            tdTier.appendChild(tierPill);
+            const tdTime = document.createElement('td');
+            tdTime.style.fontSize = '12px';
+            tdTime.style.color = 'var(--text-subtle)';
+            tdTime.textContent = String(
+              item.last_seen_at || item.first_seen_at || item.recorded_at || item.timestamp || '',
+            ).replace('T', ' ').slice(0, 19);
+            tr.append(tdSite, tdCtrl, tdTier, tdTime);
+            driftBody.appendChild(tr);
+          }
+        } else {
+          driftCard.style.display = 'none';
         }
 
         // Attempts table
@@ -1141,6 +1479,9 @@
 
             const tdAction = document.createElement('td');
             if (att.status === 'unconfirmed') {
+              const group = document.createElement('div');
+              group.className = 'action-btn-group';
+
               const btn = document.createElement('button');
               btn.type = 'button';
               btn.className = 'btn btn-sm';
@@ -1152,7 +1493,21 @@
                 el('recNote').value = '';
                 el('reconcileModal').classList.add('open');
               });
-              tdAction.appendChild(btn);
+
+              const autoBtn = document.createElement('button');
+              autoBtn.type = 'button';
+              autoBtn.className = 'btn btn-primary btn-sm btn-auto-reconcile';
+              autoBtn.textContent = 'Auto-Reconcile';
+              autoBtn.addEventListener('click', () => {
+                sendControl(
+                  'auto_reconcile',
+                  { attemptId: att.id, site: att.site, jobUrl: att.job_url || att.url || '' },
+                  `Auto-reconcile queued for ${att.key || att.id}`,
+                ).catch((err) => showToast(err.message));
+              });
+
+              group.append(btn, autoBtn);
+              tdAction.appendChild(group);
             } else {
               tdAction.textContent = '—';
             }
@@ -1414,6 +1769,12 @@
             skillContainer.appendChild(createSkillRow(k, v));
           }
         }
+
+        const jf = d.job_filters || {};
+        el('prefRateProfile').value = d.rate_profile === 'conservative' ? 'conservative' : 'balanced';
+        el('prefExcludedCompanies').value = toListString(jf.excluded_companies);
+        el('prefExcludedKeywords').value = toListString(jf.excluded_title_keywords);
+        el('prefMinSalaryLpa').value = jf.min_salary_lpa ?? '';
       }
 
       function renderQaBank() {
@@ -1605,6 +1966,14 @@
             achievements: el('prefAchievements').value.trim(),
             intro_message: el('prefIntroMessage').value.trim(),
           },
+          rateProfile: el('prefRateProfile').value || 'balanced',
+          jobFilters: {
+            excluded_companies: parseListString(el('prefExcludedCompanies').value),
+            excluded_title_keywords: parseListString(el('prefExcludedKeywords').value),
+            min_salary_lpa: el('prefMinSalaryLpa').value.trim() === ''
+              ? null
+              : Number(el('prefMinSalaryLpa').value.trim()),
+          },
         };
 
         await api('/api/preferences', { method: 'PUT', body: JSON.stringify(body) });
@@ -1613,6 +1982,59 @@
       }
 
       el('refreshBtn').addEventListener('click', () => loadState().then(() => showToast('Refreshed')));
+      el('btnDryRun').addEventListener('click', () => {
+        sendControl('dry_run', {}, 'Dry-run preflight queued').catch((err) => showToast(err.message));
+      });
+      el('btnRunBatch').addEventListener('click', () => {
+        sendControl('run_batch', {}, 'Authorized batch run queued').catch((err) => showToast(err.message));
+      });
+      el('btnPauseAll').addEventListener('click', () => {
+        sendControl('pause_portal', { site: 'all' }, 'Pause all portals queued').catch((err) => showToast(err.message));
+      });
+
+      async function handleExportProfile() {
+        const res = await fetch('/api/export/profile');
+        if (!res.ok) throw new Error(`Export failed: HTTP ${res.status}`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'autoapply-profile-export.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showToast('Sanitized profile exported');
+      }
+
+      async function handleImportProfile(file) {
+        if (!file) return;
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        const summary = await api('/api/import/profile', {
+          method: 'POST',
+          body: JSON.stringify(parsed),
+        });
+        showToast(`Imported profile (${summary.imported_answers ?? summary.saved_form_answers_count ?? 0} Q&A rules)`);
+        await loadState();
+      }
+
+      el('exportProfileBtn').addEventListener('click', () => {
+        handleExportProfile().catch((err) => showToast(err.message));
+      });
+      el('exportQaProfileBtn').addEventListener('click', () => {
+        handleExportProfile().catch((err) => showToast(err.message));
+      });
+      el('importProfileBtn').addEventListener('click', () => el('importProfileFile').click());
+      el('importQaProfileBtn').addEventListener('click', () => el('importProfileFile').click());
+      el('importProfileFile').addEventListener('change', (e) => {
+        const file = e.target.files?.[0];
+        handleImportProfile(file)
+          .catch((err) => showToast(err.message))
+          .finally(() => {
+            e.target.value = '';
+          });
+      });
       el('addSkillRowBtn').addEventListener('click', () => {
         el('skillRowsContainer').appendChild(createSkillRow('', ''));
       });
@@ -1715,8 +2137,27 @@
         };
         const onEvent = () => loadState().catch(() => null);
         es.addEventListener('state_changed', onEvent);
-        es.addEventListener('handover_created', onEvent);
+        es.addEventListener('handover_created', (ev) => {
+          try {
+            triggerHandoverAlert(JSON.parse(ev.data || '{}'));
+          } catch {
+            triggerHandoverAlert({});
+          }
+          onEvent();
+        });
         es.addEventListener('handover_resolved', onEvent);
+        es.addEventListener('control_queued', onEvent);
+        es.addEventListener('rate_updated', (ev) => {
+          try {
+            const payload = JSON.parse(ev.data || '{}');
+            if (payload.portals && state.data) {
+              state.data.rate_telemetry = payload.portals;
+              renderOverview();
+              return;
+            }
+          } catch {}
+          onEvent();
+        });
       } catch {}
 
       loadState().catch((err) => showToast(`Failed to load state: ${err.message}`));

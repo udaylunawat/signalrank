@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import {
   advancePilotBatch,
   deleteSavedFormAnswer,
+  exportPreferencesSnapshot,
+  importPreferencesSnapshot,
   recordReconciliation,
   updateCandidatePreferences,
   upsertSavedFormAnswer,
@@ -16,6 +18,13 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_UI_PATH = resolve(__dirname, 'dashboard_ui.html');
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const KNOWN_SITES = ['hirist', 'naukri', 'cutshort', 'instahyre'];
+const ALLOWED_CONTROL_ACTIONS = new Set([
+  'pause_portal',
+  'resume_portal',
+  'dry_run',
+  'run_batch',
+  'auto_reconcile',
+]);
 
 /**
  * Validate that the requested bind host is strictly loopback.
@@ -237,7 +246,13 @@ export function createHandoverStore() {
   return { create, listPending, getPending, resolve: resolveHandover, wait, closeAll };
 }
 
-function buildStatePayload({ pilotDir, ledgerPath, handoverStore }) {
+function buildStatePayload({
+  pilotDir,
+  ledgerPath,
+  handoverStore,
+  rateTelemetry,
+  controlQueue,
+}) {
   const ledger = readLedgerSafe(ledgerPath);
   return {
     pilot_dir: pilotDir,
@@ -254,6 +269,11 @@ function buildStatePayload({ pilotDir, ledgerPath, handoverStore }) {
     attempts: Array.isArray(ledger.playwright_attempts) ? ledger.playwright_attempts : [],
     reconciliations: Array.isArray(ledger.reconciliations) ? ledger.reconciliations : [],
     portal_resume_cache: buildPortalResumeCache(ledger),
+    rate_telemetry: Object.fromEntries(rateTelemetry.entries()),
+    selector_drift: Array.isArray(ledger.selector_drift) ? ledger.selector_drift : [],
+    job_filters: ledger.job_filters ?? {},
+    rate_profile: ledger.rate_profile ?? 'balanced',
+    pending_controls: [...controlQueue],
     summary: safeBuildSummary(pilotDir),
     pending_handovers: handoverStore.listPending(),
   };
@@ -282,6 +302,16 @@ export async function startDashboardServer({
 
   const handoverStore = createHandoverStore();
   const sseClients = new Set();
+  const rateTelemetry = new Map();
+  const initialLedger = readLedgerSafe(resolvedLedgerPath);
+  if (initialLedger.portal_rate_state && typeof initialLedger.portal_rate_state === 'object') {
+    for (const [site, snap] of Object.entries(initialLedger.portal_rate_state)) {
+      if (snap && typeof snap === 'object') {
+        rateTelemetry.set(site, { ...snap });
+      }
+    }
+  }
+  const controlQueue = [];
 
   function broadcast(event, data = {}) {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -322,7 +352,82 @@ export async function startDashboardServer({
           pilotDir: resolvedPilotDir,
           ledgerPath: resolvedLedgerPath,
           handoverStore,
+          rateTelemetry,
+          controlQueue,
         }));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/rate-telemetry') {
+        const body = await readJsonBody(req);
+        const portals = body?.portals && typeof body.portals === 'object' && !Array.isArray(body.portals)
+          ? body.portals
+          : (body && typeof body === 'object' && !Array.isArray(body) && !body.portals ? body : {});
+        for (const [site, snap] of Object.entries(portals)) {
+          if (snap && typeof snap === 'object') {
+            const prev = rateTelemetry.get(site) || {};
+            rateTelemetry.set(site, {
+              ...prev,
+              ...snap,
+              updated_at: snap.updated_at || new Date().toISOString(),
+            });
+          }
+        }
+        const snapshot = Object.fromEntries(rateTelemetry.entries());
+        broadcast('rate_updated', { portals: snapshot });
+        sendJson(res, 200, { ok: true, portals: snapshot });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/control/poll') {
+        const peek = reqUrl.searchParams.get('peek') === '1';
+        const controls = peek ? [...controlQueue] : controlQueue.splice(0, controlQueue.length);
+        if (!peek && controls.length > 0) {
+          broadcast('state_changed', { reason: 'controls_polled', count: controls.length });
+        }
+        sendJson(res, 200, { ok: true, controls });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/control') {
+        const body = await readJsonBody(req);
+        const action = String(body?.action || '').trim();
+        if (!ALLOWED_CONTROL_ACTIONS.has(action)) {
+          sendJson(res, 400, { error: `Unsupported control action "${action}"` });
+          return;
+        }
+        const item = {
+          id: randomUUID(),
+          action,
+          payload: body?.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+            ? body.payload
+            : {},
+          created_at: new Date().toISOString(),
+        };
+        controlQueue.push(item);
+        broadcast('control_queued', { control: item });
+        broadcast('state_changed', { reason: 'control_queued', action: item.action, id: item.id });
+        sendJson(res, 201, { ok: true, control: item });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/export/profile') {
+        const ledger = readLedgerSafe(resolvedLedgerPath);
+        const snapshot = exportPreferencesSnapshot(ledger);
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="autoapply-profile-export.json"',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify(snapshot, null, 2));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/import/profile') {
+        const body = await readJsonBody(req);
+        const summary = importPreferencesSnapshot(resolvedLedgerPath, body);
+        broadcast('state_changed', { reason: 'profile_imported' });
+        sendJson(res, 200, { ok: true, ...summary });
         return;
       }
 
@@ -342,7 +447,15 @@ export async function startDashboardServer({
 
       if (method === 'PUT' && pathname === '/api/preferences') {
         const body = await readJsonBody(req);
-        const updated = updateCandidatePreferences(resolvedLedgerPath, body);
+        const updated = updateCandidatePreferences(resolvedLedgerPath, {
+          ...body,
+          ...(body.jobFilters !== undefined || body.job_filters !== undefined
+            ? { jobFilters: body.jobFilters ?? body.job_filters }
+            : {}),
+          ...(body.rateProfile !== undefined || body.rate_profile !== undefined
+            ? { rateProfile: body.rateProfile ?? body.rate_profile }
+            : {}),
+        });
         broadcast('state_changed', { reason: 'preferences_updated' });
         sendJson(res, 200, { ok: true, ...updated });
         return;

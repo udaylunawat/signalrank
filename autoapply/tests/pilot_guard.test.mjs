@@ -6,9 +6,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'no
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
-  advancePilotBatch, canonicalJob, claimPilotAttempt, hashProfileIdentity,
-  isSharedProfileResumeCurrent, recordReconciliation, recordSharedProfileResumeUpload,
-  updatePilotAttempt,
+  MAX_BATCH_SITE_LIMIT,
+  advancePilotBatch, canonicalJob, claimPilotAttempt, exportPreferencesSnapshot,
+  hashProfileIdentity, importPreferencesSnapshot, isSharedProfileResumeCurrent,
+  recordReconciliation, recordSelectorDrift, recordSharedProfileResumeUpload,
+  updateCandidatePreferences, updatePilotAttempt, updatePortalRateState,
+  upsertSavedFormAnswer,
 } from '../autoapply/pilot_guard.mjs';
 
 const hirist = 'https://www.hirist.com/j/qa-lead-automation-1686002';
@@ -75,7 +78,7 @@ test('prior computer-use application blocks the same job in a new batch', t => {
 test('missing batch, excessive limits, deferred sites and changed PDF block before intent', t => {
   const f = fixture(t);
   assert.throws(() => claimPilotAttempt(f.ledgerPath, { ...f.opts, batchId: 'not-authorized' }), /not authorized/);
-  for (const batch of [undefined, { id: 'batch-1', limits: { hirist: 2 } },
+  for (const batch of [undefined, { id: 'batch-1', limits: { hirist: 0 } }, { id: 'batch-1', limits: { hirist: 26 } },
     { id: 'batch-1', limits: { hirist: 1 }, deferred: ['hirist'] }]) {
     writeFileSync(f.ledgerPath, JSON.stringify({ ...f.ledger, playwright_batch: batch }));
     assert.throws(() => claimPilotAttempt(f.ledgerPath, f.opts), /not authorized/);
@@ -398,4 +401,109 @@ test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallba
   });
   assert.notEqual(missingLedger.status, 0);
   assert.match(missingLedger.stderr, /Usage:/);
+});
+
+test('multi-job batch limits allow up to MAX_BATCH_SITE_LIMIT and reject above it', t => {
+  const f = fixture(t);
+  assert.equal(MAX_BATCH_SITE_LIMIT, 25);
+
+  const batchMulti = advancePilotBatch(f.ledgerPath, {
+    id: 'batch-multi',
+    limits: { hirist: 3, naukri: 25 },
+    authorization: 'Multi-job batch test',
+  });
+  assert.equal(batchMulti.limits.hirist, 3);
+  assert.equal(batchMulti.limits.naukri, 25);
+
+  assert.throws(
+    () => advancePilotBatch(f.ledgerPath, {
+      id: 'batch-too-high',
+      limits: { hirist: 26 },
+      authorization: 'Exceeds max',
+    }),
+    /Invalid limit/,
+  );
+
+  const a1 = claimPilotAttempt(f.ledgerPath, { ...f.opts, batchId: 'batch-multi', jobUrl: 'https://www.hirist.com/j/role-1-100001' });
+  const a2 = claimPilotAttempt(f.ledgerPath, { ...f.opts, batchId: 'batch-multi', jobUrl: 'https://www.hirist.com/j/role-2-100002' });
+  const a3 = claimPilotAttempt(f.ledgerPath, { ...f.opts, batchId: 'batch-multi', jobUrl: 'https://www.hirist.com/j/role-3-100003' });
+  assert.equal(a1.status, 'submit_intent');
+  assert.equal(a2.status, 'submit_intent');
+  assert.equal(a3.status, 'submit_intent');
+
+  assert.throws(
+    () => claimPilotAttempt(f.ledgerPath, { ...f.opts, batchId: 'batch-multi', jobUrl: 'https://www.hirist.com/j/role-4-100004' }),
+    /limit reached/,
+  );
+});
+
+test('updatePortalRateState, recordSelectorDrift, and preferences snapshot export/import', t => {
+  const f = fixture(t);
+  upsertSavedFormAnswer(f.ledgerPath, {
+    question: 'Current CTC',
+    answer: '22 LPA',
+    site: 'all',
+    controlType: 'text',
+  });
+  updateCandidatePreferences(f.ledgerPath, {
+    candidate: 'Synthetic User',
+    email: 'synthetic@example.invalid',
+    candidateFacts: { city: 'Bengaluru', current_ctc_lpa: 22 },
+    cutshortPreferences: { intro_message: 'Hello' },
+    jobFilters: {
+      excluded_companies: ['Acme Corp'],
+      excluded_title_keywords: ['Intern'],
+      min_salary_lpa: 18,
+    },
+    rateProfile: 'conservative',
+  });
+
+  const rateState = updatePortalRateState(f.ledgerPath, 'naukri', {
+    state: 'backing_off',
+    currentGapMs: 3000,
+    consecutive429s: 1,
+  }, { now: '2026-12-05T10:00:00.000Z' });
+  assert.equal(rateState.state, 'backing_off');
+  assert.equal(rateState.currentGapMs, 3000);
+
+  // Selector drift deduplicates and caps at 50
+  for (let i = 0; i < 55; i += 1) {
+    recordSelectorDrift(f.ledgerPath, {
+      site: 'hirist',
+      control: `btn-${i % 52}`,
+      tierUsed: 'fallback',
+      fallbackSelector: `.btn-${i}`,
+      url: 'https://www.hirist.com/j/test-1',
+    });
+  }
+  const ledgerAfterDrift = JSON.parse(readFileSync(f.ledgerPath, 'utf8'));
+  assert.equal(ledgerAfterDrift.selector_drift.length, 50);
+
+  // Export sanitized snapshot (no attempts, no reconciliations, no resume hashes)
+  const snapshot = exportPreferencesSnapshot(ledgerAfterDrift);
+  assert.equal(snapshot.version, 1);
+  assert.equal(snapshot.candidate, 'Synthetic User');
+  assert.equal(snapshot.rate_profile, 'conservative');
+  assert.deepEqual(snapshot.job_filters, {
+    excluded_companies: ['Acme Corp'],
+    excluded_title_keywords: ['Intern'],
+    min_salary_lpa: 18,
+  });
+  assert.equal(snapshot.saved_form_answers.length, 1);
+  assert.equal(snapshot.playwright_attempts, undefined);
+  assert.equal(snapshot.reconciliations, undefined);
+  assert.equal(snapshot.sites, undefined);
+  assert.equal(snapshot.cutshort_preferences.uploaded_resume_sha256, undefined);
+
+  // Import into a fresh ledger with existing attempts preserved
+  const f2 = fixture(t);
+  const existingAttempt = claimPilotAttempt(f2.ledgerPath, f2.opts);
+  const imported = importPreferencesSnapshot(f2.ledgerPath, snapshot);
+  assert.equal(imported.candidate, 'Synthetic User');
+  assert.equal(imported.rate_profile, 'conservative');
+  assert.equal(imported.imported_answers, 1);
+  const ledger2 = JSON.parse(readFileSync(f2.ledgerPath, 'utf8'));
+  assert.equal(ledger2.playwright_attempts.length, 1);
+  assert.equal(ledger2.playwright_attempts[0].id, existingAttempt.id);
+  assert.equal(ledger2.saved_form_answers.length, 1);
 });

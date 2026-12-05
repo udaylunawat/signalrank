@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { classifyObservedPage } from './naukri.mjs';
-import { canonicalJob } from './pilot_guard.mjs';
+import { canonicalJob, isAttemptKeyBlocked } from './pilot_guard.mjs';
 import { PilotBenchmark } from './pilot_benchmark.mjs';
-import { normalize } from './pilot_adapters/_shared.mjs';
+import { attachSafeTrackerTrimming, normalize } from './pilot_adapters/_shared.mjs';
+import { matchesJobFilters } from './form_answers.mjs';
+import { PortalRateGovernor } from './rate_governor.mjs';
 
 export const discoveryConfigs = {
   hirist: {
@@ -68,7 +70,9 @@ function seenKeysFromLedger(ledger) {
   const seen = new Set();
   if (!ledger) return seen;
   for (const attempt of ledger.playwright_attempts ?? []) {
-    if (attempt?.key) seen.add(attempt.key);
+    if (attempt?.key && isAttemptKeyBlocked(ledger, attempt.key)) {
+      seen.add(attempt.key);
+    }
   }
   for (const [site, info] of Object.entries(ledger.sites ?? {})) {
     if (info?.job_url && (info.submissions > 0 || /submit|unconfirmed/i.test(info.status ?? ''))) {
@@ -80,6 +84,7 @@ function seenKeysFromLedger(ledger) {
 
 export async function discoverPortalJobs({
   context,
+  page: existingPage = null,
   site,
   searchUrl,
   query,
@@ -87,49 +92,188 @@ export async function discoverPortalJobs({
   ledgerPath,
   limit = 3,
   nativeOnly = true,
+  verifyCardTitles = false,
+  fastDiscovery = false,
 } = {}) {
   const config = discoveryConfigs[site];
   if (!config) throw Error(`Unsupported discovery site: ${site}`);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
-    throw Error('Discovery limit must be between 1 and 10');
+  if (!Number.isInteger(limit) || limit < 1 || limit > 25) {
+    throw Error('Discovery limit must be between 1 and 25');
   }
   const ledger = ledgerPath ? JSON.parse(readFileSync(ledgerPath, 'utf8')) : null;
   const seen = seenKeysFromLedger(ledger);
-  const page = await context.newPage();
+  const jobFilters = ledger?.job_filters || ledger?.candidate_facts?.job_filters || {};
+  const ownsPage = !existingPage;
+  const page = existingPage ?? await context.newPage();
   page.setDefaultTimeout(15000);
   try {
     const feed = buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger });
     await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.locator(config.linkSelector).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
-    const rawHrefs = await page.locator(config.linkSelector).evaluateAll(
-      nodes => nodes.map(n => n.href || n.getAttribute('href') || '').filter(Boolean),
-    );
+    const extractedCards = await page.evaluate(({ linkSelector }) => {
+      const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+      const cardSelector = 'article, [data-job-id], [class*="job-card" i], [class*="jobCard" i], [class*="job-tuple" i], [class*="jobTuple" i], [class*="tuple" i], [class*="card" i], [class*="listing" i], li';
+      const titleSelector = 'h1, h2, h3, h4, [class*="title" i], [data-testid*="title" i], [data-qa*="title" i]';
+      const companySelector = '[class*="company" i], [data-testid*="company" i], [class*="comp-name" i], [class*="org" i]';
+      const salarySelector = '[class*="salary" i], [class*="ctc" i], [class*="package" i], [data-testid*="salary" i]';
+      const badgeSelector = 'button, [role="button"], [class*="badge" i], [class*="status" i], [class*="applied" i]';
+
+      const parseSalary = text => {
+        const m = /(\d+(?:\.\d+)?)\s*(?:-\s*(\d+(?:\.\d+)?)\s*)?(?:lpa|lac|lakhs?)/i.exec(String(text ?? ''));
+        if (!m) return { salary_lpa: null, max_salary_lpa: null };
+        const low = Number(m[1]);
+        const high = m[2] != null ? Number(m[2]) : low;
+        return {
+          salary_lpa: Number.isFinite(low) ? low : null,
+          max_salary_lpa: Number.isFinite(high) ? high : null,
+        };
+      };
+
+      return [...document.querySelectorAll(linkSelector)].map(anchor => {
+        const rawHref = anchor.href || anchor.getAttribute('href') || '';
+        let card = anchor.closest(cardSelector);
+        if (card && (card === document.body || card === document.documentElement)) card = null;
+
+        const titleEl = card ? card.querySelector(titleSelector) : null;
+        const headingAncestor = anchor.closest('h1, h2, h3, h4');
+        const title = norm(titleEl?.innerText || headingAncestor?.innerText || anchor.getAttribute('title') || anchor.innerText);
+        const hasTitleEl = Boolean(titleEl || headingAncestor || /\btitle\b/i.test(anchor.className || ''));
+
+        const companyEl = card ? card.querySelector(companySelector) : null;
+        const company = norm(companyEl?.innerText) || null;
+
+        const salaryEl = card ? card.querySelector(salarySelector) : null;
+        const salarySource = norm(salaryEl?.innerText || card?.innerText || '');
+        const { salary_lpa, max_salary_lpa } = parseSalary(salarySource);
+
+        let alreadyApplied = false;
+        let externalRedirect = false;
+        let nativeApply = false;
+        if (card) {
+          const cardText = norm(card.innerText);
+          externalRedirect = /apply on company site|external apply/i.test(cardText);
+          for (const el of card.querySelectorAll(badgeSelector)) {
+            const t = norm(el.innerText);
+            if (/\balready applied\b|\bapplied\b/i.test(t)) {
+              alreadyApplied = true;
+            }
+            if (!externalRedirect && /^(?:apply|apply now|quick apply|apply to this job)$/i.test(t)) {
+              nativeApply = true;
+            }
+          }
+          if (!alreadyApplied) {
+            for (const sp of card.querySelectorAll('span')) {
+              if (/^(?:already )?applied$/i.test(norm(sp.innerText))) {
+                alreadyApplied = true;
+                break;
+              }
+            }
+          }
+          if (!nativeApply && !externalRedirect) {
+            for (const link of card.querySelectorAll('a')) {
+              if (/^(?:apply|apply now|quick apply|apply to this job)$/i.test(norm(link.innerText))) {
+                nativeApply = true;
+                break;
+              }
+            }
+          }
+        }
+
+        const hasStructuredCard = Boolean(
+          card && (hasTitleEl || company || salary_lpa != null || alreadyApplied || externalRedirect || nativeApply),
+        );
+
+        return {
+          rawHref,
+          title,
+          company,
+          salary_lpa,
+          max_salary_lpa,
+          alreadyApplied,
+          externalRedirect,
+          nativeApply,
+          hasStructuredCard,
+        };
+      }).filter(item => item.rawHref);
+    }, { linkSelector: config.linkSelector });
 
     const candidates = [];
     let skippedSeen = 0;
-    const scanCap = Math.min(rawHrefs.length, limit * 4);
-    for (const rawHref of rawHrefs) {
+    let skippedApplied = 0;
+    let skippedFiltered = 0;
+    const scanCap = Math.max(limit * 4, 20);
+    for (const card of extractedCards) {
       let job;
       try {
-        const absolute = new URL(rawHref, feed).toString();
+        const absolute = new URL(card.rawHref, feed).toString();
         job = canonicalJob(site, absolute);
       } catch {
         continue;
       }
-      if (seen.has(job.key)) {
+      if (seen.has(job.key) || (ledger && isAttemptKeyBlocked(ledger, job.key))) {
         skippedSeen += 1;
         continue;
       }
       seen.add(job.key);
-      candidates.push(job);
+
+      if (card.alreadyApplied) {
+        skippedApplied += 1;
+        continue;
+      }
+      if (nativeOnly && card.externalRedirect) {
+        continue;
+      }
+
+      const candidate = {
+        ...job,
+        title: card.title,
+        company: card.company,
+        salary_lpa: card.salary_lpa,
+        max_salary_lpa: card.max_salary_lpa,
+        nativeApply: card.nativeApply,
+        externalRedirect: card.externalRedirect,
+        hasStructuredCard: card.hasStructuredCard,
+      };
+      const filterCheck = matchesJobFilters(candidate, jobFilters);
+      if (!filterCheck.allowed) {
+        skippedFiltered += 1;
+        continue;
+      }
+
+      candidates.push(candidate);
       if (candidates.length >= scanCap) break;
     }
 
     const resolved = [];
-    for (const job of candidates) {
+    let zeroReloadCount = 0;
+    for (const candidate of candidates) {
       if (resolved.length >= limit) break;
+      const usableTitle = Boolean(candidate.title && candidate.title.length >= 2);
+      const canSkipGoto = !verifyCardTitles && usableTitle && (
+        fastDiscovery === true ||
+        (site === 'naukri' && nativeOnly
+          ? (candidate.nativeApply || candidate.externalRedirect)
+          : candidate.hasStructuredCard)
+      );
+
+      if (canSkipGoto) {
+        zeroReloadCount += 1;
+        resolved.push({
+          site: candidate.site,
+          posting_id: candidate.posting_id,
+          key: candidate.key,
+          url: candidate.url,
+          expectedTitle: candidate.title,
+          ...(candidate.company ? { company: candidate.company } : {}),
+          ...(candidate.salary_lpa != null ? { salary_lpa: candidate.salary_lpa } : {}),
+          ...(candidate.max_salary_lpa != null ? { max_salary_lpa: candidate.max_salary_lpa } : {}),
+          discovery_mode: 'zero_reload',
+        });
+        continue;
+      }
+
       try {
-        await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        await page.goto(candidate.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
         await page.locator('h1').first().waitFor({ state: 'visible', timeout: 10000 });
         const expectedTitle = normalize(await page.locator('h1').first().innerText());
         if (!expectedTitle) continue;
@@ -146,7 +290,17 @@ export async function discoverPortalJobs({
           const cls = classifyObservedPage(snapshot);
           if (cls.status !== 'native_apply_entry') continue;
         }
-        resolved.push({ ...job, expectedTitle });
+        resolved.push({
+          site: candidate.site,
+          posting_id: candidate.posting_id,
+          key: candidate.key,
+          url: candidate.url,
+          expectedTitle,
+          ...(candidate.company ? { company: candidate.company } : {}),
+          ...(candidate.salary_lpa != null ? { salary_lpa: candidate.salary_lpa } : {}),
+          ...(candidate.max_salary_lpa != null ? { max_salary_lpa: candidate.max_salary_lpa } : {}),
+          discovery_mode: 'page_inspected',
+        });
       } catch {
         // Individual posting failure does not halt discovery.
       }
@@ -155,12 +309,15 @@ export async function discoverPortalJobs({
     return {
       site,
       feed_url: feed,
-      links_found: rawHrefs.length,
+      links_found: extractedCards.length,
       skipped_seen: skippedSeen,
+      skipped_applied: skippedApplied,
+      skipped_filtered: skippedFiltered,
+      zero_reload_count: zeroReloadCount,
       jobs: resolved,
     };
   } finally {
-    await page.close().catch(() => null);
+    if (ownsPage) await page.close().catch(() => null);
   }
 }
 
@@ -171,110 +328,224 @@ export async function runAutonomousBatch({
   benchmark = new PilotBenchmark(),
   command = {},
   requestHandover,
+  rateGovernor: providedRateGovernor = null,
 }) {
   const execute = Boolean(command.execute);
   const limit = command.limit ?? 3;
-  if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
-    throw Error('Batch limit must be between 1 and 10');
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw Error('Batch limit must be between 1 and 100');
   }
   const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  const rateGovernor = providedRateGovernor ?? new PortalRateGovernor({
+    profile: command.paceProfile ?? ledger.rate_profile ?? 'balanced',
+  });
+  if (!providedRateGovernor && ledger.portal_rate_state && typeof rateGovernor.hydrateLearnedState === 'function') {
+    rateGovernor.hydrateLearnedState(ledger.portal_rate_state);
+  }
+
   const sites = Array.isArray(command.sites) && command.sites.length
     ? command.sites
     : ['hirist', 'cutshort', 'naukri'];
 
-  const queue = [];
-  const discoveryReports = [];
-  if (Array.isArray(command.targets) && command.targets.length) {
+  const hasExplicitTargets = Array.isArray(command.targets) && command.targets.length > 0;
+  const targetsBySite = new Map();
+  const siteBudgets = new Map();
+
+  if (hasExplicitTargets) {
     for (const target of command.targets.slice(0, limit)) {
-      queue.push(target);
+      if (!targetsBySite.has(target.site)) targetsBySite.set(target.site, []);
+      targetsBySite.get(target.site).push(target);
     }
   } else {
-    const perSiteLimit = command.perSiteLimit ?? 1;
+    const defaultPerSite = command.perSiteLimit ?? Math.max(1, Math.ceil(limit / sites.length));
+    let remaining = limit;
     for (const site of sites) {
-      if (queue.length >= limit) break;
-      const report = await benchmark.measure(`discover.${site}`, () => discoverPortalJobs({
-        context,
-        site,
-        searchUrl: command.searchUrls?.[site],
-        ledgerPath,
-        limit: Math.min(perSiteLimit, limit - queue.length),
-      }), { category: 'setup' });
-      discoveryReports.push(report);
-      for (const job of report.jobs) {
-        if (queue.length >= limit) break;
-        queue.push({ site, jobUrl: job.url, expectedTitle: job.expectedTitle });
+      const budget = Math.min(defaultPerSite, remaining);
+      if (budget > 0) {
+        siteBudgets.set(site, budget);
+        remaining -= budget;
       }
     }
   }
 
+  const activeSites = hasExplicitTargets ? [...targetsBySite.keys()] : [...siteBudgets.keys()];
+  const isParallel = command.parallelPortals !== false && activeSites.length > 1;
+  const deferHistoryReconciliation = command.fastReconcile !== false;
+
+  const discoveryReports = [];
   const results = [];
+  const portalStatuses = {};
+  const laneBenchmarks = [];
   let submittedCount = 0;
   let readyCount = 0;
   let blockedCount = 0;
+  let discoveredCount = 0;
 
-  for (const item of queue) {
-    const resumeSpec = command.resumeBySite?.[item.site] ?? {
-      resumePath: item.resumePath ?? command.resumePath,
-      resumeSha256: item.resumeSha256 ?? command.resumeSha256,
-    };
-    const jobBenchmark = new PilotBenchmark();
-    const jobCommand = {
-      op: 'run',
-      site: item.site,
-      execute,
-      batchId: command.batchId ?? ledger.playwright_batch?.id,
-      jobUrl: item.jobUrl,
-      expectedTitle: item.expectedTitle,
-      resumePath: resumeSpec.resumePath,
-      resumeSha256: resumeSpec.resumeSha256,
-      allowIncompleteOnboarding: command.allowIncompleteOnboarding,
-      allowMixedProfile: command.allowMixedProfile,
-    };
+  async function runPortalLane(site) {
+    const laneBenchmark = isParallel ? new PilotBenchmark() : benchmark;
+    if (isParallel) laneBenchmarks.push(laneBenchmark);
+    const lanePage = await context.newPage();
+    const laneResults = [];
+    let lanePaused = false;
+    let lanePauseReason = null;
 
-    const t0 = performance.now();
     try {
-      const adapter = await adapters[item.site]();
-      const outcome = await benchmark.measure(
-        `job.${item.site}`,
-        () => adapter.run({
+      if (command.trimTrackers === true) {
+        await attachSafeTrackerTrimming(lanePage);
+      }
+
+      let siteQueue = [];
+      if (hasExplicitTargets) {
+        siteQueue = targetsBySite.get(site) ?? [];
+      } else {
+        const siteLimit = siteBudgets.get(site) ?? 1;
+        const report = await laneBenchmark.measure(`discover.${site}`, () => discoverPortalJobs({
           context,
+          page: lanePage,
+          site,
+          searchUrl: command.searchUrls?.[site],
           ledgerPath,
-          capture,
-          benchmark: jobBenchmark,
-          command: jobCommand,
-          requestHandover,
-        }),
-        { category: 'execution' },
-      );
-      const elapsed_ms = performance.now() - t0;
-      if (outcome.status === 'submitted') submittedCount += 1;
-      else if (outcome.status === 'ready') readyCount += 1;
-      results.push({
-        site: item.site,
-        job_url: item.jobUrl,
-        expected_title: item.expectedTitle,
-        status: outcome.status,
-        attempt_id: outcome.attemptId ?? null,
-        evidence_path: outcome.evidencePath ?? null,
-        elapsed_ms,
-        stage_report: jobBenchmark.report(),
-      });
-    } catch (error) {
-      blockedCount += 1;
-      results.push({
-        site: item.site,
-        job_url: item.jobUrl,
-        expected_title: item.expectedTitle,
-        status: 'blocked',
-        error_type: error.name,
-        error_message: String(error.message ?? '').slice(0, 200),
-        elapsed_ms: performance.now() - t0,
-        stage_report: jobBenchmark.report(),
-      });
+          limit: siteLimit,
+          verifyCardTitles: command.verifyCardTitles,
+          fastDiscovery: command.fastDiscovery,
+        }), { category: 'setup' });
+        discoveryReports.push(report);
+        discoveredCount += report.jobs.length;
+        siteQueue = report.jobs.map(job => ({ site, jobUrl: job.url, expectedTitle: job.expectedTitle }));
+      }
+
+      for (const item of siteQueue) {
+        if (typeof rateGovernor.isPaused === 'function' && rateGovernor.isPaused(item.site)) {
+          lanePaused = true;
+          const snap = rateGovernor.snapshot?.()?.[item.site];
+          lanePauseReason = snap?.lastReason || snap?.state || 'rate_governor_paused';
+          blockedCount += 1;
+          laneResults.push({
+            site: item.site,
+            job_url: item.jobUrl,
+            expected_title: item.expectedTitle,
+            status: 'blocked',
+            paused: true,
+            pause_reason: lanePauseReason,
+            error_type: 'PortalPausedError',
+            error_message: `Portal ${item.site} is paused (${lanePauseReason})`,
+            elapsed_ms: 0,
+            stage_report: null,
+          });
+          break;
+        }
+
+        const resumeSpec = command.resumeBySite?.[item.site] ?? {
+          resumePath: item.resumePath ?? command.resumePath,
+          resumeSha256: item.resumeSha256 ?? command.resumeSha256,
+        };
+        const jobBenchmark = new PilotBenchmark();
+        const jobCommand = {
+          op: 'run',
+          site: item.site,
+          execute,
+          batchId: command.batchId ?? ledger.playwright_batch?.id,
+          jobUrl: item.jobUrl,
+          expectedTitle: item.expectedTitle,
+          resumePath: resumeSpec.resumePath,
+          resumeSha256: resumeSpec.resumeSha256,
+          allowIncompleteOnboarding: command.allowIncompleteOnboarding,
+          allowMixedProfile: command.allowMixedProfile,
+          trimTrackers: command.trimTrackers,
+          deferHistoryReconciliation,
+        };
+
+        const t0 = performance.now();
+        try {
+          const adapter = await adapters[item.site]();
+          const outcome = await laneBenchmark.measure(
+            `job.${item.site}`,
+            () => adapter.run({
+              context,
+              page: lanePage,
+              ledgerPath,
+              capture,
+              benchmark: jobBenchmark,
+              command: jobCommand,
+              requestHandover,
+              rateGovernor,
+            }),
+            { category: 'execution' },
+          );
+          const elapsed_ms = performance.now() - t0;
+          if (outcome.status === 'submitted') submittedCount += 1;
+          else if (outcome.status === 'ready') readyCount += 1;
+          laneResults.push({
+            site: item.site,
+            job_url: item.jobUrl,
+            expected_title: item.expectedTitle,
+            status: outcome.status,
+            attempt_id: outcome.attemptId ?? null,
+            evidence_path: outcome.evidencePath ?? null,
+            elapsed_ms,
+            stage_report: jobBenchmark.report(),
+          });
+        } catch (error) {
+          blockedCount += 1;
+          const isPausedNow = typeof rateGovernor.isPaused === 'function' && rateGovernor.isPaused(item.site);
+          if (isPausedNow) {
+            lanePaused = true;
+            const snap = rateGovernor.snapshot?.()?.[item.site];
+            lanePauseReason = snap?.lastReason || snap?.state || String(error.message ?? '').slice(0, 120);
+          }
+          laneResults.push({
+            site: item.site,
+            job_url: item.jobUrl,
+            expected_title: item.expectedTitle,
+            status: 'blocked',
+            ...(isPausedNow ? { paused: true, pause_reason: lanePauseReason } : {}),
+            error_type: error.name,
+            error_message: String(error.message ?? '').slice(0, 200),
+            elapsed_ms: performance.now() - t0,
+            stage_report: jobBenchmark.report(),
+          });
+          if (isPausedNow) break;
+        }
+      }
+    } finally {
+      await lanePage.close().catch(() => null);
+    }
+
+    results.push(...laneResults);
+    portalStatuses[site] = {
+      status: lanePaused
+        ? 'paused'
+        : laneResults.some(r => r.status === 'submitted')
+          ? 'submitted'
+          : laneResults.some(r => r.status === 'ready')
+            ? 'ready'
+            : 'blocked',
+      paused: lanePaused,
+      pause_reason: lanePauseReason,
+      processed: laneResults.length,
+      submitted: laneResults.filter(r => r.status === 'submitted').length,
+      blocked: laneResults.filter(r => r.status === 'blocked').length,
+    };
+  }
+
+  if (isParallel) {
+    await Promise.allSettled(activeSites.map(site => runPortalLane(site)));
+  } else {
+    for (const site of activeSites) {
+      await runPortalLane(site);
     }
   }
 
   const batchReport = benchmark.report();
+  const categoryElapsed = isParallel
+    ? laneBenchmarks.reduce((acc, lb) => {
+        const rep = lb.report();
+        for (const [k, v] of Object.entries(rep.category_elapsed_ms ?? {})) {
+          acc[k] = (acc[k] ?? 0) + v;
+        }
+        return acc;
+      }, {})
+    : batchReport.category_elapsed_ms;
   const completedCount = results.filter(r => r.status === 'submitted' || r.status === 'ready').length;
   const meanMsPerJob = completedCount > 0
     ? results.filter(r => r.status === 'submitted' || r.status === 'ready')
@@ -284,17 +555,20 @@ export async function runAutonomousBatch({
   return {
     status: execute ? (submittedCount > 0 ? 'batch_executed' : 'batch_blocked') : 'batch_preflight_complete',
     execute,
-    jobs_discovered: discoveryReports.reduce((s, d) => s + d.jobs.length, 0) || queue.length,
+    parallel_portals: isParallel,
+    jobs_discovered: hasExplicitTargets ? targetsBySite.size && [...targetsBySite.values()].reduce((s, a) => s + a.length, 0) : discoveredCount,
     jobs_processed: results.length,
     jobs_submitted: submittedCount,
     jobs_ready: readyCount,
     jobs_blocked: blockedCount,
+    portal_statuses: portalStatuses,
+    rate_telemetry: typeof rateGovernor.snapshot === 'function' ? rateGovernor.snapshot() : {},
     discovery: discoveryReports,
     results,
     timing_summary: {
       scope: results.length === 3 ? 'observed_3_job_batch' : 'partial_batch',
       total_elapsed_ms: batchReport.elapsed_ms,
-      category_elapsed_ms: batchReport.category_elapsed_ms,
+      category_elapsed_ms: categoryElapsed,
       mean_ms_per_job: meanMsPerJob,
       observed_3_jobs_ms: results.length >= 3 ? batchReport.elapsed_ms : null,
       projected_3_jobs_ms: results.length < 3 && meanMsPerJob !== null ? meanMsPerJob * 3 : null,
