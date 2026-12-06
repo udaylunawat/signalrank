@@ -103,8 +103,32 @@ export async function detectHumanGate(page, { site, expectedPathPrefix = null } 
     const bodyText = norm(document.body?.innerText);
     const combinedText = `${title} ${bodyText}`;
 
-    const captchaEl = document.querySelector(captchaSelector);
-    if (captchaEl || /\b(?:verify you are human|just a moment|checking your browser|solve the captcha|enter captcha|security check)\b/i.test(combinedText)) {
+    const hasSolvedCaptchaToken = [...document.querySelectorAll(
+      'textarea[name="g-recaptcha-response"], input[name="g-recaptcha-response"], textarea[name="cf-turnstile-response"], input[name="cf-turnstile-response"]',
+    )].some(el => norm(el.value).length > 0);
+    const captchaEl = hasSolvedCaptchaToken
+      ? null
+      : ([...document.querySelectorAll(captchaSelector)].find(isVisible) ?? null);
+
+    const hasApplyControl = [...document.querySelectorAll('button, [role="button"], a, input[type="submit"]')]
+      .filter(isVisible)
+      .some(el => /\bapply\b|\bsubmit application\b/i.test(norm(el.innerText || el.value)));
+    const hasAppForm = hasApplyControl || [...document.querySelectorAll('form')]
+      .filter(isVisible)
+      .some(f => !f.querySelector('input[type="password"], input[name*="otp" i], input[id*="otp" i]') &&
+        f.querySelector('input[type="file"], textarea, button[type="submit"]'));
+
+    const modalText = [...document.querySelectorAll('[role="dialog"], .modal.in, .modal.show')]
+      .filter(isVisible)
+      .map(el => norm(el.innerText))
+      .join(' ');
+    const challengeText = (!hasAppForm || bodyText.length < 400)
+      ? combinedText
+      : norm(`${title} ${modalText}`);
+
+    const captchaTextMatch = !hasSolvedCaptchaToken &&
+      /\b(?:verify you are human|just a moment|checking your browser|solve the captcha|enter captcha|security check)\b/i.test(challengeText);
+    if (captchaEl || captchaTextMatch) {
       return {
         kind: 'captcha',
         url,
@@ -116,9 +140,10 @@ export async function detectHumanGate(page, { site, expectedPathPrefix = null } 
 
     const visibleOtpInput = [...document.querySelectorAll('input[name*="otp" i], input[id*="otp" i], input[placeholder*="otp" i]')]
       .some(isVisible);
+    const otpTextMatch = /\b(?:verify your mobile|send otp|enter otp|verify & continue|one-time password)\b/i.test(challengeText);
     if (/change_mobile_number|verify_mobile_number/i.test(pathname) ||
         visibleOtpInput ||
-        /\b(?:verify your mobile|send otp|enter otp|verify & continue|one-time password)\b/i.test(bodyText)) {
+        otpTextMatch) {
       return {
         kind: 'otp',
         url,
@@ -130,7 +155,7 @@ export async function detectHumanGate(page, { site, expectedPathPrefix = null } 
 
     const hasVisiblePassword = [...document.querySelectorAll('input[type="password"]')].some(isVisible);
     const loginPath = /\/(?:n?login|sign[-_]?in|register)(?:\/|$)/i.test(pathname);
-    const loginText = /\b(?:session expired|sign in to continue|log in to apply)\b/i.test(bodyText);
+    const loginText = /\b(?:session expired|sign in to continue|sign in to apply|log ?in to apply)\b/i.test(bodyText);
     const unexpectedPath = Boolean(expectedPrefix && !pathname.startsWith(expectedPrefix));
     if (loginPath || hasVisiblePassword || loginText || unexpectedPath) {
       return {
@@ -439,8 +464,12 @@ export async function assertPageJobSuitability(page, {
     const [, dd, mm, yyyy] = /^(\d{2})-(\d{2})-(\d{4})$/.exec(noticeEnd.trim());
     const diff = Math.ceil((Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd)) - Date.now()) / 86400000);
     if (Number.isFinite(diff) && diff >= 0 && diff <= 180) remainingNoticeDays = diff;
-  } else if (Number.isFinite(Number(ledger?.candidate_facts?.notice_days))) {
-    remainingNoticeDays = Number(ledger.candidate_facts.notice_days);
+  } else {
+    const rawNoticeDays = ledger?.candidate_facts?.notice_days;
+    if (rawNoticeDays !== null && rawNoticeDays !== undefined &&
+        String(rawNoticeDays).trim() !== '' && Number.isFinite(Number(rawNoticeDays))) {
+      remainingNoticeDays = Number(rawNoticeDays);
+    }
   }
 
   const filters = {
@@ -448,47 +477,54 @@ export async function assertPageJobSuitability(page, {
     ...(remainingNoticeDays !== null ? { candidate_remaining_notice_days: remainingNoticeDays } : {}),
   };
 
-  const extracted = await page.evaluate(({ titleHint, siteName }) => {
-    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-    const modal = document.querySelector('.modal.in, .modal.show, [role="dialog"], #job-details-modal');
-    const root = modal && modal.getBoundingClientRect().height > 100 ? modal : document.body;
-    const h1 = root?.querySelector('h1, h2');
-    const fullText = norm(root?.innerText ?? '');
-    const title = norm(h1?.innerText) || titleHint || '';
+  let extracted;
+  try {
+    extracted = await page.evaluate(({ titleHint, siteName }) => {
+      const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+      const modal = document.querySelector('.modal.in, .modal.show, [role="dialog"], #job-details-modal, #candidate-opportunity-modal');
+      const root = modal && modal.getBoundingClientRect().height > 100 ? modal : document.body;
+      const h1 = root?.querySelector('h1, h2');
+      const fullText = norm(root?.innerText ?? '');
+      const title = norm(h1?.innerText) || titleHint || '';
 
-    let headerWindow = fullText.slice(0, 1400);
-    const searchTitle = titleHint || title;
-    if (searchTitle) {
-      const idx = fullText.toLowerCase().indexOf(searchTitle.toLowerCase());
-      if (idx >= 0) {
-        headerWindow = fullText.slice(Math.max(0, idx - 120), idx + 1100);
+      const fullSimIdx = fullText.search(/\bsimilar jobs\b|\bjobs you might be interested\b|\bpeople also viewed\b/i);
+      const salaryWindow = fullSimIdx > 80 ? fullText.slice(0, fullSimIdx) : fullText;
+
+      let headerWindow = fullText.slice(0, 1400);
+      const searchTitle = titleHint || title;
+      if (searchTitle) {
+        const idx = fullText.toLowerCase().indexOf(searchTitle.toLowerCase());
+        if (idx >= 0) {
+          headerWindow = fullText.slice(Math.max(0, idx - 120), idx + 1100);
+        }
       }
-    }
-    const simIdx = headerWindow.search(/\bsimilar jobs\b|\bjobs you might be interested\b|\bpeople also viewed\b/i);
-    if (simIdx > 80) headerWindow = headerWindow.slice(0, simIdx);
+      const simIdx = headerWindow.search(/\bsimilar jobs\b|\bjobs you might be interested\b|\bpeople also viewed\b/i);
+      if (simIdx > 80) headerWindow = headerWindow.slice(0, simIdx);
 
-    const companyEl = root?.querySelector(
-      '.styles_jd-header-comp-name__MvqAI a, [class*="comp-name" i] a, [class*="company-name" i], .company-name, [data-testid*="company" i]',
-    );
-    const company = norm(companyEl?.innerText) || '';
+      const companyEl = root?.querySelector(
+        '.styles_jd-header-comp-name__MvqAI a, [class*="comp-name" i] a, [class*="company-name" i], .company-name, [data-testid*="company" i]',
+      );
+      const company = norm(companyEl?.innerText) || '';
 
-    const locEls = [...(root?.querySelectorAll(
-      '.styles_jhc__location__W_pVs, .chip-location, [class*="location" i], [data-testid*="location" i]',
-    ) ?? [])].slice(0, 4).map(el => norm(el.innerText)).filter(t => t && t.length < 120);
-    const location = locEls.join(', ');
+      const locEls = [...(root?.querySelectorAll(
+        '.styles_jhc__location__W_pVs, .chip-location, [class*="location" i], [data-testid*="location" i]',
+      ) ?? [])].slice(0, 4).map(el => norm(el.innerText)).filter(t => t && t.length < 120);
+      const location = locEls.join(', ');
 
-    return {
-      site: siteName,
-      title,
-      company,
-      location,
-      headerWindow,
-    };
-  }, { titleHint: expectedTitle, siteName: site }).catch(() => ({
-    site, title: expectedTitle, company: '', location: '', headerWindow: '',
-  }));
+      return {
+        site: siteName,
+        title,
+        company,
+        location,
+        headerWindow,
+        salaryWindow,
+      };
+    }, { titleHint: expectedTitle, siteName: site });
+  } catch {
+    throw Error('Job suitability inspection failed; failing closed');
+  }
 
-  const salary = parseSalaryLpaFromText(extracted.headerWindow);
+  const salary = parseSalaryLpaFromText(extracted.salaryWindow ?? extracted.headerWindow);
   const exp = parseExperienceRangeFromText(`${extracted.title} ${extracted.headerWindow}`);
   const jobPayload = {
     title: expectedTitle || extracted.title,
@@ -517,12 +553,18 @@ export async function autoReconcileUnconfirmedAttempt({
   jobUrl,
   now = new Date().toISOString(),
 }) {
+  const expectedJob = canonicalJob(site, jobUrl);
   const ownPage = !page;
   const targetPage = page ?? await context.newPage();
   if (ownPage) targetPage.setDefaultTimeout(15000);
   try {
     await targetPage.goto(jobUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await targetPage.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => null);
+
+    const gate = await detectHumanGate(targetPage, { site });
+    if (gate) {
+      throw Error('Reconciliation blocked by active auth or security gate');
+    }
 
     const inspection = await targetPage.evaluate(() => {
       const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -531,14 +573,17 @@ export async function autoReconcileUnconfirmedAttempt({
         getComputedStyle(el).visibility !== 'hidden' &&
         getComputedStyle(el).display !== 'none',
       );
+      const isInRecommendation = el => Boolean(
+        el.closest('[class*="similar" i], [class*="recommend" i], [class*="related" i]'),
+      );
       const bodyText = norm(document.body?.innerText);
-      const buttons = [...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')]
-        .filter(isVisible)
-        .map(el => norm(el.innerText))
-        .filter(Boolean);
-      const hasAppliedBtn = buttons.some(text => /^(?:already )?applied$/i.test(text)) ||
+      const allButtons = [...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')]
+        .filter(isVisible);
+      const hasAppliedBtn = allButtons.some(el => /^(?:already )?applied$/i.test(norm(el.innerText))) ||
         [...document.querySelectorAll('#already-applied, .already-applied')].some(isVisible);
-      const hasApplyBtn = buttons.some(text => /^apply(?: now| to this job)?$/i.test(text));
+      const hasApplyBtn = allButtons
+        .filter(el => !isInRecommendation(el))
+        .some(el => /^apply(?: now| to this job)?$/i.test(norm(el.innerText)));
       return { bodyText, hasAppliedBtn, hasApplyBtn };
     });
 
@@ -549,6 +594,18 @@ export async function autoReconcileUnconfirmedAttempt({
     } else if (/\b(?:job (?:expired|closed|no longer accepting|no longer available)|no longer accepting|posting (?:is )?closed)\b/i.test(inspection.bodyText)) {
       statusObserved = 'closed_observed';
     } else if (inspection.hasApplyBtn) {
+      if (['greenhouse', 'lever', 'ashby', 'workday'].includes(site)) {
+        throw Error('Stateless ATS attempts cannot be auto-reconciled as not_applied_observed; inspect manually');
+      }
+      let observedJob = null;
+      try {
+        observedJob = canonicalJob(site, targetPage.url());
+      } catch {
+        observedJob = null;
+      }
+      if (!observedJob || observedJob.key !== expectedJob.key) {
+        throw Error('Reconciliation redirected away from target job; inspect manually');
+      }
       statusObserved = 'not_applied_observed';
     } else {
       throw Error('Reconciliation state ambiguous; inspect manually');
@@ -568,7 +625,7 @@ export async function autoReconcileUnconfirmedAttempt({
 
     const reconciliation = recordReconciliation(ledgerPath, {
       attemptId,
-      key: canonicalJob(site, jobUrl).key,
+      key: expectedJob.key,
       statusObserved,
       evidencePath,
       note: 'auto_reconcile_readonly',

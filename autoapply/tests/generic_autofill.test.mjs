@@ -74,6 +74,7 @@ test('mapUnfamiliar cache hit succeeds with zero inference even without key and 
   hit_count: 0,
   created_at: new Date(now).toISOString(),
   updated_at: new Date(now).toISOString(),
+  expires_at: new Date(now + 60_000).toISOString(),
  }];
  let hitCallbackCalled = 0;
  const result = await mapUnfamiliar(
@@ -112,6 +113,7 @@ test('negative cache skips inference when fact_keys_hash matches and invalidates
   hit_count: 0,
   created_at: new Date(now).toISOString(),
   updated_at: new Date(now).toISOString(),
+  expires_at: new Date(now + 60_000).toISOString(),
  }];
 
  const hitRes = await mapUnfamiliar(
@@ -221,6 +223,7 @@ test('protected fields bypass cache read and cache store', async () => {
   hit_count: 0,
   created_at: new Date(now).toISOString(),
   updated_at: new Date(now).toISOString(),
+  expires_at: new Date(now + 60_000).toISOString(),
  }];
  let hitCalls = 0;
  let storeCalls = 0;
@@ -242,4 +245,140 @@ test('protected fields bypass cache read and cache store', async () => {
  assert.equal(res.mapping.f0, null);
  assert.equal(hitCalls, 0);
  assert.equal(storeCalls, 0);
+});
+
+test('protectedField blocks DOB, SSN, PAN, OTP, and bank/IFSC/routing in labels and options', () => {
+ for (const label of [
+  'Date of birth',
+  'Enter DOB',
+  'SSN',
+  'Social Security Number',
+  'PAN',
+  'PAN Card',
+  'Enter OTP',
+  'One-time password',
+  'One time password',
+  'Bank account number',
+  'IFSC code',
+  'Routing number',
+ ]) {
+  assert.ok(protectedField(f(label)), `expected label blocked: ${label}`);
+ }
+ assert.ok(protectedField(f('Preferred verification method', { type: 'select', options: ['Email', 'OTP via SMS'] })));
+ assert.ok(protectedField(f('Document type', { type: 'select', options: ['PAN Card', 'Other'] })));
+ assert.ok(protectedField(f('Payout details', { type: 'radio', options: ['Bank account', 'Wallet'] })));
+});
+
+test('mapUnfamiliar preserves partial_mapping and cache_hits when blocked on missing key, cooldown, HTTP error, or 429', async t => {
+ const dir = mkdtempSync(join(tmpdir(), 'autofill-partial-'));
+ t.after(() => rmSync(dir, { recursive: true, force: true }));
+ const now = Date.now();
+ const facts = { name: 'Synthetic Candidate', college: 'SYNTHETIC_UNI', city: 'Pune' };
+ const cacheEntries = [{
+  id: 'orm-partial-1',
+  question_sample: 'Which university did you graduate from?',
+  normalized_question: 'university did graduate from',
+  aliases: [],
+  control_type: 'text',
+  site: 'all',
+  purpose: 'facts',
+  fact_id: 'college',
+  fact_keys_hash: computeFactKeysHash(facts),
+  hit_count: 0,
+  created_at: new Date(now).toISOString(),
+  updated_at: new Date(now).toISOString(),
+  expires_at: new Date(now + 60_000).toISOString(),
+ }];
+ const fields = [
+  f('Full name', { id: 'f_det' }),
+  f('Which university did you graduate from?', { id: 'f_cached' }),
+  f('Where do you presently reside?', { id: 'f_miss' }),
+ ];
+
+ const missingKeyRes = await mapUnfamiliar(fields, facts, { key: undefined, now, cacheEntries, fetcher: () => assert.fail('no network') });
+ assert.equal(missingKeyRes.status, 'blocked');
+ assert.equal(missingKeyRes.reason, 'missing_local_key');
+ assert.deepEqual(missingKeyRes.partial_mapping, { f_det: 'name', f_cached: 'college' });
+ assert.equal(missingKeyRes.cache_hits, 1);
+
+ const cooldownPath = join(dir, 'cooldown.json');
+ writeFileSync(cooldownPath, JSON.stringify({ retry_at: now + 60_000 }));
+ const cooldownRes = await mapUnfamiliar(fields, facts, { key: 'SYNTHETIC', statePath: cooldownPath, now, cacheEntries, fetcher: () => assert.fail('no network') });
+ assert.equal(cooldownRes.status, 'blocked');
+ assert.equal(cooldownRes.reason, 'cooldown_active');
+ assert.deepEqual(cooldownRes.partial_mapping, { f_det: 'name', f_cached: 'college' });
+ assert.equal(cooldownRes.cache_hits, 1);
+
+ const model = { id: 'fixture/partial:free', architecture: { output_modalities: ['text'] }, supported_parameters: ['response_format'], pricing: { prompt: '0', completion: '0' } };
+ const httpErrRes = await mapUnfamiliar(fields, facts, {
+  key: 'SYNTHETIC',
+  modelId: model.id,
+  statePath: join(dir, 'no-cooldown.json'),
+  now,
+  cacheEntries,
+  fetcher: async url => String(url).endsWith('/models')
+   ? new Response(JSON.stringify({ data: [model] }))
+   : new Response('server error', { status: 503 }),
+ });
+ assert.equal(httpErrRes.status, 'blocked');
+ assert.equal(httpErrRes.reason, 'inference_http');
+ assert.deepEqual(httpErrRes.partial_mapping, { f_det: 'name', f_cached: 'college' });
+ assert.equal(httpErrRes.cache_hits, 1);
+
+ const rateLimitRes = await mapUnfamiliar(fields, facts, {
+  key: 'SYNTHETIC',
+  modelId: model.id,
+  statePath: join(dir, 'rl-cooldown.json'),
+  now,
+  cacheEntries,
+  fetcher: async url => String(url).endsWith('/models')
+   ? new Response(JSON.stringify({ data: [model] }))
+   : new Response('rate limited', { status: 429, headers: { 'retry-after': '15' } }),
+ });
+ assert.equal(rateLimitRes.status, 'blocked');
+ assert.equal(rateLimitRes.reason, 'rate_limited');
+ assert.deepEqual(rateLimitRes.partial_mapping, { f_det: 'name', f_cached: 'college' });
+ assert.equal(rateLimitRes.cache_hits, 1);
+});
+
+test('mapUnfamiliar treats throwing onCacheHit and onCacheStore callbacks as non-fatal', async t => {
+ const dir = mkdtempSync(join(tmpdir(), 'autofill-nonfatal-'));
+ t.after(() => rmSync(dir, { recursive: true, force: true }));
+ const now = Date.now();
+ const facts = { college: 'SYNTHETIC_UNI', city: 'Pune' };
+ const cacheEntries = [{
+  id: 'orm-nf-1',
+  question_sample: 'Which university did you graduate from?',
+  normalized_question: 'university did graduate from',
+  aliases: [],
+  control_type: 'text',
+  site: 'all',
+  purpose: 'facts',
+  fact_id: 'college',
+  fact_keys_hash: computeFactKeysHash(facts),
+  hit_count: 0,
+  created_at: new Date(now).toISOString(),
+  updated_at: new Date(now).toISOString(),
+  expires_at: new Date(now + 60_000).toISOString(),
+ }];
+ const model = { id: 'fixture/nonfatal:free', architecture: { output_modalities: ['text'] }, supported_parameters: ['response_format'], pricing: { prompt: '0', completion: '0' } };
+ const res = await mapUnfamiliar(
+  [f('Which university did you graduate from?', { id: 'f_hit' }), f('Where do you reside?', { id: 'f_miss' })],
+  facts,
+  {
+   key: 'SYNTHETIC',
+   modelId: model.id,
+   statePath: join(dir, 'cooldown.json'),
+   now,
+   cacheEntries,
+   fetcher: async url => String(url).endsWith('/models')
+    ? new Response(JSON.stringify({ data: [model] }))
+    : new Response(JSON.stringify({ model: model.id, usage: { cost: 0 }, choices: [{ message: { content: JSON.stringify({ f_miss: 'city' }) } }] })),
+   onCacheHit: async () => { throw new Error('LEDGER_LOCKED'); },
+   onCacheStore: async () => { throw new Error('LEDGER_LOCKED'); },
+  },
+ );
+ assert.equal(res.status, 'passed');
+ assert.deepEqual(res.mapping, { f_hit: 'college', f_miss: 'city' });
+ assert.equal(res.cache_hits, 1);
 });

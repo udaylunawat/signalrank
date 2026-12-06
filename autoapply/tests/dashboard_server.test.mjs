@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
-import { assertLoopbackHost, startDashboardServer } from '../autoapply/dashboard_server.mjs';
+import { assertLoopbackHost, createHandoverStore, startDashboardServer } from '../autoapply/dashboard_server.mjs';
 import { createHandoverRequester, parsePilotArgs, validateDashboardUrl } from '../scripts/playwright_pilot.mjs';
 
 function createSyntheticPilotDir() {
@@ -692,6 +693,267 @@ test('headless Playwright browser test renders all 4 tabs, edits prefs & Q&A, re
     assert.deepEqual(errors, []);
   } finally {
     if (browser) await browser.close().catch(() => null);
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0-8 & P1-30: dashboard enforces Host, Origin, Sec-Fetch-Site, Content-Type, and security headers', async () => {
+  const { dir, ledgerPath } = createSyntheticPilotDir();
+  const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
+  try {
+    // 1. Security headers on / and /api/state
+    const htmlRes = await fetch(`${srv.url}/`);
+    assert.equal(htmlRes.status, 200);
+    assert.equal(htmlRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
+    const htmlCsp = htmlRes.headers.get('content-security-policy') || '';
+    assert.match(htmlCsp, /frame-ancestors 'none'/);
+    assert.match(htmlCsp, /base-uri 'none'/);
+    assert.match(htmlCsp, /object-src 'none'/);
+
+    const jsonRes = await fetch(`${srv.url}/api/state`);
+    assert.equal(jsonRes.status, 200);
+    assert.equal(jsonRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(jsonRes.headers.get('x-content-type-options'), 'nosniff');
+    const jsonCsp = jsonRes.headers.get('content-security-policy') || '';
+    assert.match(jsonCsp, /frame-ancestors 'none'/);
+    assert.match(jsonCsp, /base-uri 'none'/);
+    assert.match(jsonCsp, /object-src 'none'/);
+
+    // 2. Non-loopback Host header rejected with 403
+    const badHostStatus = await new Promise((resolveStatus, rejectStatus) => {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: srv.port,
+        path: '/api/state',
+        method: 'GET',
+        headers: { Host: 'evil.example:4317' },
+      }, (res) => {
+        res.resume();
+        resolveStatus(res.statusCode);
+      });
+      req.on('error', rejectStatus);
+      req.end();
+    });
+    assert.equal(badHostStatus, 403);
+
+    // 3. Cross-origin Origin rejected with 403 on mutating request
+    const badOriginRes = await fetch(`${srv.url}/api/control`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example',
+      },
+      body: JSON.stringify({ action: 'dry_run' }),
+    });
+    assert.equal(badOriginRes.status, 403);
+
+    // 4. Cross-site Sec-Fetch-Site rejected with 403
+    const badFetchSiteRes = await fetch(`${srv.url}/api/control`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'cross-site',
+      },
+      body: JSON.stringify({ action: 'dry_run' }),
+    });
+    assert.equal(badFetchSiteRes.status, 403);
+
+    // 5. text/plain CSRF rejected with 415
+    const textPlainRes = await fetch(`${srv.url}/api/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ action: 'dry_run' }),
+    });
+    assert.equal(textPlainRes.status, 415);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-8: handover /resolve normalizes controlType/site, skips sensitive EEO questions, and never deadlocks on save', async () => {
+  const { dir, ledgerPath } = createSyntheticPilotDir();
+  const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
+  try {
+    // 1. textarea + unknown site -> normalized to text + all
+    const h1 = await (await fetch(`${srv.url}/api/handover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'form_question',
+        site: 'unknown_portal',
+        questionText: 'Why do you want to join this team?',
+        controlType: 'textarea',
+      }),
+    })).json();
+
+    const r1 = await fetch(`${srv.url}/api/handover/${encodeURIComponent(h1.token)}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'answer', value: 'Strong engineering culture', saveAnswer: true }),
+    });
+    assert.equal(r1.status, 200);
+    const r1Body = await r1.json();
+    assert.equal(r1Body.ok, true);
+    assert.equal(r1Body.saved_entry.site, 'all');
+    assert.equal(r1Body.saved_entry.control_type, 'text');
+
+    // 2. Sensitive EEO question -> resolves without saving
+    const h2 = await (await fetch(`${srv.url}/api/handover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'form_question',
+        site: 'naukri',
+        questionText: 'What is your gender identity?',
+        controlType: 'radio',
+      }),
+    })).json();
+
+    const r2 = await fetch(`${srv.url}/api/handover/${encodeURIComponent(h2.token)}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'answer', value: 'Decline to state', saveAnswer: true }),
+    });
+    assert.equal(r2.status, 200);
+    const r2Body = await r2.json();
+    assert.equal(r2Body.ok, true);
+    assert.equal(r2Body.saved_entry, null);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-32: /api/reconcile confines evidencePath inside pilotDir and endpoints allowlist body fields', async () => {
+  const { dir, ledgerPath } = createSyntheticPilotDir();
+  const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
+  try {
+    // 1. /etc/hosts rejected with 400
+    const etcRes = await fetch(`${srv.url}/api/reconcile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        attemptId: 'att-synth-2',
+        key: 'naukri:900002',
+        statusObserved: 'submitted_observed',
+        evidencePath: '/etc/hosts',
+      }),
+    });
+    assert.equal(etcRes.status, 400);
+
+    // 2. Valid evidence inside pilotDir succeeds and ignores forged `now`
+    const evidenceFile = join(dir, 'reconcile-evidence.txt');
+    writeFileSync(evidenceFile, 'synthetic confirmation');
+    const okRes = await fetch(`${srv.url}/api/reconcile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        attemptId: 'att-synth-2',
+        key: 'naukri:900002',
+        statusObserved: 'submitted_observed',
+        evidencePath: 'reconcile-evidence.txt',
+        now: '1999-01-01T00:00:00.000Z',
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = await okRes.json();
+    assert.notEqual(okBody.reconciliation.recorded_at, '1999-01-01T00:00:00.000Z');
+
+    // 3. /api/saved-answers ignores forged `id` and `now`
+    const qaRes = await fetch(`${srv.url}/api/saved-answers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'forged-id-123',
+        question: 'Notice period negotiable?',
+        answer: 'Yes',
+        now: '1999-01-01T00:00:00.000Z',
+      }),
+    });
+    assert.equal(qaRes.status, 201);
+    const qaBody = await qaRes.json();
+    assert.notEqual(qaBody.entry.id, 'forged-id-123');
+    assert.notEqual(qaBody.entry.updated_at, '1999-01-01T00:00:00.000Z');
+
+    // 4. /api/batch/advance ignores forged `now`
+    const batchRes = await fetch(`${srv.url}/api/batch/advance`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'batch-synthetic-2',
+        limits: { hirist: 1, naukri: 1, cutshort: 1, instahyre: 0 },
+        authorization: 'Approved test',
+        now: '1999-01-01T00:00:00.000Z',
+      }),
+    });
+    assert.equal(batchRes.status, 200);
+    const batchBody = await batchRes.json();
+    assert.notEqual(batchBody.batch.updated_at, '1999-01-01T00:00:00.000Z');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-34: handover store rejects duplicate tokens with 409, supports DELETE cleanup, and bounds resolved map', async () => {
+  const { dir, ledgerPath } = createSyntheticPilotDir();
+  const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
+  try {
+    const create1 = await fetch(`${srv.url}/api/handover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'dup-token-1', kind: 'captcha', site: 'naukri' }),
+    });
+    assert.equal(create1.status, 201);
+
+    // Duplicate while pending -> 409
+    const createDupPending = await fetch(`${srv.url}/api/handover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'dup-token-1', kind: 'captcha', site: 'naukri' }),
+    });
+    assert.equal(createDupPending.status, 409);
+
+    // Resolve and try duplicate again -> 409
+    await fetch(`${srv.url}/api/handover/dup-token-1/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'resume' }),
+    });
+    const createDupResolved = await fetch(`${srv.url}/api/handover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'dup-token-1', kind: 'captcha', site: 'naukri' }),
+    });
+    assert.equal(createDupResolved.status, 409);
+
+    // DELETE pending handover notifies waiter and removes from pending
+    await fetch(`${srv.url}/api/handover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'cancel-me-1', kind: 'otp', site: 'hirist' }),
+    });
+    const waitPromise = fetch(`${srv.url}/api/handover/cancel-me-1/wait?timeoutMs=5000`).then((r) => r.json());
+    const delRes = await fetch(`${srv.url}/api/handover/cancel-me-1`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+    const waitOutcome = await waitPromise;
+    assert.equal(waitOutcome.resolved, false);
+    assert.equal(waitOutcome.cancelled, true);
+
+    // Bounded resolved map (max 200)
+    const store = createHandoverStore();
+    for (let i = 0; i < 205; i += 1) {
+      store.create({ token: `tok-${i}`, kind: 'captcha', site: 'naukri' });
+      store.resolve(`tok-${i}`, { action: 'resume' });
+    }
+    // tok-0 should have been evicted so wait returns null, while tok-204 is still resolved
+    assert.equal(await store.wait('tok-0', 50), null);
+    const latest = await store.wait('tok-204', 50);
+    assert.equal(latest.resolved, true);
+  } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
   }

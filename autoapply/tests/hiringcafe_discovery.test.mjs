@@ -475,3 +475,43 @@ test('discoverHiringCafeJobs skips assisted_ats_queue jobs with status applied_m
   assert.equal(res.jobs.length, 1);
   assert.equal(res.jobs[0].posting_id, 'freshco:333333');
 });
+
+test('P1-30: classifyAtsDestination and discoverHiringCafeJobs reject credential-bearing and non-http(s) apply_url', async t => {
+  const cred = classifyAtsDestination('https://user:secret@careers.example.invalid/jobs/1');
+  assert.equal(cred.reason, 'credential_bearing_url');
+
+  const jsUrl = classifyAtsDestination('javascript:alert(1)');
+  assert.equal(jsUrl.reason, 'unsupported_protocol');
+
+  const env = makeEnv(t);
+  const attachRoute = await startLoopback(t, url => {
+    if (url.hostname === 'hiring.cafe' && url.pathname === '/api/search-jobs') {
+      return {
+        contentType: 'application/json',
+        body: JSON.stringify({
+          results: [
+            { id: 'bad-cred', title: 'Staff QA', company: 'BadCo', apply_url: 'https://alice:pw@careers.example.invalid/jobs/1' },
+            { id: 'bad-js', title: 'Staff QA', company: 'BadCo2', apply_url: 'javascript:void(0)' },
+            { id: 'good-wd', title: 'Staff QA', company: 'GoodCo', apply_url: 'https://goodco.wd5.myworkdayjobs.com/jobs/1' },
+          ],
+        }),
+      };
+    }
+    return { body: '<script>fetch("/api/search-jobs")</script>' };
+  });
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['hiring.cafe']);
+
+  const report = await discoverHiringCafeJobs({
+    context,
+    searchUrl: 'https://hiring.cafe/',
+    ledgerPath: env.ledgerPath,
+    limit: 5,
+  });
+
+  assert.equal(report.skipped_filtered, 2);
+  assert.equal(report.assisted_queue.length, 1);
+  assert.equal(report.assisted_queue[0].source_job_id, 'good-wd');
+});

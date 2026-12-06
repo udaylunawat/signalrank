@@ -59,6 +59,7 @@ async function clickWithOverlayGuard(page, locator, { timeout = 8000 } = {}) {
 
 async function waitForApplyOutcome(page, { includeAllJobsRedirect = false, includeModal = false, timeout = 15000 } = {}) {
   const handle = await page.waitForFunction(({ includeAllJobsRedirect: checkAllJobs, includeModal: checkModal }) => {
+    if (/\/(?:login|sign[-_]?in|signup|register|auth|otp)\b/i.test(location.pathname)) return 'auth_redirect';
     if (/\/profile\/matches\/|view=survey/i.test(location.href)) return 'survey_redirect';
     if (checkAllJobs && /\/profile\/all-jobs/i.test(location.href)) return 'all_jobs_redirect';
     const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
@@ -83,6 +84,7 @@ async function waitForPostSaveOutcome(page, preSaveUrl, {
   detectDirectApply = false,
 } = {}) {
   const handle = await page.waitForFunction(({ initialUrl, hadAch, checkDirect }) => {
+    if (/\/(?:login|sign[-_]?in|signup|register|auth|otp)\b/i.test(location.pathname)) return 'auth_redirect';
     if (/\/profile\/matches\/|view=survey/i.test(location.href)) return 'survey_redirect';
     const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
     if (/application(?: has been)? submitted|successfully applied|you have applied|application sent|message sent|applied successfully/i.test(text)) {
@@ -203,13 +205,13 @@ async function attachPdfViaTrigger(page, trigger, resume) {
           r => ['POST', 'PUT'].includes(r.request().method()) && r.status() < 400 && !/mixpanel|hubspot|google|analytics|segment/i.test(r.url()),
           { timeout: 6000 },
         ).catch(() => null),
-        page.getByText(/uploaded|updated/i).waitFor({ state: 'visible', timeout: 6000 }).catch(() => null),
+        page.getByText(/uploaded|updated/i).waitFor({ state: 'visible', timeout: 6000 }).then(() => 'toast').catch(() => null),
       ]);
       await chooser.setFiles({ name: basename(resume.path), mimeType: 'application/pdf', buffer: resume.buffer });
-      await uploadDone;
+      const uploadResult = await uploadDone;
       await page.getByText('Updating resume...', { exact: false }).waitFor({ state: 'hidden', timeout: 20000 }).catch(() => null);
       await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => null);
-      return { confirmed: true, via: 'filechooser', bytes: resume.buffer.length, shared_profile_asset: true };
+      return { confirmed: Boolean(uploadResult), via: 'filechooser', bytes: resume.buffer.length, shared_profile_asset: true };
     }
     file = page.locator('input[type="file"][accept*=".pdf"], input[type="file"]').first();
   }
@@ -219,16 +221,16 @@ async function attachPdfViaTrigger(page, trigger, resume) {
       r => r.url().includes('cutshort') && ['POST', 'PUT'].includes(r.request().method()) && r.status() < 400,
       { timeout: 15000 },
     ).catch(() => null),
-    page.getByText(/uploaded|updated/i).waitFor({ state: 'visible', timeout: 15000 }).catch(() => null),
+    page.getByText(/uploaded|updated/i).waitFor({ state: 'visible', timeout: 15000 }).then(() => 'toast').catch(() => null),
   ]);
   await file.setInputFiles({ name: basename(resume.path), mimeType: 'application/pdf', buffer: resume.buffer });
-  await uploadDone;
+  const uploadResult = await uploadDone;
   const selected = await file.evaluate(input => [...input.files].map(item => ({ name: item.name, size: item.size })));
   if (selected.length !== 1 || selected[0].size !== resume.buffer.length ||
       selected[0].name !== basename(resume.path)) {
     throw Error('Cutshort resume upload readback mismatch');
   }
-  return { confirmed: true, via: 'input', bytes: selected[0].size, shared_profile_asset: true };
+  return { confirmed: Boolean(uploadResult), via: 'input', bytes: selected[0].size, shared_profile_asset: true };
 }
 
 function sanitizeResponseSnippet(rawText) {
@@ -827,7 +829,11 @@ export async function completeCutshortPostApplyQuestionnaire(page, ledger, ledge
     }
 
     if (optionCount > 0) {
-      const optionLabels = (await optionLoc.allInnerTexts().catch(() => [])).map(normalize).filter(Boolean);
+      const rawOptionTexts = await optionLoc.allInnerTexts().catch(() => []);
+      const indexedOptions = rawOptionTexts
+        .map((raw, domIdx) => ({ label: normalize(raw), domIdx }))
+        .filter(item => Boolean(item.label));
+      const optionLabels = indexedOptions.map(item => item.label);
       let chosen = null;
       let source = null;
 
@@ -883,12 +889,15 @@ export async function completeCutshortPostApplyQuestionnaire(page, ledger, ledge
           controlType: 'radio',
           options: optionLabels,
         });
-        if (reply && !reply.abort && typeof reply.answer === 'string' && reply.answer.trim()) {
-          const matchedOpt = optionLabels.find(o => o.toLowerCase() === reply.answer.trim().toLowerCase());
+        const rawReply = reply && !reply.abort
+          ? (reply.value ?? reply.answer ?? (Array.isArray(reply.values) ? reply.values[0] : null))
+          : null;
+        if (typeof rawReply === 'string' && rawReply.trim()) {
+          const matchedOpt = optionLabels.find(o => o.toLowerCase() === rawReply.trim().toLowerCase());
           if (matchedOpt) {
             chosen = matchedOpt;
             source = 'handover';
-            if (reply.saveToBank !== false && ledgerPath) {
+            if (reply.saveAnswer !== false && reply.saveToBank !== false && ledgerPath) {
               try {
                 upsertSavedFormAnswer(ledgerPath, {
                   question, answer: matchedOpt, site: 'cutshort', controlType: 'radio', source: 'handover',
@@ -900,12 +909,12 @@ export async function completeCutshortPostApplyQuestionnaire(page, ledger, ledge
       }
 
       if (chosen) {
-        const targetIdx = optionLabels.findIndex(o => o.toLowerCase() === chosen.toLowerCase());
-        if (targetIdx >= 0) {
-          const optEl = optionLoc.nth(targetIdx);
+        const targetEntry = indexedOptions.find(o => o.label.toLowerCase() === chosen.toLowerCase());
+        if (targetEntry) {
+          const optEl = optionLoc.nth(targetEntry.domIdx);
           await scrollCenter(optEl);
           await optEl.click({ timeout: 5000 }).catch(() => optEl.evaluate(el => el.click()));
-          report.answers.push({ question, answer: optionLabels[targetIdx], source, type: 'choice' });
+          report.answers.push({ question, answer: targetEntry.label, source, type: 'choice' });
         } else {
           report.unanswered.push({ question, options: optionLabels, reason: 'option_not_found' });
         }
@@ -950,7 +959,7 @@ export async function completeCutshortPostApplyQuestionnaire(page, ledger, ledge
       await page.waitForTimeout(1500);
       const stillHasSubmit = await submitBtn.isVisible().catch(() => false);
       const errorFlags = await form.locator('.input-error-flag').filter({ visible: true }).allInnerTexts().catch(() => []);
-      report.submitted = !stillHasSubmit || errorFlags.length === 0;
+      report.submitted = !stillHasSubmit && errorFlags.length === 0;
       if (errorFlags.length > 0) {
         report.validation_errors = errorFlags.map(normalize).filter(Boolean);
       }
@@ -1105,7 +1114,13 @@ export async function run({
         jobUrl: job.url,
         recordGates,
       });
-      if (evidence.resume_upload?.confirmed && evidence.resume_upload.via !== 'existing_profile_resume') {
+      const hasSaveResumeError = (evidence.resume_upload?.responses ?? []).some(
+        r => /save-resume-in-user/i.test(r.url) && r.status >= 400,
+      );
+      if (hasSaveResumeError && evidence.resume_upload) {
+        evidence.resume_upload.confirmed = false;
+      }
+      if (evidence.resume_upload?.confirmed && !hasSaveResumeError && evidence.resume_upload.via !== 'existing_profile_resume') {
         recordSharedProfileResumeUpload(ledgerPath, 'cutshort', {
           resumeSha256: resume.sha256,
           fileName: basename(resume.path),
@@ -1160,6 +1175,20 @@ export async function run({
         await page.waitForLoadState('load', { timeout: 10000 }).catch(() => null);
         const allJobsApply = page.getByRole('button', { name: /^Apply now$/i }).filter({ visible: true }).first();
         await allJobsApply.waitFor({ state: 'visible', timeout: 20000 });
+        const detailMatches = await page.evaluate(({ expectedTitle, postingId }) => {
+          const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+          const titleNeedle = norm(expectedTitle);
+          const idNeedle = norm(postingId);
+          const hrefLow = location.href.toLowerCase();
+          if (idNeedle && hrefLow.includes(idNeedle)) return true;
+          const bodyText = norm(document.body?.innerText);
+          if (titleNeedle && bodyText.includes(titleNeedle)) return true;
+          if (idNeedle && bodyText.includes(idNeedle)) return true;
+          return false;
+        }, { expectedTitle: command.expectedTitle ?? '', postingId: job.posting_id ?? '' });
+        if (!detailMatches) {
+          throw Error('Cutshort all-jobs detail panel does not match expected job');
+        }
         outcome = await clickAndWaitOutcome(page, allJobsApply, {
           includeModal: true,
           timeout: 20000,
@@ -1197,7 +1226,10 @@ export async function run({
               });
               if (modalResult.modalResumeUpload) {
                 evidence.modal_resume_upload = modalResult.modalResumeUpload;
-                if (modalResult.modalResumeUpload.cleared === true) {
+                const hasModalSaveError = (modalResult.modalResumeUpload.responses ?? []).some(
+                  r => /save-resume-in-user/i.test(r.url) && r.status >= 400,
+                );
+                if (modalResult.modalResumeUpload.cleared === true && !hasModalSaveError) {
                   recordSharedProfileResumeUpload(ledgerPath, 'cutshort', {
                     resumeSha256: resume.sha256,
                     fileName: basename(resume.path),
@@ -1293,6 +1325,17 @@ export async function run({
         await page.waitForLoadState('load', { timeout: 10000 }).catch(() => null);
         const retryBtn = await verifyJob(page, job, command.expectedTitle);
         outcome = await clickAndWaitOutcome(page, retryBtn, { timeout: 20000 });
+      }
+      const confirmUrl = new URL(page.url());
+      if (outcome === 'auth_redirect' || /\/(?:login|sign[-_]?in|signup|register|auth|otp)\b/i.test(confirmUrl.pathname)) {
+        throw Error(`Cutshort redirected to auth page instead of confirming submission (${confirmUrl.pathname})`);
+      }
+      if (outcome === 'survey_redirect' || /\/profile\/matches\/|view=survey/i.test(page.url())) {
+        throw Error('Cutshort repeated survey_redirect instead of confirming submission');
+      }
+      const validConfirmSignals = new Set(['confirmed_text', 'applied_button', 'card_dismissed', 'post_save_redirect']);
+      if (!validConfirmSignals.has(outcome)) {
+        throw Error(`Cutshort apply ended with unconfirmed outcome: ${outcome}`);
       }
       evidence.confirmation = {
         url: page.url(),

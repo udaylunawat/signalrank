@@ -192,6 +192,22 @@ test('Playwright UI: Assisted ATS Queue renders Tier-2 items, filters, marks app
       const rows = document.querySelectorAll('#assistedAtsTableBody tr');
       return rows.length === 1;
     });
+
+    // P1-33: Verify rotateBatchForm has optional ATS limit inputs defaulting to 0 and submits non-zero ones
+    assert.equal(await page.inputValue('#limitGreenhouse'), '0');
+    assert.equal(await page.inputValue('#limitLever'), '0');
+    assert.equal(await page.inputValue('#limitAshby'), '0');
+    assert.equal(await page.inputValue('#limitWorkday'), '0');
+    await page.fill('#batchIdInput', 'batch-ats-ui-test');
+    await page.fill('#limitGreenhouse', '2');
+    await page.fill('#batchAuthInput', 'Synthetic ATS batch test');
+    await page.click('#rotateBatchForm button[type="submit"]');
+    await page.waitForFunction(() => document.getElementById('kpiBatch')?.textContent === 'batch-ats-ui-test');
+    const stateAfterBatch = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.equal(stateAfterBatch.active_batch.limits.greenhouse, 2);
+    assert.equal(stateAfterBatch.active_batch.limits.lever, undefined);
+    assert.equal(stateAfterBatch.active_batch.limits.ashby, undefined);
+    assert.equal(stateAfterBatch.active_batch.limits.workday, undefined);
   } finally {
     await browser.close();
     await srv.close();

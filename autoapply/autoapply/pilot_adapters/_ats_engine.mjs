@@ -1,6 +1,7 @@
 import { basename } from 'node:path';
 import {
   findSavedFormAnswer,
+  matchOptionValue,
   resolveExtendedDeterministicFact,
   resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
@@ -108,20 +109,50 @@ function matchYesNoOption(options, rawValue) {
   return options.find(opt => target.test(normalize(opt))) || null;
 }
 
-function matchBestOption(options, rawValue) {
+export function matchBestOption(options, rawValue) {
   if (!Array.isArray(options) || options.length === 0) return null;
   const val = normalize(rawValue);
   if (!val) return null;
-  const low = val.toLowerCase();
-  const exact = options.find(opt => normalize(opt).toLowerCase() === low);
-  if (exact) return exact;
+  const strict = matchOptionValue(val, options);
+  if (strict) return strict;
   const yesNo = matchYesNoOption(options, val);
   if (yesNo) return yesNo;
-  const contains = options.find(opt => {
-    const o = normalize(opt).toLowerCase();
-    return o && (o.includes(low) || low.includes(o));
-  });
-  return contains || null;
+  return null;
+}
+
+export function isExplicitDraftApproval(review) {
+  return Boolean(
+    review &&
+    review.abort !== true &&
+    review.resolved !== false &&
+    (review.approved === true || ['approve', 'submit'].includes(review.action)),
+  );
+}
+
+export function normalizeSelectorList(selectorOrList, fallback = []) {
+  if (Array.isArray(selectorOrList)) {
+    const cleaned = selectorOrList.map(s => String(s ?? '').trim()).filter(Boolean);
+    return cleaned.length > 0 ? cleaned : fallback;
+  }
+  if (typeof selectorOrList === 'string' && selectorOrList.trim()) {
+    const parts = selectorOrList.split(',').map(s => s.trim()).filter(Boolean);
+    return parts.length > 0 ? parts : fallback;
+  }
+  return fallback;
+}
+
+export async function resolveFirstMatchingLocator(page, selectorOrList, { visible = false } = {}) {
+  const selectors = normalizeSelectorList(selectorOrList);
+  for (const sel of selectors) {
+    const loc = page.locator(sel).first();
+    const count = await loc.count().catch(() => 0);
+    if (count > 0) {
+      if (!visible || await loc.isVisible().catch(() => false)) {
+        return loc;
+      }
+    }
+  }
+  return page.locator(selectors[0] || 'body').first();
 }
 
 export async function resolveAtsDeterministicField(field, atsFacts) {
@@ -149,7 +180,8 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
   if ((field.inputType === 'tel' || /\b(?:phone|mobile|telephone)\b/i.test(combined)) && atsFacts.phone) {
     return { value: atsFacts.phone, source: 'deterministic_ats:phone' };
   }
-  if (/\b(?:current\s*company|current\s*employer|company\s*name|organization)\b|\borg\b/i.test(combined) &&
+  if (!isOptionControl &&
+      /\b(?:current\s*company|current\s*employer|company\s*name|organization)\b|\borg\b/i.test(combined) &&
       !/why|about/i.test(label) && atsFacts.current_company) {
     return { value: atsFacts.current_company, source: 'deterministic_ats:current_company' };
   }
@@ -175,8 +207,11 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
   }
   if (/\b(?:authorized\s+to\s+work|work\s+authorization|legally\s+authorized|eligible\s+to\s+work)\b/i.test(label) && atsFacts.work_authorization) {
     if (isOptionControl) {
+      const isNegatedAuth = /\b(?:not\s+authori[sz]ed|unauthori[sz]ed|no\s+work\s+authori[sz]ation)\b/i.test(atsFacts.work_authorization);
       const opt = matchBestOption(field.options, atsFacts.work_authorization)
-        || (/authorized/i.test(atsFacts.work_authorization) ? matchYesNoOption(field.options, 'Yes') : null);
+        || (isNegatedAuth
+          ? matchYesNoOption(field.options, 'No')
+          : (/authori[sz]ed/i.test(atsFacts.work_authorization) ? matchYesNoOption(field.options, 'Yes') : null));
       if (opt) return { value: opt, source: 'deterministic_ats:work_authorization' };
     } else {
       return { value: atsFacts.work_authorization, source: 'deterministic_ats:work_authorization' };
@@ -296,8 +331,9 @@ export async function detectAccountCreationWall(page, { site, expectedHost = nul
 /**
  * Extract structured form controls from the active ATS page and tag each with `data-autoapply-field`.
  */
-export async function extractAtsFormFields(page, { formSelector = 'form, main, body' } = {}) {
-  return page.evaluate(({ rootSelector }) => {
+export async function extractAtsFormFields(page, { formSelector = ['form', 'main', 'body'] } = {}) {
+  const rootSelectors = normalizeSelectorList(formSelector, ['form', 'main', 'body']);
+  return page.evaluate(({ selectors }) => {
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const isVisible = el => {
       if (!el) return false;
@@ -307,7 +343,15 @@ export async function extractAtsFormFields(page, { formSelector = 'form, main, b
       return r.width > 0 && r.height > 0;
     };
 
-    const root = document.querySelector(rootSelector) || document.body;
+    let root = null;
+    for (const sel of selectors) {
+      const found = document.querySelector(sel);
+      if (found) {
+        root = found;
+        break;
+      }
+    }
+    root = root || document.body;
     // Clear previous markers so re-extraction stays deterministic
     for (const old of document.querySelectorAll('[data-autoapply-field]')) {
       old.removeAttribute('data-autoapply-field');
@@ -527,7 +571,7 @@ export async function extractAtsFormFields(page, { formSelector = 'form, main, b
     }
 
     return fields;
-  }, { rootSelector: formSelector });
+  }, { selectors: rootSelectors });
 }
 
 async function openComboboxAndReadOptions(page, locator) {
@@ -574,8 +618,9 @@ async function fillSingleAtsField(page, field, value) {
   if (field.type === 'combobox') {
     const options = field.options.length > 0 ? field.options : await openComboboxAndReadOptions(page, locator.first());
     const match = matchBestOption(options, valStr) || valStr;
-    // Ensure menu is open, then click matching option
-    const optLoc = page.locator('[role="option"], .select__option, [class*="select__option"]').filter({ hasText: match }).first();
+    // Ensure menu is open, then click exact-matching option (never substring match)
+    const exactRe = new RegExp(`^\\s*${match.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i');
+    const optLoc = page.locator('[role="option"], .select__option, [class*="select__option"]').filter({ hasText: exactRe }).first();
     if (!await optLoc.isVisible().catch(() => false)) {
       await locator.first().click({ force: true });
       await page.waitForTimeout(100);
@@ -671,8 +716,9 @@ async function verifyAndRepairFilledFields(page, filledRecords) {
     const ok = await readBackFieldMatches(page, field, expectedValue);
     if (ok) continue;
 
-    // Extension or DOM-race overwrote the field mid-fill: re-apply once and re-verify.
+    // Extension or DOM-race overwrote the field mid-fill: re-apply once, let DOM settle briefly, and re-verify.
     await fillSingleAtsField(page, field, expectedValue);
+    await page.waitForTimeout(25);
     const reverified = await readBackFieldMatches(page, field, expectedValue);
     if (!reverified) {
       throw Error(`ATS pre-submit readback integrity failed on "${field.label}" (possible extension DOM race)`);
@@ -680,8 +726,8 @@ async function verifyAndRepairFilledFields(page, filledRecords) {
   }
 }
 
-async function uploadIsolatedResume(page, resume, { resumeSelector = 'input[type="file"]' } = {}) {
-  const fileInput = page.locator(resumeSelector).first();
+async function uploadIsolatedResume(page, resume, { resumeSelector = ['input[type="file"]'] } = {}) {
+  const fileInput = await resolveFirstMatchingLocator(page, resumeSelector);
   await fileInput.waitFor({ state: 'attached', timeout: 15000 });
   await fileInput.setInputFiles(resume.path);
 
@@ -729,10 +775,13 @@ export async function runTier1AtsApplication({
   const page = existingPage ?? await context.newPage();
   page.setDefaultTimeout(20000);
   const detachTracker = command.trimTrackers === true ? await attachSafeTrackerTrimming(page) : null;
+  const detachTelemetry = typeof rateGovernor?.attachResponseTelemetry === 'function'
+    ? rateGovernor.attachResponseTelemetry(page, site)
+    : null;
 
   try {
-    if (typeof rateGovernor?.beforeRequest === 'function') {
-      await rateGovernor.beforeRequest(site);
+    if (typeof rateGovernor?.acquire === 'function') {
+      await rateGovernor.acquire(site);
     }
 
     const startUrl = typeof hooks.prepareUrl === 'function' ? hooks.prepareUrl(command.jobUrl) : command.jobUrl;
@@ -802,7 +851,8 @@ export async function runTier1AtsApplication({
     // Dry-run preflight stops before modifying any form control or uploading
     if (command.execute !== true) {
       const fields = await extractAtsFormFields(page, { formSelector: hooks.formSelector });
-      const fileCount = await page.locator(hooks.resumeSelector || 'input[type="file"]').count();
+      const fileLoc = await resolveFirstMatchingLocator(page, hooks.resumeSelector || ['input[type="file"]']);
+      const fileCount = await fileLoc.count().catch(() => 0);
       return {
         status: 'ready',
         site,
@@ -816,9 +866,10 @@ export async function runTier1AtsApplication({
       };
     }
 
-    // 5. Resume upload ordering: Lever uploads BEFORE filling so auto-parser cannot overwrite verified facts
+    // 5. Resume upload ordering: Lever uploads BEFORE filling in submit mode so auto-parser cannot overwrite verified facts.
+    // In draft mode, defer resume upload until AFTER explicit review_before_submit approval (P0-2).
     let resumeUpload = null;
-    if (hooks.uploadBeforeFill === true) {
+    if (atsMode !== 'draft' && hooks.uploadBeforeFill === true) {
       resumeUpload = await uploadIsolatedResume(page, resume, { resumeSelector: hooks.resumeSelector });
       if (typeof hooks.afterResumeUpload === 'function') {
         await hooks.afterResumeUpload(page, { resume });
@@ -857,17 +908,9 @@ export async function runTier1AtsApplication({
         continue;
       }
 
-      // Policy Gate B: Legal / GDPR consent checkboxes
+      // Policy Gate B: Legal / GDPR consent checkboxes (never auto-check from cross-employer saved answers)
       if (isLegalConsentField(field.label)) {
-        const savedConsent = findSavedFormAnswer(ledger.saved_form_answers, field.label, {
-          site,
-          controlType: field.type === 'checkbox' ? 'checkbox' : 'radio',
-          optionLabels: field.options,
-        });
-        if (savedConsent) {
-          recordSavedFormAnswerUse(ledgerPath, savedConsent.id, { alias: field.label });
-          pendingResolutions.set(field.fieldId, { value: savedConsent.values[0], source: 'saved_qa:consent' });
-        } else if (field.required) {
+        if (field.required) {
           pendingResolutions.set(field.fieldId, { needsHandover: true, reason: 'required_legal_consent' });
         } else {
           skippedOptional.push({ label: field.label, reason: 'optional_consent_untouched' });
@@ -986,6 +1029,13 @@ export async function runTier1AtsApplication({
         if (typeof requestHandover !== 'function') {
           throw Error(`Required ATS field could not be resolved: ${field.label}`);
         }
+        const handoverControlType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type)
+          ? 'radio'
+          : (field.type === 'checkbox' ? 'checkbox' : 'text');
+        const allowAutoSave = !isEeoField(field.label) &&
+          !isLegalConsentField(field.label) &&
+          !isEssayOrCoverLetterField(field) &&
+          !SENSITIVE_FIELD_RE.test(field.label);
         const reply = await requestHandover({
           kind: 'form_question',
           site,
@@ -993,8 +1043,9 @@ export async function runTier1AtsApplication({
           jobUrl: command.jobUrl,
           observedUrl: page.url(),
           questionText: field.label,
-          controlType: ['select', 'combobox', 'radio', 'toggle'].includes(field.type) ? 'radio' : field.type,
+          controlType: handoverControlType,
           options: field.options,
+          saveAnswer: allowAutoSave,
           reason: res?.reason || 'unknown_required_ats_field',
           instructions: `Provide an answer for required field "${field.label}".`,
         });
@@ -1007,12 +1058,12 @@ export async function runTier1AtsApplication({
         if (!normalize(provided)) {
           throw Error(`No value provided for required ATS field: ${field.label}`);
         }
-        if (reply?.saveAnswer !== false && reply?.saveToBank !== false && !SENSITIVE_FIELD_RE.test(field.label)) {
+        if (allowAutoSave && reply?.saveAnswer !== false && reply?.saveToBank !== false) {
           upsertSavedFormAnswer(ledgerPath, {
             question: field.label,
             answer: normalize(provided),
             site,
-            controlType: ['select', 'combobox', 'radio', 'toggle'].includes(field.type) ? 'radio' : 'text',
+            controlType: handoverControlType,
             source: reply?.source || 'handover',
           });
         }
@@ -1029,8 +1080,8 @@ export async function runTier1AtsApplication({
       });
     }
 
-    // 7. Standard resume upload (after fill for Greenhouse/Ashby)
-    if (!resumeUpload) {
+    // 7. Standard resume upload (after fill for Greenhouse/Ashby; deferred in draft mode until explicit approval)
+    if (atsMode !== 'draft' && !resumeUpload) {
       resumeUpload = await uploadIsolatedResume(page, resume, { resumeSelector: hooks.resumeSelector });
       if (typeof hooks.afterResumeUpload === 'function') {
         await hooks.afterResumeUpload(page, { resume });
@@ -1041,7 +1092,7 @@ export async function runTier1AtsApplication({
     let extensionOverlayDetected = await detectExtensionOverlay(page);
     await verifyAndRepairFilledFields(page, filledRecords);
 
-    // 9. Draft-before-submit review gate
+    // 9. Draft-before-submit review gate (fail-closed: requires explicit approval)
     if (atsMode === 'draft') {
       if (typeof requestHandover !== 'function') {
         throw Error('Draft mode requires requestHandover for review_before_submit confirmation');
@@ -1053,15 +1104,15 @@ export async function runTier1AtsApplication({
         jobUrl: command.jobUrl,
         observedUrl: page.url(),
         expectedTitle: command.expectedTitle,
-        resumeFileName: resumeUpload.fileName,
-        resumeSha256: resumeUpload.sha256,
+        resumeFileName: resumeUpload?.fileName || basename(resume.path),
+        resumeSha256: resumeUpload?.sha256 || resume.sha256,
         filledFields: filledSummary,
         skippedOptional,
         extensionOverlayDetected,
         reason: 'Draft ATS form filled; awaiting explicit user approval before clicking Submit.',
         instructions: 'Inspect the filled ATS form in Chrome, then click Approve & Submit or Abort.',
       });
-      if (review?.abort === true || review?.action === 'abort' || review?.action === 'reject') {
+      if (!isExplicitDraftApproval(review)) {
         return {
           status: 'draft_aborted',
           site,
@@ -1075,9 +1126,17 @@ export async function runTier1AtsApplication({
           resume_upload: resumeUpload,
         };
       }
+      // Upload isolated resume ONLY after explicit approval, then repair any auto-parser overwrite
+      if (!resumeUpload) {
+        resumeUpload = await uploadIsolatedResume(page, resume, { resumeSelector: hooks.resumeSelector });
+        if (typeof hooks.afterResumeUpload === 'function') {
+          await hooks.afterResumeUpload(page, { resume });
+        }
+        await verifyAndRepairFilledFields(page, filledRecords);
+      }
     }
 
-    // 10. Re-check human gate immediately before claiming attempt
+    // 10. Re-check human gate & submit button readiness immediately before claiming attempt
     await pauseForHumanGate(page, {
       site,
       stage: 'pre_submit',
@@ -1088,109 +1147,206 @@ export async function runTier1AtsApplication({
     extensionOverlayDetected = extensionOverlayDetected || await detectExtensionOverlay(page);
     await verifyAndRepairFilledFields(page, filledRecords);
 
-    // 10. Atomic ledger claim (one executor per attempt)
+    const submitBtn = typeof hooks.submitLocator === 'function'
+      ? await hooks.submitLocator(page)
+      : await resolveFirstMatchingLocator(page, ['button[type="submit"]', 'input[type="submit"]'], { visible: true });
+    await submitBtn.waitFor({ state: 'visible', timeout: 10000 });
+    if (await submitBtn.isDisabled().catch(() => false)) {
+      throw Error(`${site} submit button is disabled before claim`);
+    }
+
+    // 11. Atomic ledger claim (one executor per attempt)
     const attempt = claimPilotAttempt(ledgerPath, {
       site,
       jobUrl: command.jobUrl,
+      sourceKey: command.sourceKey ?? command.source_key ?? undefined,
       resumePath: resume.path,
       resumeSha256: resume.sha256,
       batchId: command.batchId,
     });
 
-    // 11. Submit and observe HTTP response + confirmation receipt
+    // 12. Submit and observe HTTP response + confirmation receipt (never orphan submit_intent on exception)
     let submitHttpStatus = null;
-    const onSubmitResponse = res => {
-      if (res.request().method() === 'POST' && res.status() >= 200 && res.status() < 400) {
-        submitHttpStatus = res.status();
-      }
-    };
-    page.on('response', onSubmitResponse);
+    let submitRetryAfter = null;
     try {
-      const submitBtn = typeof hooks.submitLocator === 'function'
-        ? hooks.submitLocator(page)
-        : page.locator('button[type="submit"], input[type="submit"]').first();
-      await submitBtn.waitFor({ state: 'visible', timeout: 10000 });
-      await submitBtn.click();
-      await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
-      await page.waitForTimeout(350);
-    } finally {
-      page.off('response', onSubmitResponse);
+      const onSubmitResponse = res => {
+        if (res.request().method() === 'POST') {
+          submitHttpStatus = res.status();
+          const hdrs = typeof res.headers === 'function' ? res.headers() : res.headers;
+          submitRetryAfter = hdrs?.['retry-after'] ?? hdrs?.['Retry-After'] ?? null;
+        }
+      };
+      page.on('response', onSubmitResponse);
+      try {
+        await submitBtn.click();
+        await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
+        await page.waitForTimeout(350);
+      } finally {
+        page.off('response', onSubmitResponse);
+      }
+
+      // Check if submit triggered a CAPTCHA/Turnstile challenge
+      await pauseForHumanGate(page, {
+        site,
+        stage: 'post_submit',
+        jobUrl: command.jobUrl,
+        requestHandover,
+        rateGovernor,
+      });
+
+      const confirmation = typeof hooks.confirmSubmission === 'function'
+        ? await hooks.confirmSubmission(page, { submitHttpStatus })
+        : await defaultConfirmSubmission(page, { submitHttpStatus });
+
+      const finalStatus = confirmation.confirmed ? 'submitted' : 'unconfirmed';
+      const evidence = {
+        site,
+        attempt_id: attempt.id,
+        key: job.key,
+        job_url: job.url,
+        observed_url: page.url(),
+        expected_title: command.expectedTitle,
+        ats_mode: atsMode,
+        status: finalStatus,
+        extension_overlay_detected: extensionOverlayDetected,
+        resume_upload: resumeUpload,
+        shared_profile_asset: false,
+        filled_fields: filledSummary,
+        skipped_optional: skippedOptional,
+        confirmation,
+        recorded_at: new Date().toISOString(),
+      };
+      const evidencePath = writeAdapterEvidence(ledgerPath, site, attempt, evidence);
+      updatePilotAttempt(ledgerPath, attempt.id, { status: finalStatus, evidencePath });
+
+      if (submitHttpStatus !== null && typeof rateGovernor?.recordResponse === 'function') {
+        rateGovernor.recordResponse(site, {
+          status: submitHttpStatus,
+          ...(submitRetryAfter != null ? { retryAfterHeader: submitRetryAfter } : {}),
+        });
+      }
+
+      return {
+        status: finalStatus,
+        site,
+        key: job.key,
+        attemptId: attempt.id,
+        evidencePath,
+        ats_mode: atsMode,
+        extension_overlay_detected: extensionOverlayDetected,
+        resume_upload: resumeUpload,
+        filled_fields: filledSummary,
+        skipped_optional: skippedOptional,
+        confirmation,
+      };
+    } catch (postClaimErr) {
+      const evidencePath = writeAdapterEvidence(ledgerPath, site, attempt, {
+        site,
+        attempt_id: attempt.id,
+        key: job.key,
+        job_url: job.url,
+        observed_url: page.url(),
+        expected_title: command.expectedTitle,
+        ats_mode: atsMode,
+        status: 'unconfirmed',
+        error: postClaimErr?.message || String(postClaimErr),
+        http_status: submitHttpStatus,
+        extension_overlay_detected: extensionOverlayDetected,
+        resume_upload: resumeUpload,
+        shared_profile_asset: false,
+        filled_fields: filledSummary,
+        skipped_optional: skippedOptional,
+        recorded_at: new Date().toISOString(),
+      });
+      updatePilotAttempt(ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });
+      if (submitHttpStatus !== null && typeof rateGovernor?.recordResponse === 'function') {
+        rateGovernor.recordResponse(site, {
+          status: submitHttpStatus,
+          ...(submitRetryAfter != null ? { retryAfterHeader: submitRetryAfter } : {}),
+        });
+      }
+      throw postClaimErr;
     }
-
-    // Check if submit triggered a CAPTCHA/Turnstile challenge
-    await pauseForHumanGate(page, {
-      site,
-      stage: 'post_submit',
-      jobUrl: command.jobUrl,
-      requestHandover,
-      rateGovernor,
-    });
-
-    const confirmation = typeof hooks.confirmSubmission === 'function'
-      ? await hooks.confirmSubmission(page, { submitHttpStatus })
-      : await defaultConfirmSubmission(page, { submitHttpStatus });
-
-    const finalStatus = confirmation.confirmed ? 'submitted' : 'unconfirmed';
-    const evidence = {
-      site,
-      attempt_id: attempt.id,
-      key: job.key,
-      job_url: job.url,
-      observed_url: page.url(),
-      expected_title: command.expectedTitle,
-      ats_mode: atsMode,
-      status: finalStatus,
-      extension_overlay_detected: extensionOverlayDetected,
-      resume_upload: resumeUpload,
-      shared_profile_asset: false,
-      filled_fields: filledSummary,
-      skipped_optional: skippedOptional,
-      confirmation,
-      recorded_at: new Date().toISOString(),
-    };
-    const evidencePath = writeAdapterEvidence(ledgerPath, site, attempt, evidence);
-    updatePilotAttempt(ledgerPath, attempt.id, { status: finalStatus, evidencePath });
-
-    if (typeof rateGovernor?.recordResponse === 'function') {
-      rateGovernor.recordResponse(site, { status: submitHttpStatus ?? 200 });
-    }
-
-    return {
-      status: finalStatus,
-      site,
-      key: job.key,
-      attemptId: attempt.id,
-      evidencePath,
-      ats_mode: atsMode,
-      extension_overlay_detected: extensionOverlayDetected,
-      resume_upload: resumeUpload,
-      filled_fields: filledSummary,
-      skipped_optional: skippedOptional,
-      confirmation,
-    };
   } finally {
+    if (typeof detachTelemetry === 'function') detachTelemetry();
     if (detachTracker) await detachTracker();
     if (ownsPage) await page.close().catch(() => null);
   }
 }
 
-export async function defaultConfirmSubmission(page, { submitHttpStatus = null } = {}) {
-  const snapshot = await page.evaluate(() => {
+export async function defaultConfirmSubmission(page, { submitHttpStatus = null, waitMs = 3000 } = {}) {
+  const readSnapshot = async () => page.evaluate(() => {
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+    const isVisible = el => {
+      if (!el) return false;
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const errorEls = [...document.querySelectorAll(
+      '[role="alert"], .error, .field-error, .form-error, .invalid-feedback, [aria-invalid="true"]',
+    )].filter(isVisible);
+    const errorTexts = errorEls
+      .map(el => norm(el.innerText || el.getAttribute('aria-errormessage') || ''))
+      .filter(Boolean);
+    const hasInvalidInput = [...document.querySelectorAll('input[aria-invalid="true"], select[aria-invalid="true"], textarea[aria-invalid="true"]')]
+      .some(isVisible);
     return {
       url: location.href,
       pathname: location.pathname || '/',
       text: norm(document.body?.innerText || '').slice(0, 1500),
+      validationError: errorTexts[0] || (hasInvalidInput ? 'invalid_form_field' : null),
     };
-  }).catch(() => ({ url: page.url(), pathname: '', text: '' }));
+  }).catch(() => ({ url: page.url(), pathname: '', text: '', validationError: null }));
 
-  const textConfirmed = /\b(?:thank\s+you\s+for\s+applying|application\s+(?:has\s+been\s+)?(?:submitted|received)|we\s+have\s+received\s+your\s+application|successfully\s+submitted|successfully\s+applied)\b/i.test(snapshot.text);
-  const urlConfirmed = /\/(?:confirmation|thanks|thank-you|submitted)\b/i.test(snapshot.pathname);
-  return {
-    confirmed: Boolean(textConfirmed || urlConfirmed),
-    text_confirmed: textConfirmed,
-    url_confirmed: urlConfirmed,
-    http_status: submitHttpStatus,
-    observed_url: snapshot.url,
-  };
+  if (submitHttpStatus !== null && submitHttpStatus >= 400) {
+    const snapshot = await readSnapshot();
+    return {
+      confirmed: false,
+      text_confirmed: false,
+      url_confirmed: false,
+      http_status: submitHttpStatus,
+      rejected_reason: `http_status_${submitHttpStatus}`,
+      observed_url: snapshot.url,
+    };
+  }
+
+  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+  let snapshot = await readSnapshot();
+  while (true) {
+    if (snapshot.validationError) {
+      return {
+        confirmed: false,
+        text_confirmed: false,
+        url_confirmed: false,
+        http_status: submitHttpStatus,
+        rejected_reason: 'form_validation_error',
+        validation_error: snapshot.validationError,
+        observed_url: snapshot.url,
+      };
+    }
+    const textConfirmed = /\b(?:thank\s+you\s+for\s+applying|application\s+(?:has\s+been\s+)?(?:submitted|received)|we\s+have\s+received\s+your\s+application|successfully\s+submitted|successfully\s+applied)\b/i.test(snapshot.text);
+    const urlConfirmed = /\/(?:confirmation|thanks|thank-you|submitted)\b/i.test(snapshot.pathname);
+    if (textConfirmed || urlConfirmed) {
+      return {
+        confirmed: true,
+        text_confirmed: textConfirmed,
+        url_confirmed: urlConfirmed,
+        http_status: submitHttpStatus,
+        observed_url: snapshot.url,
+      };
+    }
+    if (Date.now() >= deadline) {
+      return {
+        confirmed: false,
+        text_confirmed: false,
+        url_confirmed: false,
+        http_status: submitHttpStatus,
+        observed_url: snapshot.url,
+      };
+    }
+    await page.waitForTimeout(150);
+    snapshot = await readSnapshot();
+  }
 }

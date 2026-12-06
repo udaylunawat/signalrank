@@ -29,7 +29,7 @@ const paths = {
   instahyre: /^\/job-(\d+)(?:-[A-Za-z0-9-]+)?\/?$/,
   naukri: /^\/job-listings-[A-Za-z0-9][A-Za-z0-9-]*-(\d{12})\/?$/,
   hiringcafe: /^\/(?:job|viewjob)\/([A-Za-z0-9_-]+)\/?$/,
-  greenhouse: /^\/([A-Za-z0-9_-]+)\/jobs\/(\d+)(?:\/.*)?$/,
+  greenhouse: /^\/([A-Za-z0-9_-]+)\/jobs\/(\d+)\/?$/,
   lever: /^\/([A-Za-z0-9_.-]+)\/([0-9a-f-]{8,})(?:\/apply)?\/?$/i,
   ashby: /^\/([A-Za-z0-9_.-]+)\/([0-9a-f-]{8,})(?:\/application)?\/?$/i,
   workday: /^\/(?:[a-z]{2}(?:-[A-Z]{2})?\/)?[^/]+\/job\/.+$/,
@@ -66,11 +66,17 @@ export function canonicalJob(site, rawUrl) {
     const tenant = url.hostname.split('.')[0].toLowerCase();
     const lastSeg = url.pathname.replace(/\/apply\/?$/i, '').replace(/\/$/, '').split('/').pop();
     posting_id = `${tenant}:${lastSeg}`;
+  } else if (site === 'greenhouse') {
+    posting_id = `${match[1].toLowerCase()}:${match[2]}`;
+  } else if (site === 'lever' || site === 'ashby') {
+    posting_id = `${match[1].toLowerCase()}:${match[2].toLowerCase()}`;
   } else {
     posting_id = match[2] ? `${match[1]}:${match[2]}` : match[1];
   }
   const origin = (site === 'greenhouse' || site === 'workday') ? `https://${url.hostname}` : CANONICAL_ORIGINS[site];
-  const cleanPath = url.pathname.replace(/\/$/, '');
+  const cleanPath = site === 'greenhouse'
+    ? `/${match[1].toLowerCase()}/jobs/${match[2]}`
+    : url.pathname.replace(/\/$/, '');
   return {
     site, posting_id, key: `${site}:${posting_id}`,
     url: `${origin}${cleanPath}`,
@@ -129,29 +135,48 @@ function attemptsOf(ledger) {
   return ledger.playwright_attempts;
 }
 
+function hasValidEvidenceFile(rec) {
+  if (typeof rec.evidence_path !== 'string' || !rec.evidence_path.trim()) return false;
+  try {
+    const resolvedPath = resolve(rec.evidence_path);
+    if (!statSync(resolvedPath).isFile()) return false;
+    if (typeof rec.evidence_sha256 === 'string' && rec.evidence_sha256) {
+      if (digest(readFileSync(resolvedPath)) !== rec.evidence_sha256) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function isAttemptKeyBlocked(ledger, key) {
+  if (typeof key !== 'string' || !key) return false;
   const attempts = attemptsOf(ledger);
-  const priorAttempts = attempts.filter(attempt => attempt.key === key);
+  const priorAttempts = attempts.filter(attempt => attempt.key === key || attempt.source_key === key);
   if (priorAttempts.length === 0) return false;
   const reconciliations = Array.isArray(ledger.reconciliations) ? ledger.reconciliations : [];
-  const canRetryAfterReconciliation = priorAttempts.every(attempt =>
-    attempt.status === 'unconfirmed' &&
-    reconciliations.some(rec =>
-      rec &&
-      rec.attempt_id === attempt.id &&
-      rec.key === key &&
+  const canRetryAfterReconciliation = priorAttempts.every(attempt => {
+    if (attempt.status !== 'unconfirmed') return false;
+    const attemptRecs = reconciliations.filter(rec => rec && rec.attempt_id === attempt.id);
+    if (attemptRecs.some(rec =>
+      rec.status_observed === 'submitted_observed' || rec.status_observed === 'closed_observed',
+    )) {
+      return false;
+    }
+    return attemptRecs.some(rec =>
+      (rec.key === attempt.key || rec.key === key) &&
       rec.status_observed === 'not_applied_observed' &&
-      typeof rec.evidence_path === 'string' &&
-      existsSync(resolve(rec.evidence_path)),
-    ),
-  );
+      hasValidEvidenceFile(rec),
+    );
+  });
   return !canRetryAfterReconciliation;
 }
 
 export function claimPilotAttempt(ledgerPath, {
-  site, jobUrl, resumePath, resumeSha256, batchId,
+  site, jobUrl, resumePath, resumeSha256, batchId, sourceKey,
 }) {
   const job = canonicalJob(site, jobUrl);
+  const normalizedSourceKey = typeof sourceKey === 'string' && sourceKey.trim() ? sourceKey.trim() : undefined;
   if (typeof batchId !== 'string' || !batchId.trim()) throw Error('Batch ID required');
   if (typeof resumeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(resumeSha256)) {
     throw Error('Exact resume SHA-256 required');
@@ -178,7 +203,7 @@ export function claimPilotAttempt(ledgerPath, {
       throw Error('Application batch is not authorized');
     }
     const attempts = attemptsOf(ledger);
-    if (isAttemptKeyBlocked(ledger, job.key)) {
+    if (isAttemptKeyBlocked(ledger, job.key) || (normalizedSourceKey && isAttemptKeyBlocked(ledger, normalizedSourceKey))) {
       throw Error('Posting already has an attempt; reconcile before retrying');
     }
     const prior = ledger.sites?.[site];
@@ -191,6 +216,7 @@ export function claimPilotAttempt(ledgerPath, {
     }
     const attempt = {
       id: randomUUID(), batch_id: batchId, site, key: job.key,
+      ...(normalizedSourceKey ? { source_key: normalizedSourceKey } : {}),
       job_url: job.url, resume_path, resume_sha256: resumeSha256,
       status: 'submit_intent', created_at: new Date().toISOString(),
     };
@@ -309,6 +335,43 @@ export function advancePilotBatch(ledgerPath, {
   });
 }
 
+export function markAttemptUnconfirmed(ledgerPath, attemptId, {
+  evidencePath, note, now = new Date().toISOString(),
+} = {}) {
+  if (typeof attemptId !== 'string' || !attemptId.trim()) {
+    throw Error('Attempt ID required');
+  }
+  if (typeof evidencePath !== 'string' || !evidencePath.trim()) {
+    throw Error('Local evidence file required');
+  }
+  const evidence_path = resolve(evidencePath);
+  if (!statSync(evidence_path).isFile()) {
+    throw Error('Local evidence file required');
+  }
+  const evidence_sha256 = digest(readFileSync(evidence_path));
+  return mutate(ledgerPath, ledger => {
+    const attempt = attemptsOf(ledger).find(item => item.id === attemptId);
+    if (!attempt) throw Error('Unknown application attempt');
+    if (attempt.status === 'submitted') {
+      throw Error('Cannot mark a submitted attempt as unconfirmed');
+    }
+    if (attempt.status === 'unconfirmed') {
+      if (attempt.evidence_path === evidence_path && attempt.evidence_sha256 === evidence_sha256) {
+        return { ...attempt };
+      }
+      throw Error('Application outcome is immutable; reconcile separately');
+    }
+    Object.assign(attempt, {
+      status: 'unconfirmed',
+      evidence_path,
+      evidence_sha256,
+      updated_at: now,
+      ...(note ? { note: String(note) } : {}),
+    });
+    return { ...attempt };
+  });
+}
+
 export function recordReconciliation(ledgerPath, {
   attemptId, key, statusObserved, evidencePath, note, now = new Date().toISOString(),
 }) {
@@ -329,18 +392,31 @@ export function recordReconciliation(ledgerPath, {
   if (!statSync(evidence_path).isFile()) {
     throw Error('Local evidence file required');
   }
+  const evidence_sha256 = digest(readFileSync(evidence_path));
 
   return mutate(ledgerPath, ledger => {
     const attempt = attemptsOf(ledger).find(item => item.id === attemptId);
     if (!attempt) throw Error('Unknown application attempt');
+    if (attempt.status === 'submitted') {
+      throw Error('Cannot reconcile a submitted attempt');
+    }
     if (attempt.key !== key) throw Error('Attempt key mismatch');
     if (!Array.isArray(ledger.reconciliations)) ledger.reconciliations = [];
+    const conflicting = ledger.reconciliations.find(rec =>
+      rec &&
+      rec.attempt_id === attemptId &&
+      rec.status_observed !== statusObserved,
+    );
+    if (conflicting) {
+      throw Error('Conflicting reconciliation status for attempt');
+    }
     const existing = ledger.reconciliations.find(rec =>
       rec &&
       rec.attempt_id === attemptId &&
       rec.key === key &&
       rec.status_observed === statusObserved &&
-      rec.evidence_path === evidence_path,
+      rec.evidence_path === evidence_path &&
+      (!rec.evidence_sha256 || rec.evidence_sha256 === evidence_sha256),
     );
     if (existing) return { ...existing };
 
@@ -350,6 +426,7 @@ export function recordReconciliation(ledgerPath, {
       status_observed: statusObserved,
       reconciled_at: now,
       evidence_path,
+      evidence_sha256,
       ...(note ? { note: String(note) } : {}),
     };
     ledger.reconciliations.push(entry);
@@ -537,25 +614,104 @@ function applyCutshortField(cutshort, field, rawVal) {
 
 const ALLOWED_RATE_PROFILES = new Set(['conservative', 'balanced']);
 
-function normalizeJobFilters(rawFilters) {
+const JOB_FILTER_ARRAY_KEYS = [
+  'required_title_keywords',
+  'preferred_locations',
+];
+const JOB_FILTER_BOOL_KEYS = [
+  'allow_undisclosed_salary',
+  'exclude_contract',
+  'enforce_location_filter',
+  'skip_past_interview_dates',
+];
+const JOB_FILTER_NON_NEG_NUM_KEYS = [
+  'min_job_max_exp_years',
+  'max_job_min_exp_years',
+  'skip_immediate_only_if_notice_gt_days',
+];
+
+function parseOptionalNonNegNumber(val, fieldName) {
+  if (val === undefined || val === null || val === '') return null;
+  const parsed = Number(val);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw Error(`Invalid ${fieldName}; non-negative number required`);
+  }
+  return parsed;
+}
+
+function normalizeJobFilters(rawFilters, existingFilters = null) {
   if (!rawFilters || typeof rawFilters !== 'object' || Array.isArray(rawFilters)) {
     throw Error('Invalid jobFilters object');
   }
-  const excluded_companies = normalizeStringArray(rawFilters.excluded_companies ?? []) ?? [];
-  const excluded_title_keywords = normalizeStringArray(rawFilters.excluded_title_keywords ?? []) ?? [];
-  let min_salary_lpa = null;
-  if (rawFilters.min_salary_lpa !== undefined && rawFilters.min_salary_lpa !== null && rawFilters.min_salary_lpa !== '') {
-    const parsed = Number(rawFilters.min_salary_lpa);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-      throw Error('Invalid min_salary_lpa; non-negative number required');
-    }
-    min_salary_lpa = parsed;
-  }
-  return {
-    excluded_companies,
-    excluded_title_keywords,
-    min_salary_lpa,
+  const base = existingFilters && typeof existingFilters === 'object' && !Array.isArray(existingFilters)
+    ? existingFilters
+    : {};
+  const merged = { ...base, ...rawFilters };
+  const result = {
+    excluded_companies: normalizeStringArray(merged.excluded_companies ?? []) ?? [],
+    excluded_title_keywords: normalizeStringArray(merged.excluded_title_keywords ?? []) ?? [],
+    min_salary_lpa: parseOptionalNonNegNumber(merged.min_salary_lpa, 'min_salary_lpa'),
   };
+
+  for (const key of JOB_FILTER_ARRAY_KEYS) {
+    if (Object.hasOwn(merged, key) && merged[key] !== undefined) {
+      result[key] = normalizeStringArray(merged[key]) ?? [];
+    }
+  }
+  for (const key of JOB_FILTER_BOOL_KEYS) {
+    if (Object.hasOwn(merged, key) && merged[key] !== undefined) {
+      if (typeof merged[key] !== 'boolean') {
+        throw Error(`Invalid ${key}; boolean required`);
+      }
+      result[key] = merged[key];
+    }
+  }
+  for (const key of JOB_FILTER_NON_NEG_NUM_KEYS) {
+    if (Object.hasOwn(merged, key) && merged[key] !== undefined) {
+      result[key] = parseOptionalNonNegNumber(merged[key], key);
+    }
+  }
+  if (Object.hasOwn(merged, 'max_per_company_per_batch') && merged.max_per_company_per_batch !== undefined) {
+    if (merged.max_per_company_per_batch === null || merged.max_per_company_per_batch === '') {
+      result.max_per_company_per_batch = null;
+    } else {
+      const parsed = Number(merged.max_per_company_per_batch);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw Error('Invalid max_per_company_per_batch; positive integer required');
+      }
+      result.max_per_company_per_batch = parsed;
+    }
+  }
+
+  return result;
+}
+
+function cloneJobFilters(filters) {
+  if (!filters || typeof filters !== 'object' || Array.isArray(filters)) return null;
+  const cloned = {
+    excluded_companies: [...(filters.excluded_companies ?? [])],
+    excluded_title_keywords: [...(filters.excluded_title_keywords ?? [])],
+    min_salary_lpa: filters.min_salary_lpa ?? null,
+  };
+  for (const key of JOB_FILTER_ARRAY_KEYS) {
+    if (Object.hasOwn(filters, key) && filters[key] !== undefined) {
+      cloned[key] = Array.isArray(filters[key]) ? [...filters[key]] : [];
+    }
+  }
+  for (const key of JOB_FILTER_BOOL_KEYS) {
+    if (Object.hasOwn(filters, key) && filters[key] !== undefined) {
+      cloned[key] = Boolean(filters[key]);
+    }
+  }
+  for (const key of JOB_FILTER_NON_NEG_NUM_KEYS) {
+    if (Object.hasOwn(filters, key) && filters[key] !== undefined) {
+      cloned[key] = filters[key] ?? null;
+    }
+  }
+  if (Object.hasOwn(filters, 'max_per_company_per_batch') && filters.max_per_company_per_batch !== undefined) {
+    cloned.max_per_company_per_batch = filters.max_per_company_per_batch ?? null;
+  }
+  return cloned;
 }
 
 function applyPreferencesToLedger(ledger, {
@@ -618,7 +774,7 @@ function applyPreferencesToLedger(ledger, {
     if (jobFilters === null) {
       delete ledger.job_filters;
     } else {
-      ledger.job_filters = normalizeJobFilters(jobFilters);
+      ledger.job_filters = normalizeJobFilters(jobFilters, ledger.job_filters);
     }
   }
 
@@ -638,11 +794,7 @@ function applyPreferencesToLedger(ledger, {
     email: ledger.email,
     candidate_facts: { ...ledger.candidate_facts },
     cutshort: ledger.sites?.cutshort ? { ...ledger.sites.cutshort } : null,
-    job_filters: ledger.job_filters ? {
-      excluded_companies: [...(ledger.job_filters.excluded_companies ?? [])],
-      excluded_title_keywords: [...(ledger.job_filters.excluded_title_keywords ?? [])],
-      min_salary_lpa: ledger.job_filters.min_salary_lpa ?? null,
-    } : null,
+    job_filters: cloneJobFilters(ledger.job_filters),
     rate_profile: ledger.rate_profile ?? null,
   };
 }
@@ -1087,13 +1239,7 @@ export function exportPreferencesSnapshot(ledger) {
       ? structuredClone(ledger.candidate_facts)
       : {},
     cutshort_preferences,
-    job_filters: ledger.job_filters && typeof ledger.job_filters === 'object' && !Array.isArray(ledger.job_filters)
-      ? {
-        excluded_companies: [...(ledger.job_filters.excluded_companies ?? [])],
-        excluded_title_keywords: [...(ledger.job_filters.excluded_title_keywords ?? [])],
-        min_salary_lpa: ledger.job_filters.min_salary_lpa ?? null,
-      }
-      : null,
+    job_filters: cloneJobFilters(ledger.job_filters),
     rate_profile: ledger.rate_profile ?? null,
     saved_form_answers,
     openrouter_fact_map_cache: Array.isArray(ledger.openrouter_fact_map_cache)
@@ -1282,15 +1428,30 @@ export function importPreferencesSnapshot(ledgerPath, snapshot, { now = new Date
 
 const ASSISTED_ATS_STATUSES = new Set(['manual_apply_recommended', 'applied_manual', 'dismissed']);
 
+function validateAssistedAtsUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  if (parsed.username || parsed.password) return null;
+  return parsed.href;
+}
+
 export function upsertAssistedAtsQueueItems(ledgerPath, items = [], { now = new Date().toISOString() } = {}) {
   if (!Array.isArray(items) || items.length === 0) return [];
   return mutate(ledgerPath, ledger => {
     if (!Array.isArray(ledger.assisted_ats_queue)) ledger.assisted_ats_queue = [];
     const addedOrUpdated = [];
     for (const raw of items) {
-      if (!raw || typeof raw !== 'object' || !raw.apply_url) continue;
-      const key = String(raw.key || raw.apply_url).trim();
-      const existing = ledger.assisted_ats_queue.find(entry => entry.key === key || entry.apply_url === raw.apply_url);
+      if (!raw || typeof raw !== 'object') continue;
+      const validUrl = validateAssistedAtsUrl(raw.apply_url);
+      if (!validUrl) continue;
+      const key = String(raw.key || validUrl).trim();
+      const existing = ledger.assisted_ats_queue.find(entry => entry.key === key || entry.apply_url === validUrl);
       if (existing) {
         existing.title = raw.title || existing.title;
         existing.company = raw.company || existing.company;
@@ -1309,7 +1470,7 @@ export function upsertAssistedAtsQueueItems(ledgerPath, items = [], { now = new 
           title: raw.title || '',
           company: raw.company || '',
           location: raw.location || '',
-          apply_url: raw.apply_url,
+          apply_url: validUrl,
           salary_lpa: raw.salary_lpa ?? null,
           max_salary_lpa: raw.max_salary_lpa ?? null,
           reason: raw.reason || 'tier2_account_wall_or_custom_ats',

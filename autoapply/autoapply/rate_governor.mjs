@@ -14,19 +14,18 @@ const PAUSED_STATES = new Set([
   'paused_manual',
   'open_rate_limit',
 ]);
-const FIRST_PARTY_HOST_SUFFIXES = [
-  'hirist.com',
-  'naukri.com',
-  'cutshort.io',
-  'instahyre.com',
-  'hiring.cafe',
-  'hiringcafe.com',
-  'greenhouse.io',
-  'lever.co',
-  'ashbyhq.com',
-  'myworkdayjobs.com',
-  'myworkdaysite.com',
-];
+const PORTAL_HOST_SUFFIXES = Object.freeze({
+  hirist: Object.freeze(['hirist.com']),
+  naukri: Object.freeze(['naukri.com']),
+  cutshort: Object.freeze(['cutshort.io']),
+  instahyre: Object.freeze(['instahyre.com']),
+  hiringcafe: Object.freeze(['hiring.cafe', 'hiringcafe.com']),
+  greenhouse: Object.freeze(['greenhouse.io']),
+  lever: Object.freeze(['lever.co']),
+  ashby: Object.freeze(['ashbyhq.com']),
+  workday: Object.freeze(['myworkdayjobs.com', 'myworkdaysite.com']),
+});
+const TELEMETRY_RESOURCE_TYPES = new Set(['document', 'xhr', 'fetch']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 const ONE_MINUTE_MS = 60 * 1000;
@@ -86,16 +85,39 @@ export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
   return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(delta)));
 }
 
-function isFirstPartyOrLoopbackHost(urlString) {
+function isSiteOrLoopbackHost(urlString, site) {
   try {
     const host = new URL(urlString).hostname.toLowerCase();
     if (LOOPBACK_HOSTS.has(host)) return true;
-    return FIRST_PARTY_HOST_SUFFIXES.some(
+    const suffixes = PORTAL_HOST_SUFFIXES[site];
+    if (!suffixes) return false;
+    return suffixes.some(
       suffix => host === suffix || host.endsWith(`.${suffix}`),
     );
   } catch {
     return false;
   }
+}
+
+function extractResourceType(response) {
+  try {
+    if (!response) return null;
+    const req = typeof response.request === 'function' ? response.request() : response.request;
+    if (req && typeof req.resourceType === 'function') {
+      const rt = req.resourceType();
+      return typeof rt === 'string' ? rt.toLowerCase() : null;
+    }
+    if (typeof response.resourceType === 'function') {
+      const rt = response.resourceType();
+      return typeof rt === 'string' ? rt.toLowerCase() : null;
+    }
+    if (typeof response.resourceType === 'string') {
+      return response.resourceType.toLowerCase();
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function medianOf(values) {
@@ -133,13 +155,14 @@ export class PortalRateGovernor {
     profile = 'balanced',
     overrides = {},
     now = () => Date.now(),
-    sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    sleep = null,
     random = Math.random,
   } = {}) {
     this._baseProfile = PACE_PROFILES[profile] ?? PACE_PROFILES.balanced;
     this._overrides = overrides && typeof overrides === 'object' ? overrides : {};
     this._now = now;
-    this._sleep = sleep;
+    this._customSleep = typeof sleep === 'function' ? sleep : null;
+    this._sleep = this._customSleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
     this._random = random;
     this._portals = new Map();
 
@@ -151,19 +174,28 @@ export class PortalRateGovernor {
   _profileFor(site) {
     const globalOverrides = {};
     for (const key of ['minGapMs', 'maxGapMs', 'maxPerMinute', 'maxPerHour', 'maxPerDay']) {
-      if (Number.isFinite(this._overrides[key]) && this._overrides[key] >= 0) {
-        globalOverrides[key] = this._overrides[key];
+      if (this._overrides[key] !== undefined) {
+        if (key === 'maxPerMinute' && (!Number.isFinite(this._overrides[key]) || this._overrides[key] <= 0)) {
+          throw new RangeError('maxPerMinute must be > 0');
+        }
+        if (Number.isFinite(this._overrides[key]) && this._overrides[key] >= 0) {
+          globalOverrides[key] = this._overrides[key];
+        }
       }
     }
     const siteOverrides =
       this._overrides[site] && typeof this._overrides[site] === 'object'
         ? this._overrides[site]
         : {};
-    return {
+    const merged = {
       ...this._baseProfile,
       ...globalOverrides,
       ...siteOverrides,
     };
+    if (!Number.isFinite(merged.maxPerMinute) || merged.maxPerMinute <= 0) {
+      throw new RangeError(`maxPerMinute must be > 0 for ${site}`);
+    }
+    return merged;
   }
 
   _createPortalState(site) {
@@ -204,8 +236,35 @@ export class PortalRateGovernor {
     if (signal?.aborted) {
       throw Error('Rate governor wait aborted');
     }
+    if (!this._customSleep) {
+      await new Promise((resolve, reject) => {
+        let settled = false;
+        let timer = null;
+        const cleanup = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          signal?.removeEventListener('abort', onAbort);
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(Error('Rate governor wait aborted'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        }, ms);
+      });
+      return;
+    }
     if (!signal) {
-      await this._sleep(ms);
+      await this._customSleep(ms);
       return;
     }
     await new Promise((resolve, reject) => {
@@ -213,10 +272,11 @@ export class PortalRateGovernor {
       const onAbort = () => {
         if (settled) return;
         settled = true;
+        signal.removeEventListener('abort', onAbort);
         reject(Error('Rate governor wait aborted'));
       };
       signal.addEventListener('abort', onAbort, { once: true });
-      Promise.resolve(this._sleep(ms)).then(
+      Promise.resolve(this._customSleep(ms, { signal })).then(
         () => {
           if (settled) return;
           settled = true;
@@ -255,10 +315,11 @@ export class PortalRateGovernor {
     if (portal.cooldownUntil > nowMs) {
       await this._sleepWithSignal(portal.cooldownUntil - nowMs, signal);
       assertNotPaused();
-      const afterMs = this._now();
-      if (portal.state === 'backing_off' && afterMs >= portal.cooldownUntil) {
-        portal.state = 'closed';
-      }
+    }
+    const afterMs = this._now();
+    if (portal.state === 'backing_off' && afterMs >= portal.cooldownUntil) {
+      portal.state = 'closed';
+      portal.lastUpdatedAt = afterMs;
     }
   }
 
@@ -344,11 +405,13 @@ export class PortalRateGovernor {
     const handler = response => {
       try {
         const url = typeof response?.url === 'function' ? response.url() : '';
-        if (!url || !isFirstPartyOrLoopbackHost(url)) return;
+        if (!url || !isSiteOrLoopbackHost(url, key)) return;
+        const resourceType = extractResourceType(response);
+        if (resourceType !== null && !TELEMETRY_RESOURCE_TYPES.has(resourceType)) return;
         const status = typeof response?.status === 'function' ? response.status() : null;
         if (!Number.isFinite(status)) return;
         const retryAfterHeader = extractRetryAfterHeader(response);
-        this.recordResponse(key, { status, retryAfterHeader });
+        this.recordResponse(key, { status, retryAfterHeader, passive: true });
       } catch {
         // Passive telemetry must never break page navigation
       }
@@ -363,7 +426,7 @@ export class PortalRateGovernor {
     };
   }
 
-  recordResponse(site, { status, retryAfterHeader = null, latencyMs = null } = {}) {
+  recordResponse(site, { status, retryAfterHeader = null, latencyMs = null, passive = false } = {}) {
     const { portal, profile } = this._ensurePortal(site);
     const nowMs = this._now();
     portal.lastHttpStatus = status;
@@ -421,7 +484,7 @@ export class PortalRateGovernor {
         }
       }
 
-      if (!latencySpiked) {
+      if (!latencySpiked && !passive) {
         portal.consecutive429s = 0;
         const floorGap = Math.max(profile.minGapMs, portal.learnedMinGapMs);
         portal.currentGapMs = Math.max(floorGap, Math.round(portal.currentGapMs * 0.9));

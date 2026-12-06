@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import {
+  hasQuestionPolarityConflict,
   jaccardSimilarity,
+  normalizeControlType,
   normalizeQuestionKey,
   tokenizeForFuzzyMatch,
 } from './form_answers.mjs';
@@ -11,30 +13,6 @@ export const DEFAULT_MODEL_CATALOG_TTL_MS = 30 * 60 * 1000;
 export const DEFAULT_FUZZY_MAPPING_THRESHOLD = 0.75;
 
 const normalizeSpaces = text => String(text ?? '').replace(/\s+/g, ' ').trim();
-
-const POLARITY_GROUPS = [
-  [['current', 'present', 'existing'], ['expected', 'desired', 'target']],
-  [['fixed', 'base'], ['variable', 'bonus', 'incentive']],
-  [['total', 'overall'], ['relevant']],
-  [['minimum', 'min'], ['maximum', 'max']],
-  [['willing', 'relocate', 'relocation', 'preferred'], ['current', 'present']],
-];
-
-function rawWordTokens(text) {
-  const cleaned = String(text ?? '')
-    .toLowerCase()
-    .replace(/['"`“”‘’]/g, '')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-  return cleaned ? new Set(cleaned.split(/\s+/)) : new Set();
-}
-
-function hasAnyToken(tokenSet, candidates) {
-  for (const token of candidates) {
-    if (tokenSet.has(token)) return true;
-  }
-  return false;
-}
 
 /**
  * Computes a deterministic SHA-256 hex digest of the sorted keys of `facts`.
@@ -62,24 +40,10 @@ export function computeOptionsSignature(options) {
 
 /**
  * Returns true if `questionA` and `questionB` have mutually exclusive qualifier
- * tokens across any polarity conflict group.
+ * tokens across any polarity, negation, country, or currency conflict group.
  */
 export function hasPolarityConflict(questionA, questionB) {
-  const tokensA = rawWordTokens(questionA);
-  const tokensB = rawWordTokens(questionB);
-  if (tokensA.size === 0 || tokensB.size === 0) return false;
-
-  for (const [sideA, sideB] of POLARITY_GROUPS) {
-    const aHasA = hasAnyToken(tokensA, sideA);
-    const aHasB = hasAnyToken(tokensA, sideB);
-    const bHasA = hasAnyToken(tokensB, sideA);
-    const bHasB = hasAnyToken(tokensB, sideB);
-
-    if ((aHasA && !aHasB && bHasB && !bHasA) || (aHasB && !aHasA && bHasA && !bHasB)) {
-      return true;
-    }
-  }
-  return false;
+  return hasQuestionPolarityConflict(questionA, questionB);
 }
 
 function entryCandidateQuestions(entry) {
@@ -136,7 +100,7 @@ export function lookupCachedFactMapping(cacheEntries, {
 
   const siteLower = String(site ?? 'all').toLowerCase();
   const purposeLower = String(purpose ?? 'facts').toLowerCase();
-  const controlLower = String(controlType ?? 'text').toLowerCase();
+  const controlLower = normalizeControlType(controlType);
   const targetOptionsSig = computeOptionsSignature(options);
   const safeFacts = facts && typeof facts === 'object' && !Array.isArray(facts) ? facts : {};
   const factKeysHash = computeFactKeysHash(safeFacts);
@@ -148,13 +112,11 @@ export function lookupCachedFactMapping(cacheEntries, {
     const entrySite = String(entry.site ?? 'all').toLowerCase();
     if (entrySite !== 'all' && entrySite !== siteLower) return false;
 
-    const entryControl = String(entry.control_type ?? 'any').toLowerCase();
+    const entryControl = normalizeControlType(entry.control_type ?? 'any');
     if (entryControl !== 'any' && entryControl !== controlLower) return false;
 
     const entryOptionsSig = typeof entry.options_signature === 'string' ? entry.options_signature : '';
-    if (controlLower !== 'text' && targetOptionsSig !== '') {
-      if (entryOptionsSig !== '' && entryOptionsSig !== targetOptionsSig) return false;
-    }
+    if (entryOptionsSig !== targetOptionsSig) return false;
 
     if (entry.fact_id !== null && entry.fact_id !== undefined) {
       return typeof entry.fact_id === 'string' && Object.hasOwn(safeFacts, entry.fact_id);
@@ -162,7 +124,8 @@ export function lookupCachedFactMapping(cacheEntries, {
 
     if (entry.fact_id === null) {
       if (entry.fact_keys_hash !== factKeysHash) return false;
-      if (entry.expires_at) {
+      if (entry.pinned !== true) {
+        if (!entry.expires_at) return false;
         const expMs = Date.parse(entry.expires_at);
         if (!Number.isFinite(expMs) || expMs <= nowMs) return false;
       }
@@ -214,9 +177,10 @@ export function lookupCachedFactMapping(cacheEntries, {
     }
   }
 
-  // Pass 2: Containment (norm.length >= 10, substring containment, no polarity conflict)
+  // Pass 2: Containment (positive entries only, norm.length >= 10, substring containment, no polarity conflict)
   if (normalizedTarget.length >= 10) {
     for (const entry of eligible) {
+      if (entry.fact_id === null) continue;
       for (const candidate of entryCandidateQuestions(entry)) {
         if (!candidate.norm || candidate.norm.length < 10) continue;
         if (normalizedTarget.includes(candidate.norm) || candidate.norm.includes(normalizedTarget)) {
@@ -228,12 +192,13 @@ export function lookupCachedFactMapping(cacheEntries, {
     }
   }
 
-  // Pass 3: Fuzzy Jaccard (shared >= 2, score >= fuzzyThreshold, no polarity conflict)
+  // Pass 3: Fuzzy Jaccard (positive entries only, shared >= 2, score >= fuzzyThreshold, no polarity conflict)
   const targetTokens = tokenizeForFuzzyMatch(questionText);
   if (targetTokens.size >= 2) {
     let bestHit = null;
     let bestScore = 0;
     for (const entry of eligible) {
+      if (entry.fact_id === null) continue;
       for (const candidate of entryCandidateQuestions(entry)) {
         const candidateTokens = tokenizeForFuzzyMatch(candidate.polarityText);
         if (candidateTokens.size < 2) continue;

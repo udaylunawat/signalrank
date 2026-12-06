@@ -13,7 +13,13 @@ import { run as runAshby } from '../autoapply/pilot_adapters/ashby.mjs';
 import { upsertOpenRouterMapping, upsertAssistedAtsQueueItems } from '../autoapply/pilot_guard.mjs';
 import { computeFactKeysHash } from '../autoapply/openrouter_cache.mjs';
 import { startDashboardServer } from '../autoapply/dashboard_server.mjs';
-import { buildAtsFacts } from '../autoapply/pilot_adapters/_ats_engine.mjs';
+import {
+  buildAtsFacts,
+  defaultConfirmSubmission,
+  matchBestOption,
+  resolveAtsDeterministicField,
+  runTier1AtsApplication,
+} from '../autoapply/pilot_adapters/_ats_engine.mjs';
 
 let sharedBrowser;
 before(async () => {
@@ -101,9 +107,11 @@ async function startLoopback(t, handler) {
       if (location) {
         return route.fulfill({ status: resp.status, headers: { location }, body: '' });
       }
+      const retryAfter = resp.headers.get('retry-after');
       return route.fulfill({
         status: resp.status,
         contentType: resp.headers.get('content-type') || 'text/html; charset=utf-8',
+        ...(retryAfter ? { headers: { 'retry-after': retryAfter } } : {}),
         body: await resp.text(),
       });
     });
@@ -840,4 +848,249 @@ test('ATS engine detects Simplify extension overlay, repairs mid-fill field over
     }),
     /pre-submit readback integrity failed|readback mismatch/i,
   );
+});
+
+test('P0-1 & P0-2: draft mode fails closed on null/{}/unknown action and defers resume upload until explicit approval', async t => {
+  const env = makeEnv(t);
+  let postCount = 0;
+
+  const attachRoute = await startLoopback(t, (url, req) => {
+    if (req.method === 'POST') {
+      postCount += 1;
+      return { status: 200, contentType: 'application/json', body: '{"ok":true}' };
+    }
+    if (url.pathname.endsWith('/confirmation')) {
+      return { body: '<h1>Thank you for applying</h1>' };
+    }
+    return {
+      body: `<!doctype html><html><body>
+        <h1>Staff SDET</h1>
+        <form id="application_form">
+          <label for="first_name">First Name *</label><input id="first_name" name="first_name" required />
+          <label for="last_name">Last Name *</label><input id="last_name" name="last_name" required />
+          <label for="email">Email *</label><input id="email" type="email" name="email" required />
+          <input id="resume" type="file" name="resume" />
+          <button id="submit_app" type="submit">Submit</button>
+        </form>
+        <script>
+          document.getElementById('application_form').addEventListener('submit', async e => {
+            e.preventDefault();
+            await fetch('/acme/jobs/8101/submit', { method: 'POST', body: '{}' });
+            location.href = '/acme/jobs/8101/confirmation';
+          });
+        </script>
+      </body></html>`,
+    };
+  });
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['boards.greenhouse.io']);
+
+  for (const reply of [null, {}, { resolved: false, approved: true }, { action: 'unknown' }]) {
+    const page = await context.newPage();
+    let filesCountDuringReview = -1;
+    const res = await runGreenhouse({
+      context,
+      page,
+      ledgerPath: env.ledgerPath,
+      command: {
+        site: 'greenhouse',
+        jobUrl: 'https://boards.greenhouse.io/acme/jobs/8101',
+        expectedTitle: 'Staff SDET',
+        execute: true,
+        atsMode: 'draft',
+        batchId: env.batchId,
+        resumePath: env.resume.path,
+        resumeSha256: env.resume.sha256,
+      },
+      requestHandover: async req => {
+        assert.equal(req.kind, 'review_before_submit');
+        assert.equal(req.resumeFileName, 'asha-base.pdf');
+        filesCountDuringReview = await page.evaluate(() => document.getElementById('resume').files.length);
+        return reply;
+      },
+    });
+    assert.equal(res.status, 'draft_aborted');
+    assert.equal(res.submitted, false);
+    assert.equal(res.resume_upload, null);
+    assert.equal(filesCountDuringReview, 0, 'Resume must NOT be uploaded before explicit draft approval');
+    await page.close();
+  }
+  assert.equal(postCount, 0);
+  assert.equal(JSON.parse(readFileSync(env.ledgerPath, 'utf8')).playwright_attempts.length, 0);
+});
+
+test('P0-3 & P1-5: post-claim exception transitions attempt to unconfirmed (never orphaned submit_intent) and forwards source_key', async t => {
+  const env = makeEnv(t);
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<!doctype html><html><body>
+      <h1>Staff SDET</h1>
+      <form id="application_form">
+        <label for="first_name">First Name *</label><input id="first_name" name="first_name" required />
+        <label for="last_name">Last Name *</label><input id="last_name" name="last_name" required />
+        <label for="email">Email *</label><input id="email" type="email" name="email" required />
+        <input id="resume" type="file" name="resume" />
+        <button id="submit_app" type="submit">Submit</button>
+      </form>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['boards.greenhouse.io']);
+
+  await assert.rejects(
+    () => runTier1AtsApplication({
+      site: 'greenhouse',
+      context,
+      ledgerPath: env.ledgerPath,
+      command: {
+        site: 'greenhouse',
+        jobUrl: 'https://boards.greenhouse.io/acme/jobs/8102',
+        source_key: 'hiringcafe:hc-8102',
+        expectedTitle: 'Staff SDET',
+        execute: true,
+        atsMode: 'submit',
+        batchId: env.batchId,
+        resumePath: env.resume.path,
+        resumeSha256: env.resume.sha256,
+      },
+      hooks: {
+        formSelector: ['#application_form'],
+        resumeSelector: ['#resume'],
+        confirmSubmission: async () => {
+          throw Error('simulated post-claim crash');
+        },
+      },
+    }),
+    /simulated post-claim crash/,
+  );
+
+  const ledger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  assert.equal(ledger.playwright_attempts.length, 1);
+  assert.equal(ledger.playwright_attempts[0].status, 'unconfirmed');
+  assert.equal(ledger.playwright_attempts[0].source_key, 'hiringcafe:hc-8102');
+  assert.ok(ledger.playwright_attempts[0].evidence_path);
+});
+
+test('P0-11, P1-9, P1-12: strict option matching, combobox exact match, work_authorization negation & checkbox org guard', async () => {
+  // P0-11: "Male" must NOT match "Female"
+  assert.equal(matchBestOption(['Female', 'Non-binary'], 'Male'), null);
+  assert.equal(matchBestOption(['Female', 'Male'], 'Male'), 'Male');
+
+  // P1-9: negated work_authorization answers No, never Yes
+  const negAuth = await resolveAtsDeterministicField(
+    { label: 'Are you legally authorized to work in the US?', type: 'select', options: ['Yes', 'No'] },
+    { work_authorization: 'Not authorized to work in US' },
+  );
+  assert.equal(negAuth?.value, 'No');
+
+  // P1-9: current_company must not match checkboxes
+  const orgCheckbox = await resolveAtsDeterministicField(
+    { label: 'I confirm this organization may contact me', type: 'checkbox', options: ['Yes', 'No'] },
+    { current_company: 'SyntheticCorp' },
+  );
+  assert.equal(orgCheckbox, null);
+});
+
+test('P1-2, P1-8, P1-10, P1-11: rateGovernor acquire/telemetry, handover controlType & no consent auto-save, ordered selectors, confirmation error rejection', async t => {
+  const env = makeEnv(t, {
+    saved_form_answers: [
+      {
+        id: 'saved-consent-1',
+        question: 'I agree to the Privacy Policy',
+        normalized_question: 'i agree to the privacy policy',
+        answer: 'Yes',
+        site: 'all',
+        control_type: 'checkbox',
+      },
+    ],
+  });
+
+  const governorCalls = { acquire: 0, telemetryAttached: 0, telemetryDetached: 0, recorded: [] };
+  const fakeGovernor = {
+    async acquire(site) { governorCalls.acquire += 1; assert.equal(site, 'greenhouse'); },
+    attachResponseTelemetry(_page, site) {
+      governorCalls.telemetryAttached += 1;
+      assert.equal(site, 'greenhouse');
+      return () => { governorCalls.telemetryDetached += 1; };
+    },
+    recordResponse(site, info) { governorCalls.recorded.push({ site, ...info }); },
+  };
+
+  const handovers = [];
+  const attachRoute = await startLoopback(t, (url, req) => {
+    if (req.method === 'POST' && url.pathname === '/acme/jobs/8103/submit') {
+      return { status: 429, headers: { 'retry-after': '12' }, contentType: 'application/json', body: '{"error":"rate_limited"}' };
+    }
+    return {
+      body: `<!doctype html><html><body>
+        <header><form id="header_search"><input name="q" /><button type="submit">Search</button></form></header>
+        <h1>Staff SDET</h1>
+        <form id="application_form">
+          <label for="first_name">First Name *</label><input id="first_name" name="first_name" required />
+          <label for="last_name">Last Name *</label><input id="last_name" name="last_name" required />
+          <label for="email">Email *</label><input id="email" type="email" name="email" required />
+          <label for="essay">Why do you want to join us? *</label><textarea id="essay" name="essay" required></textarea>
+          <label><input type="checkbox" id="consent" name="consent" required /> I agree to the Privacy Policy</label>
+          <input id="resume" type="file" name="resume" />
+          <button id="submit_app" type="submit">Submit Application</button>
+        </form>
+        <script>
+          document.getElementById('application_form').addEventListener('submit', async e => {
+            e.preventDefault();
+            await fetch('/acme/jobs/8103/submit', { method: 'POST', body: '{}' });
+          });
+        </script>
+      </body></html>`,
+    };
+  });
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['boards.greenhouse.io']);
+
+  const res = await runGreenhouse({
+    context,
+    ledgerPath: env.ledgerPath,
+    rateGovernor: fakeGovernor,
+    command: {
+      site: 'greenhouse',
+      jobUrl: 'https://boards.greenhouse.io/acme/jobs/8103',
+      expectedTitle: 'Staff SDET',
+      execute: true,
+      atsMode: 'submit',
+      batchId: env.batchId,
+      resumePath: env.resume.path,
+      resumeSha256: env.resume.sha256,
+    },
+    requestHandover: async req => {
+      handovers.push(req);
+      if (req.reason === 'required_essay_prompt') return { value: 'Excited about the role.' };
+      if (req.reason === 'required_legal_consent') return { value: 'Yes' };
+      return { abort: true };
+    },
+  });
+
+  // P1-11: HTTP 429 must reject confirmation -> unconfirmed
+  assert.equal(res.status, 'unconfirmed');
+  assert.equal(res.confirmation.rejected_reason, 'http_status_429');
+  // P1-2: acquire, telemetry attach/detach, and real 429 + Retry-After recorded
+  assert.equal(governorCalls.acquire, 1);
+  assert.equal(governorCalls.telemetryAttached, 1);
+  assert.equal(governorCalls.telemetryDetached, 1);
+  assert.equal(governorCalls.recorded.length, 1);
+  assert.equal(governorCalls.recorded[0].status, 429);
+  assert.equal(governorCalls.recorded[0].retryAfterHeader, '12');
+  // P1-8: textarea normalized to 'text', consent NOT auto-checked from saved_form_answers, neither auto-saved
+  const essayHo = handovers.find(h => h.reason === 'required_essay_prompt');
+  const consentHo = handovers.find(h => h.reason === 'required_legal_consent');
+  assert.ok(essayHo);
+  assert.equal(essayHo.controlType, 'text');
+  assert.equal(essayHo.saveAnswer, false);
+  assert.ok(consentHo);
+  assert.equal(consentHo.saveAnswer, false);
+  const ledgerAfter = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  assert.equal(ledgerAfter.saved_form_answers.length, 1, 'Essay and consent must NOT be auto-saved');
 });

@@ -494,8 +494,6 @@ export async function runAutonomousBatch({
     }
   }
 
-  const activeSites = hasExplicitTargets ? [...targetsBySite.keys()] : [...siteBudgets.keys()];
-  const isParallel = command.parallelPortals !== false && activeSites.length > 1;
   const deferHistoryReconciliation = command.fastReconcile !== false;
 
   const discoveryReports = [];
@@ -506,6 +504,8 @@ export async function runAutonomousBatch({
   let submittedCount = 0;
   let readyCount = 0;
   let blockedCount = 0;
+  let draftAbortedCount = 0;
+  let unconfirmedCount = 0;
   let discoveredCount = 0;
 
   // If HiringCafe is requested without explicit targets, discover its Tier-1 ATS jobs upfront
@@ -513,36 +513,67 @@ export async function runAutonomousBatch({
   if (!hasExplicitTargets && siteBudgets.has('hiringcafe')) {
     const hcBudget = siteBudgets.get('hiringcafe');
     siteBudgets.delete('hiringcafe');
-    const hcPage = await context.newPage();
-    try {
-      if (command.trimTrackers === true) await attachSafeTrackerTrimming(hcPage);
-      const hcReport = await benchmark.measure('discover.hiringcafe', () => discoverHiringCafeJobs({
-        context,
-        page: hcPage,
-        searchUrl: command.searchUrls?.hiringcafe,
-        searchState: command.hiringCafeSearchState,
-        ledgerPath,
-        limit: hcBudget,
-        tier1Only: true,
-        persistAssistedQueue: true,
-      }), { category: 'setup' });
-      discoveryReports.push(hcReport);
-      discoveredCount += hcReport.jobs.length;
-      if (Array.isArray(hcReport.assisted_queue)) {
-        assistedAtsQueue.push(...hcReport.assisted_queue);
+    if (typeof rateGovernor.isPaused === 'function' && rateGovernor.isPaused('hiringcafe')) {
+      const snap = rateGovernor.snapshot?.()?.hiringcafe;
+      const pauseReason = snap?.lastReason || snap?.state || 'rate_governor_paused';
+      portalStatuses.hiringcafe = {
+        status: 'paused',
+        paused: true,
+        pause_reason: pauseReason,
+        processed: 0,
+        submitted: 0,
+        draft_aborted: 0,
+        unconfirmed: 0,
+        blocked: 0,
+      };
+    } else {
+      try {
+        const hcPage = await context.newPage();
+        try {
+          if (command.trimTrackers === true) await attachSafeTrackerTrimming(hcPage);
+          const hcReport = await benchmark.measure('discover.hiringcafe', () => discoverHiringCafeJobs({
+            context,
+            page: hcPage,
+            searchUrl: command.searchUrls?.hiringcafe,
+            searchState: command.hiringCafeSearchState,
+            ledgerPath,
+            limit: hcBudget,
+            tier1Only: true,
+            persistAssistedQueue: true,
+          }), { category: 'setup' });
+          discoveryReports.push(hcReport);
+          discoveredCount += hcReport.jobs.length;
+          if (Array.isArray(hcReport.assisted_queue)) {
+            assistedAtsQueue.push(...hcReport.assisted_queue);
+          }
+          for (const job of hcReport.jobs) {
+            if (!targetsBySite.has(job.site)) targetsBySite.set(job.site, []);
+            targetsBySite.get(job.site).push({
+              site: job.site,
+              jobUrl: job.url,
+              expectedTitle: job.expectedTitle,
+              source: 'hiringcafe',
+              source_key: job.source_key ?? null,
+            });
+          }
+        } finally {
+          await hcPage.close().catch(() => null);
+        }
+      } catch (error) {
+        blockedCount += 1;
+        portalStatuses.hiringcafe = {
+          status: 'blocked',
+          paused: false,
+          pause_reason: null,
+          error_type: error?.name ?? 'Error',
+          error_message: String(error?.message ?? error ?? '').slice(0, 200),
+          processed: 0,
+          submitted: 0,
+          draft_aborted: 0,
+          unconfirmed: 0,
+          blocked: 1,
+        };
       }
-      for (const job of hcReport.jobs) {
-        if (!targetsBySite.has(job.site)) targetsBySite.set(job.site, []);
-        targetsBySite.get(job.site).push({
-          site: job.site,
-          jobUrl: job.url,
-          expectedTitle: job.expectedTitle,
-          source: 'hiringcafe',
-          source_key: job.source_key ?? null,
-        });
-      }
-    } finally {
-      await hcPage.close().catch(() => null);
     }
   }
 
@@ -550,14 +581,32 @@ export async function runAutonomousBatch({
   const effectiveParallel = command.parallelPortals !== false && effectiveActiveSites.length > 1;
 
   async function runPortalLane(site) {
-    const laneBenchmark = isParallel ? new PilotBenchmark() : benchmark;
-    if (isParallel) laneBenchmarks.push(laneBenchmark);
-    const lanePage = await context.newPage();
+    if (!targetsBySite.has(site) && typeof rateGovernor.isPaused === 'function' && rateGovernor.isPaused(site)) {
+      const snap = rateGovernor.snapshot?.()?.[site];
+      const pauseReason = snap?.lastReason || snap?.state || 'rate_governor_paused';
+      portalStatuses[site] = {
+        status: 'paused',
+        paused: true,
+        pause_reason: pauseReason,
+        processed: 0,
+        submitted: 0,
+        draft_aborted: 0,
+        unconfirmed: 0,
+        blocked: 0,
+      };
+      return;
+    }
+
+    const laneBenchmark = effectiveParallel ? new PilotBenchmark() : benchmark;
+    if (effectiveParallel) laneBenchmarks.push(laneBenchmark);
+    let lanePage = null;
+    let laneError = null;
     const laneResults = [];
     let lanePaused = false;
     let lanePauseReason = null;
 
     try {
+      lanePage = await context.newPage();
       if (command.trimTrackers === true) {
         await attachSafeTrackerTrimming(lanePage);
       }
@@ -608,6 +657,7 @@ export async function runAutonomousBatch({
           resumeSha256: item.resumeSha256 ?? command.resumeSha256,
         };
         const jobBenchmark = new PilotBenchmark();
+        const sourceKey = item.source_key ?? item.sourceKey ?? null;
         const jobCommand = {
           op: 'run',
           site: item.site,
@@ -615,6 +665,7 @@ export async function runAutonomousBatch({
           batchId: command.batchId ?? ledger.playwright_batch?.id,
           jobUrl: item.jobUrl,
           expectedTitle: item.expectedTitle,
+          ...(sourceKey != null ? { sourceKey } : {}),
           resumePath: resumeSpec.resumePath,
           resumeSha256: resumeSpec.resumeSha256,
           allowIncompleteOnboarding: command.allowIncompleteOnboarding,
@@ -653,6 +704,9 @@ export async function runAutonomousBatch({
           const elapsed_ms = performance.now() - t0;
           if (outcome.status === 'submitted') submittedCount += 1;
           else if (outcome.status === 'ready') readyCount += 1;
+          else if (outcome.status === 'draft_aborted') draftAbortedCount += 1;
+          else if (outcome.status === 'unconfirmed') unconfirmedCount += 1;
+          else if (outcome.status === 'blocked') blockedCount += 1;
           laneResults.push({
             site: item.site,
             job_url: item.jobUrl,
@@ -685,24 +739,55 @@ export async function runAutonomousBatch({
           if (isPausedNow) break;
         }
       }
+    } catch (error) {
+      blockedCount += 1;
+      laneError = error;
     } finally {
-      await lanePage.close().catch(() => null);
+      if (lanePage) await lanePage.close().catch(() => null);
     }
 
     results.push(...laneResults);
+    const laneSubmitted = laneResults.filter(r => r.status === 'submitted').length;
+    const laneReady = laneResults.filter(r => r.status === 'ready').length;
+    const laneDraftAborted = laneResults.filter(r => r.status === 'draft_aborted').length;
+    const laneUnconfirmed = laneResults.filter(r => r.status === 'unconfirmed').length;
+    const laneBlocked = laneResults.filter(r => r.status === 'blocked').length;
+
+    if (laneError) {
+      portalStatuses[site] = {
+        status: 'blocked',
+        paused: lanePaused,
+        pause_reason: lanePauseReason,
+        error_type: laneError?.name ?? 'Error',
+        error_message: String(laneError?.message ?? laneError ?? '').slice(0, 200),
+        processed: laneResults.length,
+        submitted: laneSubmitted,
+        draft_aborted: laneDraftAborted,
+        unconfirmed: laneUnconfirmed,
+        blocked: laneBlocked + 1,
+      };
+      return;
+    }
+
     portalStatuses[site] = {
       status: lanePaused
         ? 'paused'
-        : laneResults.some(r => r.status === 'submitted')
+        : laneSubmitted > 0
           ? 'submitted'
-          : laneResults.some(r => r.status === 'ready')
-            ? 'ready'
-            : 'blocked',
+          : laneUnconfirmed > 0
+            ? 'unconfirmed'
+            : laneReady > 0
+              ? 'ready'
+              : laneDraftAborted > 0
+                ? 'draft_aborted'
+                : 'blocked',
       paused: lanePaused,
       pause_reason: lanePauseReason,
       processed: laneResults.length,
-      submitted: laneResults.filter(r => r.status === 'submitted').length,
-      blocked: laneResults.filter(r => r.status === 'blocked').length,
+      submitted: laneSubmitted,
+      draft_aborted: laneDraftAborted,
+      unconfirmed: laneUnconfirmed,
+      blocked: laneBlocked,
     };
   }
 
@@ -715,7 +800,7 @@ export async function runAutonomousBatch({
   }
 
   const batchReport = benchmark.report();
-  const categoryElapsed = isParallel
+  const categoryElapsed = effectiveParallel
     ? laneBenchmarks.reduce((acc, lb) => {
         const rep = lb.report();
         for (const [k, v] of Object.entries(rep.category_elapsed_ms ?? {})) {
@@ -730,14 +815,26 @@ export async function runAutonomousBatch({
       .reduce((sum, r) => sum + r.elapsed_ms, 0) / completedCount
     : null;
 
+  const batchStatus = !execute
+    ? 'batch_preflight_complete'
+    : submittedCount > 0
+      ? 'batch_executed'
+      : unconfirmedCount > 0
+        ? 'batch_unconfirmed'
+        : draftAbortedCount > 0
+          ? 'batch_draft_aborted'
+          : 'batch_blocked';
+
   return {
-    status: execute ? (submittedCount > 0 ? 'batch_executed' : 'batch_blocked') : 'batch_preflight_complete',
+    status: batchStatus,
     execute,
     parallel_portals: effectiveParallel,
     jobs_discovered: hasExplicitTargets ? targetsBySite.size && [...targetsBySite.values()].reduce((s, a) => s + a.length, 0) : discoveredCount,
     jobs_processed: results.length,
     jobs_submitted: submittedCount,
     jobs_ready: readyCount,
+    jobs_draft_aborted: draftAbortedCount,
+    jobs_unconfirmed: unconfirmedCount,
     jobs_blocked: blockedCount,
     portal_statuses: portalStatuses,
     rate_telemetry: typeof rateGovernor.snapshot === 'function' ? rateGovernor.snapshot() : {},

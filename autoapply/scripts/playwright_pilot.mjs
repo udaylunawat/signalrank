@@ -64,6 +64,99 @@ export function validateDashboardUrl(rawUrl) {
 
 const CAPTURE_MODES = new Set(['minimal', 'balanced', 'full']);
 const PACE_PROFILES = new Set(['conservative', 'balanced', 'fast_test']);
+export const ATS_SITES = new Set(['hiringcafe', 'greenhouse', 'lever', 'ashby', 'workday']);
+
+export function redactErrorText(msg) {
+  return String(msg ?? '')
+    .replace(/(\bhttps?:\/\/[^\s?#]+)\?[^\s#]*/gi, '$1?[redacted-query]')
+    .replace(/\?[A-Za-z0-9_.-]+=[^\s&#]*/g, '?[redacted-query]')
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted-email]')
+    .replace(/(?:\+?\d[\d\s().-]{8,}\d)/g, (match) => {
+      const digits = match.replace(/\D/g, '');
+      return digits.length >= 10 ? '[redacted-phone]' : match;
+    })
+    .slice(0, 240);
+}
+
+export function redactForStdout(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => redactForStdout(item));
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+  const out = {};
+  for (const [key, val] of Object.entries(value)) {
+    if ((key === 'filledFields' || key === 'filled_fields') && Array.isArray(val)) {
+      out[key] = val.map((field) => {
+        if (field && typeof field === 'object' && 'value_preview' in field) {
+          return { ...redactForStdout(field), value_preview: '[redacted]' };
+        }
+        return redactForStdout(field);
+      });
+    } else {
+      out[key] = redactForStdout(val);
+    }
+  }
+  return out;
+}
+
+export function resolveEffectivePaceProfile({
+  paceProfile = 'balanced',
+  paceProfileExplicit = false,
+  ledgerRateProfile = null,
+} = {}) {
+  return paceProfileExplicit ? paceProfile : (ledgerRateProfile || paceProfile);
+}
+
+export function validatePilotCommand(command, { enableAts = false, isAllowedPortal } = {}) {
+  const checkPortal = (url) => {
+    if (typeof isAllowedPortal === 'function' && !isAllowedPortal(url)) {
+      throw new Error('URL not in allowed portals');
+    }
+  };
+  const checkAtsSite = (site) => {
+    const normalized = String(site ?? '').trim().toLowerCase();
+    if (normalized && ATS_SITES.has(normalized) && enableAts !== true) {
+      throw new Error('ATS / HiringCafe operations require --enable-ats');
+    }
+  };
+
+  if (command?.op === 'run') {
+    checkAtsSite(command.site);
+    if (command.searchUrl) checkPortal(command.searchUrl);
+    if (command.jobUrl) checkPortal(command.jobUrl);
+  } else if (command?.op === 'discover') {
+    checkAtsSite(command.site);
+    if (command.searchUrl) checkPortal(command.searchUrl);
+  } else if (command?.op === 'autonomous') {
+    if (command.site) checkAtsSite(command.site);
+    if (Array.isArray(command.sites)) {
+      for (const site of command.sites) checkAtsSite(site);
+    }
+    if (command.searchUrl) checkPortal(command.searchUrl);
+    if (command.searchUrls) {
+      if (Array.isArray(command.searchUrls)) {
+        for (const url of command.searchUrls) {
+          if (url) checkPortal(url);
+        }
+      } else if (typeof command.searchUrls === 'object') {
+        for (const [site, urlOrList] of Object.entries(command.searchUrls)) {
+          checkAtsSite(site);
+          if (Array.isArray(urlOrList)) {
+            for (const url of urlOrList) {
+              if (url) checkPortal(url);
+            }
+          } else if (urlOrList) {
+            checkPortal(urlOrList);
+          }
+        }
+      }
+    }
+  } else if (command?.op === 'reconcile_auto') {
+    if (command.jobUrl) checkPortal(command.jobUrl);
+  }
+}
 
 export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) {
   let cliPilotDir = '';
@@ -130,6 +223,7 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
   const rawAllowedHosts = (cliAllowedHosts || env.AUTOAPPLY_ALLOWED_HOSTS || DEFAULT_ALLOWED_HOSTS.join(',')).trim();
   const dashboardUrl = validateDashboardUrl(cliDashboardUrl || env.AUTOAPPLY_DASHBOARD_URL || '');
   const captureMode = (cliCaptureMode || env.AUTOAPPLY_CAPTURE_MODE || 'balanced').trim().toLowerCase();
+  const paceProfileExplicit = Boolean((cliPaceProfile || env.AUTOAPPLY_PACE_PROFILE || '').trim());
   const paceProfile = (cliPaceProfile || env.AUTOAPPLY_PACE_PROFILE || 'balanced').trim().toLowerCase();
   const trimTrackers = cliTrimTrackers || /^(?:1|true)$/i.test(String(env.AUTOAPPLY_TRIM_TRACKERS ?? '').trim());
 
@@ -165,11 +259,12 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
   const enableAts = cliEnableAts || /^(?:1|true)$/i.test(String(env.AUTOAPPLY_ENABLE_ATS ?? '').trim());
   const hosts = rawAllowedHosts
     .split(',')
-    .map((host) => host.trim())
+    .map((host) => host.trim().toLowerCase())
     .filter(Boolean);
   if (enableAts) {
     for (const h of ATS_ALLOWED_HOSTS) {
-      if (!hosts.includes(h)) hosts.push(h);
+      const lower = h.toLowerCase();
+      if (!hosts.includes(lower)) hosts.push(lower);
     }
   }
   if (hosts.length === 0) {
@@ -185,6 +280,7 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
     dashboardUrl,
     captureMode,
     paceProfile,
+    paceProfileExplicit,
     trimTrackers,
     enableAts,
     attachExisting,
@@ -226,7 +322,9 @@ export function createStageCapture({
 
   async function capture(page, stage = 'page') {
     if (!isAllowedPortal(page.url()) || page.isClosed()) return null;
-    const pathname = new URL(page.url()).pathname;
+    const parsedUrl = new URL(page.url());
+    const pathname = parsedUrl.pathname;
+    const sanitizedUrl = parsedUrl.origin + parsedUrl.pathname;
     if (
       /login|sign[-_]?in|register|verify|password|oauth|callback/i.test(pathname)
       || await page.locator('input[type="password"]').count()
@@ -248,7 +346,7 @@ export function createStageCapture({
       captured_at: new Date().toISOString(),
       stage,
       capture_mode: captureMode,
-      url: page.url(),
+      url: sanitizedUrl,
       html_sha256: createHash('sha256').update(html).digest('hex'),
       fields: fields.fields.map(({ value, ...structure }) => structure),
     };
@@ -258,7 +356,8 @@ export function createStageCapture({
       const pngPath = resolve(capturesDir, base + '.png');
       if (captureMode === 'full') {
         try {
-          await page.screenshot({ path: pngPath, fullPage: true, timeout: 8000 });
+          const pngBuffer = await page.screenshot({ fullPage: true, timeout: 8000 });
+          writeFileSync(pngPath, pngBuffer, { mode: 0o600 });
         } catch {
           metadata.screenshot_unavailable = true;
         }
@@ -310,7 +409,7 @@ export function createHandoverRequester(timeoutMs = 120000, deps = {}) {
   const handoverResolvers = deps.handoverResolvers instanceof Map ? deps.handoverResolvers : null;
   const hasLegacyCallbacks = typeof deps.setHandoverResolver === 'function' || typeof deps.getHandoverResolver === 'function';
   let localResolver = null;
-  const announce = deps.announce ?? ((value) => process.stdout.write(JSON.stringify(value) + '\n'));
+  const announce = deps.announce ?? ((value) => process.stdout.write(JSON.stringify(redactForStdout(value)) + '\n'));
   const setHandoverResolver = deps.setHandoverResolver ?? ((fn) => { localResolver = fn; });
   const getHandoverResolver = deps.getHandoverResolver ?? (() => localResolver);
   const dashboardUrl = deps.dashboardUrl || null;
@@ -393,14 +492,20 @@ export async function runPilot(config) {
     dashboardUrl,
     captureMode = 'balanced',
     paceProfile = 'balanced',
+    paceProfileExplicit = false,
     trimTrackers = false,
+    enableAts = false,
     attachExisting,
     allowedHosts,
   } = config;
 
+  const normalizedAllowedHosts = new Set(
+    [...(allowedHosts ?? [])].map((h) => String(h).trim().toLowerCase()).filter(Boolean)
+  );
+
   mkdirSync(capturesDir, { recursive: true, mode: 0o700 });
   const setup = new PilotBenchmark();
-  const announce = (value) => process.stdout.write(JSON.stringify(value) + '\n');
+  const announce = (value) => process.stdout.write(JSON.stringify(redactForStdout(value)) + '\n');
 
   let initialLedger = null;
   try {
@@ -411,8 +516,14 @@ export async function runPilot(config) {
     initialLedger = null;
   }
 
+  const effectivePaceProfile = resolveEffectivePaceProfile({
+    paceProfile,
+    paceProfileExplicit,
+    ledgerRateProfile: initialLedger?.rate_profile,
+  });
+
   const rateGovernor = new PortalRateGovernor({
-    profile: paceProfile || initialLedger?.rate_profile || 'balanced',
+    profile: effectivePaceProfile,
   });
   if (initialLedger?.portal_rate_state && typeof rateGovernor.hydrateLearnedState === 'function') {
     rateGovernor.hydrateLearnedState(initialLedger.portal_rate_state);
@@ -479,7 +590,7 @@ export async function runPilot(config) {
   function portal(url) {
     try {
       const u = new URL(url);
-      return u.protocol === 'https:' && allowedHosts.has(u.hostname);
+      return u.protocol === 'https:' && normalizedAllowedHosts.has(u.hostname.toLowerCase());
     } catch {
       return false;
     }
@@ -603,6 +714,7 @@ export async function runPilot(config) {
           await target.goto(command.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
         }
         if (!target) throw Error('Missing page');
+        if (!portal(target.url())) throw Error('URL not in allowed portals');
         try {
           await target.locator('h1').first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
           const h1 = (await target.locator('h1').allInnerTexts())
@@ -627,6 +739,7 @@ export async function runPilot(config) {
           if (temp && !command.keepOpen) await target.close().catch(() => null);
         }
       } else if (command.op === 'discover') {
+        validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
         const { discoverPortalJobs } = await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`);
         announce(await discoverPortalJobs({
           context,
@@ -654,6 +767,7 @@ export async function runPilot(config) {
         await persistAndPushRateTelemetry();
         announce({ status: 'portal_resumed', site: command.site, portals: rateGovernor.snapshot() });
       } else if (command.op === 'reconcile_auto') {
+        validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
         const reconciled = await autoReconcileUnconfirmedAttempt({
           context,
           ledgerPath,
@@ -663,6 +777,7 @@ export async function runPilot(config) {
         });
         announce(reconciled);
       } else if (command.op === 'autonomous') {
+        validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
         const { runAutonomousBatch } = await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`);
         const benchmark = new PilotBenchmark();
         const requestHandover = command.handover === false
@@ -670,7 +785,7 @@ export async function runPilot(config) {
           : createHandoverRequester(command.handoverTimeoutMs ?? 120000, handoverDeps);
         const effectiveCommand = {
           trimTrackers,
-          paceProfile,
+          paceProfile: effectivePaceProfile,
           ...command,
         };
         try {
@@ -695,6 +810,7 @@ export async function runPilot(config) {
           announce({ benchmark_path: file });
         }
       } else if (command.op === 'run') {
+        validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
         if (!['cutshort', 'hirist', 'naukri', 'instahyre', 'greenhouse', 'lever', 'ashby', 'workday'].includes(command.site)) {
           throw Error('Site not authorized');
         }
@@ -734,9 +850,7 @@ export async function runPilot(config) {
         throw Error('Unknown operation');
       }
     } catch (error) {
-      const safeMsg = String(error?.message ?? '')
-        .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted-email]')
-        .slice(0, 240);
+      const safeMsg = redactErrorText(error?.message);
       announce({ status: 'blocked', error_type: error.name, error_message: safeMsg });
     }
   }

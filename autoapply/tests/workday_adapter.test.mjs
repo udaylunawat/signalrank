@@ -351,3 +351,70 @@ test('Workday adapter without requestHandover refuses sign-in wall and routes to
   assert.equal(ledger.assisted_ats_queue.length, 1);
   assert.equal(ledger.assisted_ats_queue[0].ats, 'workday');
 });
+
+test('P0-1 & P1-2: Workday draft mode fails closed on {} / null and invokes rateGovernor acquire & telemetry', async t => {
+  const env = makeEnv(t);
+  const { openRouterRegistry } = buildAtsFacts(env.ledger);
+  upsertOpenRouterMapping(env.ledgerPath, {
+    question: 'Primary metropolitan hub you operate from',
+    controlType: 'text',
+    factId: 'city',
+    factKeysHash: computeFactKeysHash(openRouterRegistry),
+    site: 'workday',
+    purpose: 'facts',
+  });
+
+  let postCount = 0;
+  const attachRoute = await startLoopback(t, (url, req) => {
+    if (req.method === 'POST') postCount += 1;
+    return { body: buildWorkdayWizardHtml() };
+  });
+
+  const govCalls = { acquire: 0, attached: 0, detached: 0 };
+  const fakeGovernor = {
+    async acquire(site) { govCalls.acquire += 1; assert.equal(site, 'workday'); },
+    attachResponseTelemetry(_page, site) {
+      govCalls.attached += 1;
+      assert.equal(site, 'workday');
+      return () => { govCalls.detached += 1; };
+    },
+    recordResponse() {},
+  };
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  const page = await context.newPage();
+
+  const res = await runWorkday({
+    context,
+    page,
+    ledgerPath: env.ledgerPath,
+    rateGovernor: fakeGovernor,
+    command: {
+      site: 'workday',
+      jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/Staff-QA_R101',
+      expectedTitle: 'Staff QA Automation Engineer',
+      execute: true,
+      atsMode: 'draft',
+      batchId: env.batchId,
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+    requestHandover: async req => {
+      if (req.kind === 'login') {
+        await page.evaluate(() => window.__completeHumanSignIn());
+        return { action: 'resume' };
+      }
+      return {}; // empty object must fail closed!
+    },
+  });
+
+  assert.equal(res.status, 'draft_aborted');
+  assert.equal(res.submitted, false);
+  assert.equal(postCount, 0);
+  assert.equal(govCalls.acquire, 1);
+  assert.equal(govCalls.attached, 1);
+  assert.equal(govCalls.detached, 1);
+  assert.equal(JSON.parse(readFileSync(env.ledgerPath, 'utf8')).playwright_attempts.length, 0);
+});

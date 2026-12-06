@@ -17,6 +17,7 @@ after(async () => {
 });
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import {
+  assertPageJobSuitability,
   attachSafeTrackerTrimming,
   autoReconcileUnconfirmedAttempt,
   getCachedIdentity,
@@ -414,4 +415,144 @@ test('attachSafeTrackerTrimming aborts tracker hosts while allowing portal hosts
   assert.equal(seenUrls.some(u => u.includes('challenges.cloudflare.com')), true);
 
   await detach1();
+});
+
+test('P0-6: autoReconcileUnconfirmedAttempt fail-closed guards (invalid URL, stateless ATS, auth gate, feed redirect, similar jobs)', async t => {
+  const env = makeFixtureEnv(t, {
+    playwright_batch: {
+      id: 'batch-p06-1',
+      limits: { hirist: 5, naukri: 5, greenhouse: 5 },
+      deferred: [],
+    },
+  });
+
+  const attachRoute = await startLoopbackFixture(t, url => {
+    if (url.pathname === '/acme/jobs/12345') {
+      return { body: '<h1>Backend Engineer</h1><button>Apply</button>' };
+    }
+    if (url.pathname === '/j/auth-gated-100201') {
+      return { body: '<h1>Sign in to continue</h1><input type="password" name="pwd" />' };
+    }
+    if (url.pathname === '/j/redirect-feed-100202') {
+      return { body: '<script>window.location.replace("/jobs");</script>' };
+    }
+    if (url.pathname === '/jobs') {
+      return { body: '<h1>All Jobs</h1><button>Apply</button>' };
+    }
+    if (url.pathname === '/j/similar-only-100203') {
+      return {
+        body: `<h1>Target Job</h1><p>Details loading...</p>
+          <section class="similar-jobs"><h2>Similar Jobs</h2><button>Apply</button></section>`,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await attachRoute(ctx, ['www.hirist.com', 'boards.greenhouse.io']);
+
+  // 1. Invalid URL rejected before navigation
+  let navigated = false;
+  const fakePage = {
+    goto: async () => { navigated = true; },
+  };
+  await assert.rejects(() => autoReconcileUnconfirmedAttempt({
+    context: ctx,
+    page: fakePage,
+    ledgerPath: env.ledgerPath,
+    attemptId: 'att-invalid',
+    site: 'hirist',
+    jobUrl: 'https://evil.example.invalid/not-a-job',
+  }));
+  assert.equal(navigated, false);
+
+  // 2. Stateless ATS refused for not_applied_observed
+  const aGh = claimPilotAttempt(env.ledgerPath, {
+    site: 'greenhouse', jobUrl: 'https://boards.greenhouse.io/acme/jobs/12345',
+    resumePath: env.resumePath, resumeSha256: env.resumeSha256, batchId: env.batchId,
+  });
+  updatePilotAttempt(env.ledgerPath, aGh.id, { status: 'unconfirmed', evidencePath: env.resumePath });
+  await assert.rejects(() => autoReconcileUnconfirmedAttempt({
+    context: ctx, ledgerPath: env.ledgerPath, attemptId: aGh.id, site: 'greenhouse',
+    jobUrl: 'https://boards.greenhouse.io/acme/jobs/12345',
+  }), /Stateless ATS attempts cannot be auto-reconciled as not_applied_observed/);
+
+  // 3. Active auth gate blocks reconciliation
+  const aAuth = claimPilotAttempt(env.ledgerPath, {
+    site: 'hirist', jobUrl: 'https://www.hirist.com/j/auth-gated-100201',
+    resumePath: env.resumePath, resumeSha256: env.resumeSha256, batchId: env.batchId,
+  });
+  updatePilotAttempt(env.ledgerPath, aAuth.id, { status: 'unconfirmed', evidencePath: env.resumePath });
+  await assert.rejects(() => autoReconcileUnconfirmedAttempt({
+    context: ctx, ledgerPath: env.ledgerPath, attemptId: aAuth.id, site: 'hirist',
+    jobUrl: 'https://www.hirist.com/j/auth-gated-100201',
+  }), /Reconciliation blocked by active auth or security gate/);
+
+  // 4. Feed redirect rejected before not_applied_observed
+  const aRedir = claimPilotAttempt(env.ledgerPath, {
+    site: 'hirist', jobUrl: 'https://www.hirist.com/j/redirect-feed-100202',
+    resumePath: env.resumePath, resumeSha256: env.resumeSha256, batchId: env.batchId,
+  });
+  updatePilotAttempt(env.ledgerPath, aRedir.id, { status: 'unconfirmed', evidencePath: env.resumePath });
+  await assert.rejects(() => autoReconcileUnconfirmedAttempt({
+    context: ctx, ledgerPath: env.ledgerPath, attemptId: aRedir.id, site: 'hirist',
+    jobUrl: 'https://www.hirist.com/j/redirect-feed-100202',
+  }), /redirected away from target job/i);
+
+  // 5. Apply button inside Similar Jobs section ignored
+  const aSim = claimPilotAttempt(env.ledgerPath, {
+    site: 'hirist', jobUrl: 'https://www.hirist.com/j/similar-only-100203',
+    resumePath: env.resumePath, resumeSha256: env.resumeSha256, batchId: env.batchId,
+  });
+  updatePilotAttempt(env.ledgerPath, aSim.id, { status: 'unconfirmed', evidencePath: env.resumePath });
+  await assert.rejects(() => autoReconcileUnconfirmedAttempt({
+    context: ctx, ledgerPath: env.ledgerPath, attemptId: aSim.id, site: 'hirist',
+    jobUrl: 'https://www.hirist.com/j/similar-only-100203',
+  }), /Reconciliation state ambiguous/);
+});
+
+test('P1-19: assertPageJobSuitability fails closed on evaluate error, guards null/empty notice_days, reads #candidate-opportunity-modal and full salary window', async t => {
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+
+  // 1. page.evaluate failure fails closed when job_filters are active
+  const brokenPage = {
+    evaluate: async () => { throw Error('Execution context was destroyed'); },
+  };
+  await assert.rejects(() => assertPageJobSuitability(brokenPage, {
+    site: 'naukri',
+    expectedTitle: 'Senior SDET',
+    ledger: { job_filters: { min_salary_lpa: 20 } },
+  }), /Job suitability inspection failed; failing closed/);
+
+  // 2. null/empty notice_days is NOT coerced to 0
+  await page.setContent(`<h1>Senior SDET</h1><p>Immediate joiner only. Compensation: 30 - 40 LPA.</p>`);
+  const resNullNotice = await assertPageJobSuitability(page, {
+    site: 'naukri',
+    expectedTitle: 'Senior SDET',
+    ledger: {
+      candidate_facts: { notice_days: null },
+      job_filters: { reject_immediate_joiner: true },
+    },
+  });
+  assert.equal(resNullNotice.allowed, true);
+
+  // 3. #candidate-opportunity-modal is used as root and salary past 1100 chars is still parsed
+  const longFiller = 'Responsibilities include building reliable test automation frameworks. '.repeat(25);
+  await page.setContent(`
+    <div id="background-noise"><h1>Wrong Title</h1><p>Salary: 50 LPA</p></div>
+    <div id="candidate-opportunity-modal" style="height:300px">
+      <h1>Staff QA Engineer</h1>
+      <p>${longFiller}</p>
+      <p>Compensation: 10 - 12 LPA</p>
+      <section><h2>Similar Jobs</h2><p>Salary: 45 LPA</p></section>
+    </div>
+  `);
+  await assert.rejects(() => assertPageJobSuitability(page, {
+    site: 'instahyre',
+    expectedTitle: 'Staff QA Engineer',
+    ledger: { job_filters: { min_salary_lpa: 25 } },
+  }), /Job skipped by suitability filter/);
 });

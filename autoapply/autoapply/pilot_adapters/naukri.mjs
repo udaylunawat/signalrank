@@ -174,6 +174,32 @@ function expandCityVariants(city) {
   return CITY_ALIASES[low] || [low];
 }
 
+const NON_CITY_PREPOSITION_TARGETS = new Set([
+  'relocate', 'relocating', 'relocation', 'work', 'working', 'join', 'joining',
+  'shift', 'move', 'moving', 'this', 'that', 'the', 'a', 'an', 'our', 'your',
+  'any', 'other', 'another', 'office', 'hybrid', 'onsite', 'remote', 'company',
+  'role', 'position', 'job', 'location', 'locations', 'city', 'cities',
+]);
+
+function mentionsUnlistedCity(q, allowedCities) {
+  const matches = [...q.matchAll(/\b(?:in|to|at|for)\s+([a-z]{3,})\b/gi)];
+  if (matches.length === 0) return false;
+  const cityCandidates = matches
+    .map(m => m[1].toLowerCase())
+    .filter(w => !NON_CITY_PREPOSITION_TARGETS.has(w));
+  if (cityCandidates.length === 0) return false;
+  return !allowedCities.some(city => new RegExp(`(?<![a-z])${escapeRegex(city)}(?![a-z])`, 'i').test(q));
+}
+
+function matchOptionByLabel(options, wanted) {
+  const wantedLow = normalize(wanted).toLowerCase();
+  if (!wantedLow) return null;
+  const exact = options.find(o => normalize(o.label).toLowerCase() === wantedLow);
+  if (exact) return exact;
+  const wordRe = new RegExp(`(?<![a-z0-9])${escapeRegex(wantedLow)}(?![a-z0-9])`, 'i');
+  return options.find(o => wordRe.test(normalize(o.label))) || null;
+}
+
 export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
   const q = normalize(questionText).toLowerCase();
   if (!optionLabels.length) return null;
@@ -187,7 +213,13 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
       normalizedOptions.some(o => /^no$/i.test(o))) {
     const yesOpt = normalizedOptions.find(o => /^yes$/i.test(o));
     if (/\brelocat(?:e|ion|ing)?\b/i.test(q) && facts.willing_to_relocate === 'Yes') {
-      return [yesOpt];
+      const allowed = Array.isArray(facts.relocation_cities) && facts.relocation_cities.length
+        ? facts.relocation_cities.flatMap(expandCityVariants)
+        : [];
+      if (allowed.length === 0 || !mentionsUnlistedCity(q, allowed)) {
+        return [yesOpt];
+      }
+      return null;
     }
     if (/\b(?:notice.*negotiable|negotiable.*notice|buyout|buy\s*out|early\s*joining)\b/i.test(q) && facts.notice_negotiable === 'Yes') {
       return [yesOpt];
@@ -195,11 +227,21 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
     if (/\b(?:ctc|salary|compensation).*negotiable|negotiable.*(?:ctc|salary|compensation)\b/i.test(q) && facts.ctc_negotiable === 'Yes') {
       return [yesOpt];
     }
-    if (/\bhybrid|work from office|shift|full[- ]?time|background\b/i.test(q) && facts.willing_to_relocate === 'Yes') {
-      return [yesOpt];
-    }
-    if (matchSkillYears(q, facts)) {
-      return [yesOpt];
+    const skillHit = matchSkillYears(q, facts);
+    if (skillHit) {
+      const years = Number(skillHit.years);
+      const asksExperience = /\b(?:experience|experienced|proficien(?:t|cy)|hands[- ]?on|worked\s+(?:on|with|in)|familiar|knowledge|skill(?:ed|s)?|expertise|know|using|used)\b/i.test(q);
+      if (Number.isFinite(years) && years > 0 && asksExperience) {
+        const gtMatch = /\b(?:more\s+than|over|above|>)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(q);
+        const minMatch = /\b(\d+(?:\.\d+)?)\s*\+?\s*(?:or\s+more\s+)?(?:years?|yrs?)\b/i.exec(q);
+        if (gtMatch) {
+          if (years > Number(gtMatch[1])) return [yesOpt];
+        } else if (minMatch) {
+          if (years >= Number(minMatch[1])) return [yesOpt];
+        } else {
+          return [yesOpt];
+        }
+      }
     }
     return null;
   }
@@ -229,7 +271,7 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
   }
 
   // Relocation / work location checkboxes or radios
-  if (/\b(?:relocat(?:e|ion|ing)?|locations?|cit(?:y|ies)|work from|preferred location)\b/i.test(q) &&
+  if (/\b(?:relocat(?:e|ion|ing)?|locations?|cit(?:y|ies)|work (?:from|in|at)|preferred location)\b/i.test(q) &&
       Array.isArray(facts.relocation_cities) && facts.relocation_cities.length) {
     const allowed = facts.relocation_cities.flatMap(expandCityVariants);
     const matched = normalizedOptions.filter(opt => {
@@ -243,11 +285,21 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
     });
     if (matched.length > 0) return matched;
     // Handle multi-variant Yes/No relocation prompts (e.g. "Yes, currently residing", "Yes, willing to relocate", "No")
-    const yesPref = normalizedOptions.find(o => /^yes\b/i.test(o));
-    if (yesPref && facts.willing_to_relocate === 'Yes') {
+    const isResidingOpt = o => /\b(?:currently\s+residing|already\s+residing|residing\s+in|currently\s+in|living\s+in)\b/i.test(o);
+    const yesOpts = normalizedOptions.filter(o => /^yes\b/i.test(o));
+    if (yesOpts.length > 0 && facts.willing_to_relocate === 'Yes') {
       const mentionsAllowedCity = allowed.some(city => new RegExp(`(?<![a-z])${escapeRegex(city)}(?![a-z])`, 'i').test(q));
-      if (mentionsAllowedCity || !/\bin\s+[a-z]+/i.test(q)) {
-        return [yesPref];
+      if (mentionsAllowedCity || !mentionsUnlistedCity(q, allowed)) {
+        const currentCityVariants = facts.city ? expandCityVariants(facts.city) : [];
+        const mentionsCurrentCity = currentCityVariants.some(city =>
+          new RegExp(`(?<![a-z])${escapeRegex(city)}(?![a-z])`, 'i').test(q),
+        );
+        if (mentionsCurrentCity) {
+          const residingOpt = yesOpts.find(isResidingOpt);
+          if (residingOpt) return [residingOpt];
+        }
+        const nonResidingYes = yesOpts.find(o => !isResidingOpt(o));
+        if (nonResidingYes) return [nonResidingYes];
       }
     }
   }
@@ -317,7 +369,10 @@ async function inspectDrawerControls(drawer) {
       id: el.id || null, label: labelFor(el), checked: Boolean(el.checked),
     })).filter(x => x.label);
     const radios = [...root.querySelectorAll('input[type="radio"], [role="radio"]')].filter(isControlVisible).map(el => ({
-      id: el.id || null, label: labelFor(el), checked: Boolean(el.checked || el.getAttribute('aria-checked') === 'true'),
+      id: el.id || null,
+      label: labelFor(el) || norm(el.innerText),
+      checked: Boolean(el.checked || el.getAttribute('aria-checked') === 'true'),
+      isRoleRadio: el.getAttribute('role') === 'radio' && el.tagName !== 'INPUT',
     })).filter(x => x.label);
     const chips = checkboxes.length === 0 && radios.length === 0
       ? [...root.querySelectorAll('[class*="chipInDrawer"], [class*="ssrc"] li, [class*="optionBtn"], button[class*="option"]')]
@@ -347,10 +402,13 @@ async function resolveWithOpenRouterIfConfigured(questionText, controlType, opti
         schemaFacts[k] = v.join(', ');
       }
     }
+    const mappedType = controlType === 'checkbox' ? 'checkbox'
+      : (controlType === 'radio' || controlType === 'chip') ? 'radio'
+        : 'text';
     const fakeField = {
       id: 'q0',
       label: questionText,
-      type: controlType === 'radio' ? 'radio' : 'text',
+      type: mappedType,
       options: options?.length ? options : undefined,
     };
     const ledgerPath = openRouterCfg?.ledgerPath;
@@ -431,7 +489,9 @@ async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, 
       .some(b => /^(?:already )?applied$/i.test(norm(b.innerText)) && b.getClientRects().length > 0)) {
       return true;
     }
-    const drawer = document.querySelector('[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]');
+    const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
+    const drawer = [...document.querySelectorAll('[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]')]
+      .find(isVisible);
     if (!drawer) return true;
     const drawerText = norm(drawer.innerText);
     if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(drawerText)) {
@@ -628,8 +688,7 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
 
     if (controlType === 'checkbox') {
       for (const wanted of selectedValues.values) {
-        const target = controls.checkboxes.find(c => c.label.toLowerCase() === wanted.toLowerCase()) ||
-          controls.checkboxes.find(c => c.label.toLowerCase().includes(wanted.toLowerCase()));
+        const target = matchOptionByLabel(controls.checkboxes, wanted);
         if (!target) {
           stepLog.note = 'checkbox_option_not_found';
           return 'unverified_questionnaire';
@@ -639,7 +698,7 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
           : drawer.getByLabel(target.label, { exact: false }).first();
         const labelLoc = target.id
           ? drawer.locator(`label[for="${target.id.replace(/"/g, '\\"')}"]`).first()
-          : drawer.locator('label').filter({ hasText: target.label }).first();
+          : drawer.locator('label').filter({ hasText: new RegExp(`^\\s*${escapeRegex(target.label)}\\s*$`, 'i') }).first();
         if (!await cb.isChecked().catch(() => false)) {
           if (await labelLoc.isVisible().catch(() => false)) {
             await labelLoc.click();
@@ -653,30 +712,39 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
       }
     } else if (controlType === 'radio') {
       const wanted = selectedValues.values[0];
-      const target = controls.radios.find(r => r.label.toLowerCase() === wanted.toLowerCase()) ||
-        controls.radios.find(r => r.label.toLowerCase().includes(wanted.toLowerCase()));
+      const target = matchOptionByLabel(controls.radios, wanted);
       if (!target) {
         stepLog.note = 'radio_option_not_found';
         return 'unverified_questionnaire';
       }
-      const rb = target.id
-        ? drawer.locator(`input[type="radio"][id="${target.id.replace(/"/g, '\\"')}"]`).first()
-        : drawer.getByLabel(target.label, { exact: false }).first();
-      const labelLoc = target.id
-        ? drawer.locator(`label[for="${target.id.replace(/"/g, '\\"')}"]`).first()
-        : drawer.locator('label').filter({ hasText: target.label }).first();
-      if (await labelLoc.isVisible().catch(() => false)) {
-        await labelLoc.click();
+      if (target.isRoleRadio) {
+        const roleRb = target.id
+          ? drawer.locator(`[role="radio"][id="${target.id.replace(/"/g, '\\"')}"]`).first()
+          : drawer.locator('[role="radio"]').filter({ hasText: new RegExp(`^\\s*${escapeRegex(target.label)}\\s*$`, 'i') }).first();
+        await roleRb.click();
       } else {
-        await rb.check({ force: true }).catch(() => labelLoc.click());
-      }
-      if (!await rb.isChecked().catch(() => false)) {
-        await rb.check({ force: true }).catch(() => null);
+        const rb = target.id
+          ? drawer.locator(`input[type="radio"][id="${target.id.replace(/"/g, '\\"')}"]`).first()
+          : drawer.getByLabel(target.label, { exact: false }).first();
+        const labelLoc = target.id
+          ? drawer.locator(`label[for="${target.id.replace(/"/g, '\\"')}"]`).first()
+          : drawer.locator('label').filter({ hasText: new RegExp(`^\\s*${escapeRegex(target.label)}\\s*$`, 'i') }).first();
+        if (await labelLoc.isVisible().catch(() => false)) {
+          await labelLoc.click();
+        } else {
+          await rb.check({ force: true }).catch(() => labelLoc.click());
+        }
+        if (!await rb.isChecked().catch(() => false)) {
+          await rb.check({ force: true }).catch(() => null);
+        }
       }
     } else if (controlType === 'chip') {
       const wanted = selectedValues.values[0];
-      const chip = drawer.locator('[class*="chipInDrawer"], [class*="ssrc"] li, [class*="optionBtn"], button[class*="option"]')
-        .filter({ hasText: new RegExp(escapeRegex(wanted), 'i') }).first();
+      const chipBase = drawer.locator('[class*="chipInDrawer"], [class*="ssrc"] li, [class*="optionBtn"], button[class*="option"]');
+      const exactChip = chipBase.filter({ hasText: new RegExp(`^\\s*${escapeRegex(wanted)}\\s*$`, 'i') }).first();
+      const chip = await exactChip.count() > 0
+        ? exactChip
+        : chipBase.filter({ hasText: new RegExp(`(?<![a-z0-9])${escapeRegex(wanted)}(?![a-z0-9])`, 'i') }).first();
       if (await chip.count() === 0) return 'unverified_questionnaire';
       await chip.click();
     } else if (controlType === 'text') {
@@ -982,17 +1050,32 @@ export async function run({
       const file = page.locator('#attachCV, input[type="file"][accept*=".pdf"]').first();
       await file.waitFor({ state: 'attached', timeout: 30000 });
       const fileName = basename(resume.path);
+      const isFirstPartyNaukriUrl = rawUrl => {
+        try {
+          const host = new URL(rawUrl).hostname.toLowerCase();
+          return host === 'naukri.com' || host.endsWith('.naukri.com');
+        } catch {
+          return false;
+        }
+      };
       const uploadResponse = page.waitForResponse(
-        r => /file|resume|upload|attach/i.test(r.url()) && ['POST', 'PUT'].includes(r.request().method()) && r.status() < 400,
+        r => isFirstPartyNaukriUrl(r.url()) &&
+          /file|resume|upload|attach/i.test(r.url()) &&
+          ['POST', 'PUT'].includes(r.request().method()) &&
+          r.status() >= 200 && r.status() < 300,
         { timeout: 20000 },
       ).catch(() => null);
       await file.setInputFiles({ name: fileName, mimeType: 'application/pdf', buffer: resume.buffer });
       const selected = await file.evaluate(input => [...input.files].map(item => ({ name: item.name, size: item.size })));
-      await Promise.race([
+      const uploadConfirmation = await Promise.race([
         page.getByText(/Resume has been successfully uploaded|uploaded successfully/i)
-          .waitFor({ state: 'visible', timeout: 30000 }),
-        uploadResponse.then(resp => resp ? true : new Promise(() => {})),
+          .waitFor({ state: 'visible', timeout: 30000 })
+          .then(() => 'visible_confirmation'),
+        uploadResponse.then(resp => (resp ? 'http_2xx_response' : new Promise(() => {}))),
       ]);
+      if (!uploadConfirmation) {
+        throw Error('Naukri resume upload was not confirmed');
+      }
       const cardVisible = await page.getByText(fileName, { exact: false }).first().isVisible().catch(() => false);
       const inputMatches = selected.length === 1 && selected[0].size === resume.buffer.length && selected[0].name === fileName;
       if (!inputMatches && !cardVisible) {
@@ -1067,7 +1150,8 @@ export async function run({
         if ([...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')].some(b => /^(?:already )?applied$/i.test(norm(b.innerText)))) {
           return 'applied_button';
         }
-        if (document.querySelector('[class*="chatbot_Drawer"],[class*="_chatBotContainer"],[class*="chatbot"],[class*="apply-dialog"],[role="dialog"] input,[role="dialog"] [role="radiogroup"]')) {
+        const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
+        if ([...document.querySelectorAll('[class*="chatbot_Drawer"],[class*="_chatBotContainer"],[class*="chatbot"],[class*="apply-dialog"],[role="dialog"] input,[role="dialog"] [role="radiogroup"]')].some(isVisible)) {
           return 'questionnaire_opened';
         }
         return false;

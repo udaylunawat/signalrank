@@ -5,12 +5,14 @@ import { pathToFileURL } from 'node:url';
 import {
   advancePilotBatch,
   isAttemptKeyBlocked,
+  markAttemptUnconfirmed,
   recordReconciliation,
 } from '../autoapply/pilot_guard.mjs';
 
 const USAGE = `Usage:
   pilot_ledger.mjs status [--ledger <path>]
   pilot_ledger.mjs advance-batch [--ledger <path>] --id <batchId> --limits <site=n,...> [--deferred <site,...>] --authorization "<reason>"
+  pilot_ledger.mjs mark-unconfirmed [--ledger <path>] --attempt-id <uuid> --evidence-path <file> [--note "<text>"]
   pilot_ledger.mjs reconcile [--ledger <path>] --attempt-id <uuid> --key <site:id> --status-observed <status> --evidence-path <file> [--note "<text>"]
 
 Environment:
@@ -167,6 +169,25 @@ export function runCli(argv, env = process.env) {
       authorization,
     });
     process.stdout.write(`${JSON.stringify(batch, null, 2)}\n`);
+    return 0;
+  }
+
+  if (command === 'mark-unconfirmed') {
+    const flags = parseFlags(rest, new Set([
+      'ledger', 'attempt-id', 'evidence-path', 'note',
+    ]));
+    if (flags.help) {
+      process.stdout.write(`${USAGE}\n`);
+      return 0;
+    }
+    const ledgerPath = resolveLedgerPath(flags, env);
+    const attemptId = requireFlag(flags, 'attempt-id');
+    const evidencePath = requireFlag(flags, 'evidence-path');
+    const attempt = markAttemptUnconfirmed(ledgerPath, attemptId, {
+      evidencePath,
+      note: flags.note,
+    });
+    process.stdout.write(`${JSON.stringify(attempt, null, 2)}\n`);
     return 0;
   }
 

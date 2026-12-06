@@ -220,20 +220,26 @@ test('attachResponseTelemetry passively records first-party and loopback respons
   assert.equal(gov.snapshot().naukri.consecutive429s, 1);
   assert.equal(gov.snapshot().naukri.lastHttpStatus, 429);
 
-  // Loopback host should also be recorded
+  // Loopback host should also be recorded, but passive 200 must NOT reset consecutive429s
   emitter.emit('response', {
     url: () => 'http://127.0.0.1:4123/apply',
     status: () => 200,
     headers: () => ({}),
+    request: () => ({ resourceType: () => 'fetch' }),
   });
-  assert.equal(gov.snapshot().naukri.consecutive429s, 0);
+  assert.equal(gov.snapshot().naukri.consecutive429s, 1);
   assert.equal(gov.snapshot().naukri.lastHttpStatus, 200);
+
+  // Explicit recordSuccess resets consecutive429s
+  gov.recordSuccess('naukri');
+  assert.equal(gov.snapshot().naukri.consecutive429s, 0);
 
   unsubscribe();
   emitter.emit('response', {
     url: () => 'https://www.naukri.com/jobapi/v3/search',
     status: () => 429,
     headers: () => ({}),
+    request: () => ({ resourceType: () => 'xhr' }),
   });
   assert.equal(gov.snapshot().naukri.consecutive429s, 0);
 });
@@ -271,4 +277,120 @@ test('waitIfCoolingDown skips inter-job jitter/budget when healthy, waits on 429
   // If portal is paused, waitIfCoolingDown must fail closed immediately
   gov.pausePortal('hirist', 'manual_stop');
   await assert.rejects(() => gov.waitIfCoolingDown('hirist'), /paused/);
+});
+
+test('P1-3: interleaved 429 + static asset 200s/403s do not reset backoff or trip circuit, and cross-portal hosts are ignored', () => {
+  const clock = makeClock();
+  const gov = new PortalRateGovernor({ profile: 'balanced', now: clock.now, sleep: clock.sleep });
+  const emitter = new EventEmitter();
+
+  const unsubscribe = gov.attachResponseTelemetry(emitter, 'greenhouse');
+
+  // Cross-portal host (naukri.com on greenhouse listener) must be ignored
+  emitter.emit('response', {
+    url: () => 'https://www.naukri.com/jobapi/v3/search',
+    status: () => 429,
+    headers: () => ({ 'retry-after': '10' }),
+    request: () => ({ resourceType: () => 'xhr' }),
+  });
+  assert.equal(gov.snapshot().greenhouse.consecutive429s, 0);
+  assert.equal(gov.snapshot().greenhouse.state, 'closed');
+
+  // Static asset 403s must be ignored and never trip open_rate_limit
+  for (const rt of ['image', 'script', 'stylesheet', 'font', 'media', 'other']) {
+    emitter.emit('response', {
+      url: () => `https://boards.greenhouse.io/assets/file.${rt}`,
+      status: () => 403,
+      headers: () => ({}),
+      request: () => ({ resourceType: () => rt }),
+    });
+  }
+  assert.equal(gov.snapshot().greenhouse.consecutive429s, 0);
+  assert.equal(gov.snapshot().greenhouse.state, 'closed');
+
+  // Real API 429 enters backing_off
+  emitter.emit('response', {
+    url: () => 'https://boards.greenhouse.io/api/v1/apply',
+    status: () => 429,
+    headers: () => ({ 'retry-after': '5' }),
+    request: () => ({ resourceType: () => 'fetch' }),
+  });
+  const afterFirst429 = gov.snapshot().greenhouse;
+  assert.equal(afterFirst429.state, 'backing_off');
+  assert.equal(afterFirst429.consecutive429s, 1);
+  const gapAfter429 = afterFirst429.currentGapMs;
+
+  // Interleaved static image/script 200s must NOT reset consecutive429s or decay backoff
+  emitter.emit('response', {
+    url: () => 'https://boards.greenhouse.io/assets/logo.png',
+    status: () => 200,
+    headers: () => ({}),
+    request: () => ({ resourceType: () => 'image' }),
+  });
+  emitter.emit('response', {
+    url: () => 'https://boards.greenhouse.io/assets/app.js',
+    status: () => 200,
+    headers: () => ({}),
+    request: () => ({ resourceType: () => 'script' }),
+  });
+  assert.equal(gov.snapshot().greenhouse.consecutive429s, 1);
+  assert.equal(gov.snapshot().greenhouse.currentGapMs, gapAfter429);
+
+  // Even a passive document/xhr 200 must NOT reset consecutive429s
+  emitter.emit('response', {
+    url: () => 'https://boards.greenhouse.io/embed/job_app',
+    status: () => 200,
+    headers: () => ({}),
+    request: () => ({ resourceType: () => 'document' }),
+  });
+  assert.equal(gov.snapshot().greenhouse.consecutive429s, 1);
+  assert.equal(gov.snapshot().greenhouse.currentGapMs, gapAfter429);
+
+  // Second 429 escalates to open_rate_limit
+  emitter.emit('response', {
+    url: () => 'https://boards.greenhouse.io/api/v1/apply',
+    status: () => 429,
+    headers: () => ({}),
+    request: () => ({ resourceType: () => 'xhr' }),
+  });
+  assert.equal(gov.snapshot().greenhouse.consecutive429s, 2);
+  assert.equal(gov.snapshot().greenhouse.state, 'open_rate_limit');
+
+  unsubscribe();
+});
+
+test('P2 #16: rejects maxPerMinute <= 0, clears expired backing_off in waitIfCoolingDown, and cleans up abort timer', async () => {
+  // Reject maxPerMinute <= 0 globally and per-site
+  assert.throws(
+    () => new PortalRateGovernor({ overrides: { maxPerMinute: 0 } }),
+    /maxPerMinute must be > 0/,
+  );
+  assert.throws(
+    () => new PortalRateGovernor({ overrides: { maxPerMinute: -5 } }),
+    /maxPerMinute must be > 0/,
+  );
+  assert.throws(
+    () => new PortalRateGovernor({ overrides: { naukri: { maxPerMinute: 0 } } }),
+    /maxPerMinute must be > 0/,
+  );
+
+  // Clear expired backing_off cleanly in waitIfCoolingDown without sleeping
+  const clock = makeClock();
+  const gov = new PortalRateGovernor({ profile: 'balanced', now: clock.now, sleep: clock.sleep });
+  gov.recordResponse('lever', { status: 429, retryAfterHeader: '3' });
+  assert.equal(gov.snapshot().lever.state, 'backing_off');
+  clock.advance(5000); // cooldown already expired before waitIfCoolingDown
+  await gov.waitIfCoolingDown('lever');
+  assert.equal(clock.sleeps.length, 0);
+  assert.equal(gov.snapshot().lever.state, 'closed');
+
+  // Default setTimeout sleep clears timer and rejects promptly on abort
+  const realGov = new PortalRateGovernor({ profile: 'balanced' });
+  realGov.recordResponse('ashby', { status: 429, retryAfterHeader: '60' });
+  const ac = new AbortController();
+  const start = Date.now();
+  const waitPromise = realGov.waitIfCoolingDown('ashby', { signal: ac.signal });
+  setTimeout(() => ac.abort(), 20);
+  await assert.rejects(() => waitPromise, /aborted/);
+  assert.ok(Date.now() - start < 1000);
 });

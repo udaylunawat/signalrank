@@ -1,12 +1,22 @@
-import { defaultConfirmSubmission, runTier1AtsApplication } from './_ats_engine.mjs';
+import {
+  defaultConfirmSubmission,
+  resolveFirstMatchingLocator,
+  runTier1AtsApplication,
+} from './_ats_engine.mjs';
 
 export async function run(params) {
   return runTier1AtsApplication({
     ...params,
     site: 'ashby',
     hooks: {
-      formSelector: '.ashby-application-form-container, form[class*="ashby"], form',
-      resumeSelector: 'input[name="_systemfield_resume"], input[type="file"][id*="resume" i], input[type="file"]',
+      formSelector: ['.ashby-application-form-container', 'form[class*="ashby"]', 'form'],
+      resumeSelector: [
+        '.ashby-application-form-container input[type="file"][name="_systemfield_resume"]',
+        'input[type="file"][name="_systemfield_resume"]',
+        'input[type="file"][id*="resume" i]',
+        '.ashby-application-form-container input[type="file"]',
+        'input[type="file"]',
+      ],
       uploadBeforeFill: false,
       async prepareForm(page) {
         const hasForm = await page.locator(
@@ -25,13 +35,20 @@ export async function run(params) {
         }
       },
       submitLocator(page) {
-        return page.locator(
-          'button.ashby-application-form-submit-button, button[type="submit"]:has-text("Submit"), button[type="submit"]',
-        ).first();
+        return resolveFirstMatchingLocator(
+          page,
+          [
+            'button.ashby-application-form-submit-button',
+            '.ashby-application-form-container button[type="submit"]',
+            'button[type="submit"]:has-text("Submit")',
+            'button[type="submit"]',
+          ],
+          { visible: true },
+        );
       },
       async confirmSubmission(page, ctx) {
         const base = await defaultConfirmSubmission(page, ctx);
-        if (base.confirmed) return base;
+        if (base.confirmed || base.rejected_reason) return base;
         const confirmed = await page.locator('[data-testid="application-confirmation"], .ashby-application-form-success')
           .first().isVisible().catch(() => false);
         return { ...base, confirmed: base.confirmed || confirmed };

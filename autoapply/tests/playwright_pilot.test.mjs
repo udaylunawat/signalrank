@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -10,8 +10,12 @@ import {
   createHandoverRequester,
   createStageCapture,
   parsePilotArgs,
+  redactErrorText,
+  redactForStdout,
+  resolveEffectivePaceProfile,
   resolveHandoverAnswer,
   shouldTakeScreenshot,
+  validatePilotCommand,
 } from '../scripts/playwright_pilot.mjs';
 import { buildCompatArgv } from '../scripts/nikita_playwright_pilot.mjs';
 
@@ -263,4 +267,162 @@ test('createHandoverRequester + resolveHandoverAnswer support concurrent Map<tok
   assert.equal(resolveHandoverAnswer(handoverResolvers, { op: 'answer', value: '25 LPA' }), true);
   assert.deepEqual(await p1, { op: 'answer', value: '25 LPA' });
   assert.equal(handoverResolvers.size, 0);
+});
+
+test('validatePilotCommand rejects ATS/HiringCafe sites when enableAts is false and validates portal URLs', () => {
+  const allowed = new Set(['www.hirist.com', 'boards.greenhouse.io']);
+  const isAllowedPortal = (url) => {
+    try {
+      const u = new URL(url);
+      return u.protocol === 'https:' && allowed.has(u.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  };
+
+  for (const site of ['hiringcafe', 'greenhouse', 'lever', 'ashby', 'workday']) {
+    assert.throws(
+      () => validatePilotCommand({ op: 'run', site }, { enableAts: false, isAllowedPortal }),
+      /ATS \/ HiringCafe operations require --enable-ats/
+    );
+    assert.throws(
+      () => validatePilotCommand({ op: 'discover', site }, { enableAts: false, isAllowedPortal }),
+      /ATS \/ HiringCafe operations require --enable-ats/
+    );
+    assert.throws(
+      () => validatePilotCommand({ op: 'autonomous', sites: ['hirist', site] }, { enableAts: false, isAllowedPortal }),
+      /ATS \/ HiringCafe operations require --enable-ats/
+    );
+  }
+
+  // Allowed when enableAts is true and host is allowed.
+  assert.doesNotThrow(() => validatePilotCommand(
+    { op: 'run', site: 'greenhouse', searchUrl: 'https://BOARDS.GREENHOUSE.IO/acme' },
+    { enableAts: true, isAllowedPortal }
+  ));
+
+  // Reject disallowed URLs in discover, autonomous.searchUrls, and reconcile_auto.jobUrl.
+  assert.throws(
+    () => validatePilotCommand({ op: 'discover', site: 'hirist', searchUrl: 'https://evil.example/jobs' }, { enableAts: false, isAllowedPortal }),
+    /URL not in allowed portals/
+  );
+  assert.throws(
+    () => validatePilotCommand(
+      { op: 'autonomous', sites: ['hirist'], searchUrls: { hirist: 'https://evil.example/search' } },
+      { enableAts: false, isAllowedPortal }
+    ),
+    /URL not in allowed portals/
+  );
+  assert.throws(
+    () => validatePilotCommand(
+      { op: 'reconcile_auto', site: 'hirist', jobUrl: 'https://evil.example/job/1' },
+      { enableAts: false, isAllowedPortal }
+    ),
+    /URL not in allowed portals/
+  );
+});
+
+test('createStageCapture in full mode writes 0o600 PNGs via buffer and strips query/fragment from metadata.url', async (t) => {
+  const capturesDir = mkdtempSync(join(tmpdir(), 'pilot-cap-full-'));
+  t.after(() => rmSync(capturesDir, { recursive: true, force: true }));
+
+  const screenshotCalls = [];
+  const fakePage = {
+    url: () => 'https://www.hirist.com/j/sdet-12345?token=secret123&email=test@example.com#section',
+    isClosed: () => false,
+    locator: () => ({ count: async () => 0 }),
+    content: async () => '<html><body><h1>SDET</h1></body></html>',
+    screenshot: async (opts) => {
+      screenshotCalls.push(opts);
+      return Buffer.from('fake-full-png');
+    },
+  };
+
+  const fullCapture = createStageCapture({
+    capturesDir,
+    isAllowedPortal: () => true,
+    captureMode: 'full',
+    extractFormFn: async () => ({ fields: [] }),
+  });
+
+  const result = await fullCapture(fakePage, 'job-preflight');
+  await fullCapture.flush();
+
+  assert.equal(result.url, 'https://www.hirist.com/j/sdet-12345');
+  assert.equal(result.screenshot_taken, true);
+  assert.equal(screenshotCalls.length, 1);
+  assert.equal(screenshotCalls[0].fullPage, true);
+  assert.equal('path' in screenshotCalls[0], false);
+
+  const files = readdirSync(capturesDir);
+  const pngFile = files.find((f) => f.endsWith('.png'));
+  const jsonFile = files.find((f) => f.endsWith('.json'));
+  assert.ok(pngFile);
+  assert.ok(jsonFile);
+
+  const mode = statSync(join(capturesDir, pngFile)).mode & 0o777;
+  assert.equal(mode, 0o600);
+
+  const metadata = JSON.parse(readFileSync(join(capturesDir, jsonFile), 'utf8'));
+  assert.equal(metadata.url, 'https://www.hirist.com/j/sdet-12345');
+});
+
+test('redactForStdout redacts value_preview in filledFields/filled_fields and redactErrorText strips PII/queries', () => {
+  const redacted = redactForStdout({
+    status: 'handover_required',
+    filledFields: [{ label: 'Email', value_preview: 'alice@example.com' }],
+    nested: { filled_fields: [{ label: 'Phone', value_preview: '+91 9876543210' }] },
+  });
+  assert.equal(redacted.filledFields[0].value_preview, '[redacted]');
+  assert.equal(redacted.nested.filled_fields[0].value_preview, '[redacted]');
+
+  const safeErr = redactErrorText(
+    'Failed at https://www.hirist.com/apply?token=supersecret for alice@example.com phone +91 98765 43210 (port 9222)'
+  );
+  assert.doesNotMatch(safeErr, /supersecret/);
+  assert.doesNotMatch(safeErr, /alice@example\.com/);
+  assert.doesNotMatch(safeErr, /98765/);
+  assert.match(safeErr, /\[redacted-query\]/);
+  assert.match(safeErr, /\[redacted-email\]/);
+  assert.match(safeErr, /\[redacted-phone\]/);
+  assert.match(safeErr, /9222/);
+});
+
+test('parsePilotArgs tracks paceProfileExplicit and resolveEffectivePaceProfile honors ledger.rate_profile', () => {
+  const implicit = parsePilotArgs(['--pilot-dir', 'private/p1', '--attach-existing'], {});
+  assert.equal(implicit.paceProfile, 'balanced');
+  assert.equal(implicit.paceProfileExplicit, false);
+  assert.equal(
+    resolveEffectivePaceProfile({
+      paceProfile: implicit.paceProfile,
+      paceProfileExplicit: implicit.paceProfileExplicit,
+      ledgerRateProfile: 'conservative',
+    }),
+    'conservative'
+  );
+
+  const explicitCli = parsePilotArgs(['--pilot-dir', 'private/p1', '--attach-existing', '--pace-profile', 'fast_test'], {});
+  assert.equal(explicitCli.paceProfile, 'fast_test');
+  assert.equal(explicitCli.paceProfileExplicit, true);
+  assert.equal(
+    resolveEffectivePaceProfile({
+      paceProfile: explicitCli.paceProfile,
+      paceProfileExplicit: explicitCli.paceProfileExplicit,
+      ledgerRateProfile: 'conservative',
+    }),
+    'fast_test'
+  );
+
+  const explicitEnv = parsePilotArgs(['--pilot-dir', 'private/p1', '--attach-existing'], {
+    AUTOAPPLY_PACE_PROFILE: 'balanced',
+  });
+  assert.equal(explicitEnv.paceProfileExplicit, true);
+  assert.equal(
+    resolveEffectivePaceProfile({
+      paceProfile: explicitEnv.paceProfile,
+      paceProfileExplicit: explicitEnv.paceProfileExplicit,
+      ledgerRateProfile: 'conservative',
+    }),
+    'balanced'
+  );
 });

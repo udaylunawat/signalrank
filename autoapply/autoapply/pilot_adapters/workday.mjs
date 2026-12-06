@@ -17,7 +17,9 @@ import {
   extractAtsFormFields,
   isEeoField,
   isEssayOrCoverLetterField,
+  isExplicitDraftApproval,
   isLegalConsentField,
+  matchBestOption,
   resolveAtsDeterministicField,
 } from './_ats_engine.mjs';
 import {
@@ -34,12 +36,7 @@ const DECLINE_OPTION_RE = /\b(?:decline|prefer\s+not|do\s+not\s+wish|don'?t\s+wi
 const SENSITIVE_FIELD_RE = /\b(?:password|ssn|social\s+security|aadhaar|aadhar|pan\s+number|passport|bank\s+account|credit\s+card|phone|mobile)\b/i;
 
 function matchOption(options, raw) {
-  if (!Array.isArray(options) || options.length === 0) return null;
-  const low = normalize(raw).toLowerCase();
-  if (!low) return null;
-  return options.find(o => normalize(o).toLowerCase() === low)
-    || options.find(o => normalize(o).toLowerCase().includes(low) || low.includes(normalize(o).toLowerCase()))
-    || null;
+  return matchBestOption(options, raw);
 }
 
 function resolveWorkdaySpecificFact(field, atsFacts) {
@@ -165,10 +162,13 @@ export async function run({
   const page = existingPage ?? await context.newPage();
   page.setDefaultTimeout(20000);
   const detachTracker = command.trimTrackers === true ? await attachSafeTrackerTrimming(page) : null;
+  const detachTelemetry = typeof rateGovernor?.attachResponseTelemetry === 'function'
+    ? rateGovernor.attachResponseTelemetry(page, site)
+    : null;
 
   try {
-    if (typeof rateGovernor?.beforeRequest === 'function') {
-      await rateGovernor.beforeRequest(site);
+    if (typeof rateGovernor?.acquire === 'function') {
+      await rateGovernor.acquire(site);
     }
 
     await page.goto(command.jobUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -283,13 +283,7 @@ export async function run({
           continue;
         }
         if (isLegalConsentField(field.label)) {
-          const saved = findSavedFormAnswer(ledger.saved_form_answers, field.label, {
-            site, controlType: 'checkbox', optionLabels: field.options,
-          });
-          if (saved) {
-            recordSavedFormAnswerUse(ledgerPath, saved.id, { alias: field.label });
-            pending.set(field.fieldId, { value: saved.values[0], source: 'saved_qa:consent' });
-          } else if (field.required) {
+          if (field.required) {
             pending.set(field.fieldId, { needsHandover: true, reason: 'required_legal_consent' });
           } else {
             skippedOptional.push({ step, label: field.label, reason: 'optional_consent_untouched' });
@@ -390,6 +384,13 @@ export async function run({
           if (typeof requestHandover !== 'function') {
             throw Error(`Required Workday field could not be resolved: ${field.label}`);
           }
+          const handoverControlType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type)
+            ? 'radio'
+            : (field.type === 'checkbox' ? 'checkbox' : 'text');
+          const allowAutoSave = !isEeoField(field.label) &&
+            !isLegalConsentField(field.label) &&
+            !isEssayOrCoverLetterField(field) &&
+            !SENSITIVE_FIELD_RE.test(field.label);
           const reply = await requestHandover({
             kind: 'form_question',
             site,
@@ -397,8 +398,9 @@ export async function run({
             jobUrl: command.jobUrl,
             observedUrl: page.url(),
             questionText: field.label,
-            controlType: ['select', 'combobox', 'radio'].includes(field.type) ? 'radio' : field.type,
+            controlType: handoverControlType,
             options: field.options,
+            saveAnswer: allowAutoSave,
             reason: res?.reason || 'unknown_required_workday_field',
           });
           if (reply?.abort) throw Error(`Workday aborted during field handover: ${reply?.reason || 'user_aborted'}`);
@@ -406,12 +408,12 @@ export async function run({
             ? reply.values[0]
             : (reply?.value ?? reply?.answer ?? '');
           if (!normalize(provided)) throw Error(`No value provided for required Workday field: ${field.label}`);
-          if (reply?.saveAnswer !== false && !SENSITIVE_FIELD_RE.test(field.label)) {
+          if (allowAutoSave && reply?.saveAnswer !== false && reply?.saveToBank !== false) {
             upsertSavedFormAnswer(ledgerPath, {
               question: field.label,
               answer: normalize(provided),
               site,
-              controlType: ['select', 'combobox', 'radio'].includes(field.type) ? 'radio' : 'text',
+              controlType: handoverControlType,
               source: reply?.source || 'handover',
             });
           }
@@ -453,7 +455,7 @@ export async function run({
             skippedOptional,
             instructions: 'Inspect the filled Workday application in Chrome, then click Approve & Submit or Abort.',
           });
-          if (review?.abort === true || review?.action === 'abort' || review?.action === 'reject') {
+          if (!isExplicitDraftApproval(review)) {
             return {
               status: 'draft_aborted',
               site,
@@ -469,68 +471,110 @@ export async function run({
           }
         }
 
+        if (await submitBtn.isDisabled().catch(() => false)) {
+          throw Error('Workday submit button is disabled before claim');
+        }
+
         const attempt = claimPilotAttempt(ledgerPath, {
           site,
           jobUrl: command.jobUrl,
+          sourceKey: command.sourceKey ?? command.source_key ?? undefined,
           resumePath: resume.path,
           resumeSha256: resume.sha256,
           batchId: command.batchId,
         });
 
         let submitHttpStatus = null;
-        const onRes = r => {
-          if (r.request().method() === 'POST' && r.status() >= 200 && r.status() < 400) submitHttpStatus = r.status();
-        };
-        page.on('response', onRes);
+        let submitRetryAfter = null;
         try {
-          await submitBtn.click();
-          await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
-          await page.waitForTimeout(350);
-        } finally {
-          page.off('response', onRes);
+          const onRes = r => {
+            if (r.request().method() === 'POST') {
+              submitHttpStatus = r.status();
+              const hdrs = typeof r.headers === 'function' ? r.headers() : r.headers;
+              submitRetryAfter = hdrs?.['retry-after'] ?? hdrs?.['Retry-After'] ?? null;
+            }
+          };
+          page.on('response', onRes);
+          try {
+            await submitBtn.click();
+            await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
+            await page.waitForTimeout(350);
+          } finally {
+            page.off('response', onRes);
+          }
+
+          const baseConf = await defaultConfirmSubmission(page, { submitHttpStatus });
+          const wdPopup = !baseConf.rejected_reason && await page.locator('[data-automation-id="congratulationsPopup"], [data-automation-id="applicationSubmitted"]')
+            .first().isVisible().catch(() => false);
+          const confirmation = { ...baseConf, confirmed: Boolean(baseConf.confirmed || wdPopup) };
+          const finalStatus = confirmation.confirmed ? 'submitted' : 'unconfirmed';
+
+          const evidencePath = writeAdapterEvidence(ledgerPath, site, attempt, {
+            site,
+            attempt_id: attempt.id,
+            key: job.key,
+            job_url: job.url,
+            observed_url: page.url(),
+            expected_title: command.expectedTitle,
+            ats_mode: atsMode,
+            status: finalStatus,
+            steps_completed: step,
+            resume_upload: resumeUpload,
+            shared_profile_asset: false,
+            filled_fields: filledSummary,
+            skipped_optional: skippedOptional,
+            confirmation,
+            recorded_at: new Date().toISOString(),
+          });
+          updatePilotAttempt(ledgerPath, attempt.id, { status: finalStatus, evidencePath });
+          if (submitHttpStatus !== null && typeof rateGovernor?.recordResponse === 'function') {
+            rateGovernor.recordResponse(site, {
+              status: submitHttpStatus,
+              ...(submitRetryAfter != null ? { retryAfterHeader: submitRetryAfter } : {}),
+            });
+          }
+
+          return {
+            status: finalStatus,
+            site,
+            key: job.key,
+            attemptId: attempt.id,
+            evidencePath,
+            ats_mode: atsMode,
+            steps_completed: step,
+            resume_upload: resumeUpload,
+            filled_fields: filledSummary,
+            skipped_optional: skippedOptional,
+            confirmation,
+          };
+        } catch (postClaimErr) {
+          const evidencePath = writeAdapterEvidence(ledgerPath, site, attempt, {
+            site,
+            attempt_id: attempt.id,
+            key: job.key,
+            job_url: job.url,
+            observed_url: page.url(),
+            expected_title: command.expectedTitle,
+            ats_mode: atsMode,
+            status: 'unconfirmed',
+            error: postClaimErr?.message || String(postClaimErr),
+            http_status: submitHttpStatus,
+            steps_completed: step,
+            resume_upload: resumeUpload,
+            shared_profile_asset: false,
+            filled_fields: filledSummary,
+            skipped_optional: skippedOptional,
+            recorded_at: new Date().toISOString(),
+          });
+          updatePilotAttempt(ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });
+          if (submitHttpStatus !== null && typeof rateGovernor?.recordResponse === 'function') {
+            rateGovernor.recordResponse(site, {
+              status: submitHttpStatus,
+              ...(submitRetryAfter != null ? { retryAfterHeader: submitRetryAfter } : {}),
+            });
+          }
+          throw postClaimErr;
         }
-
-        const baseConf = await defaultConfirmSubmission(page, { submitHttpStatus });
-        const wdPopup = await page.locator('[data-automation-id="congratulationsPopup"], [data-automation-id="applicationSubmitted"]')
-          .first().isVisible().catch(() => false);
-        const confirmation = { ...baseConf, confirmed: Boolean(baseConf.confirmed || wdPopup) };
-        const finalStatus = confirmation.confirmed ? 'submitted' : 'unconfirmed';
-
-        const evidencePath = writeAdapterEvidence(ledgerPath, site, attempt, {
-          site,
-          attempt_id: attempt.id,
-          key: job.key,
-          job_url: job.url,
-          observed_url: page.url(),
-          expected_title: command.expectedTitle,
-          ats_mode: atsMode,
-          status: finalStatus,
-          steps_completed: step,
-          resume_upload: resumeUpload,
-          shared_profile_asset: false,
-          filled_fields: filledSummary,
-          skipped_optional: skippedOptional,
-          confirmation,
-          recorded_at: new Date().toISOString(),
-        });
-        updatePilotAttempt(ledgerPath, attempt.id, { status: finalStatus, evidencePath });
-        if (typeof rateGovernor?.recordResponse === 'function') {
-          rateGovernor.recordResponse(site, { status: submitHttpStatus ?? 200 });
-        }
-
-        return {
-          status: finalStatus,
-          site,
-          key: job.key,
-          attemptId: attempt.id,
-          evidencePath,
-          ats_mode: atsMode,
-          steps_completed: step,
-          resume_upload: resumeUpload,
-          filled_fields: filledSummary,
-          skipped_optional: skippedOptional,
-          confirmation,
-        };
       }
 
       if (await nextBtn.isVisible().catch(() => false)) {
@@ -544,6 +588,7 @@ export async function run({
 
     throw Error(`Workday wizard exceeded ${maxSteps} steps without reaching Submit`);
   } finally {
+    if (typeof detachTelemetry === 'function') detachTelemetry();
     if (detachTracker) await detachTracker();
     if (ownsPage) await page.close().catch(() => null);
   }

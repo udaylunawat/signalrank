@@ -565,3 +565,182 @@ test('runAutonomousBatch runs 3 portals in parallel so 1 portal handover does no
   assert.equal(result.portal_statuses.hirist.blocked, 1);
   assert.ok(timeline.includes('handover_start:hirist'));
 });
+
+test('runAutonomousBatch skips discovery with 0 navigations when portal is pre-paused in rateGovernor', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-paused-skip-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    sites: {},
+  }, null, 2));
+
+  let gotoCount = 0;
+  const fakeContext = {
+    newPage: async () => ({
+      setDefaultTimeout: () => {},
+      goto: async () => { gotoCount += 1; },
+      close: async () => {},
+    }),
+  };
+
+  const pausedGovernor = {
+    isPaused: site => site === 'hirist' || site === 'hiringcafe',
+    snapshot: () => ({
+      hirist: { state: 'paused', lastReason: 'http_429_cooldown' },
+      hiringcafe: { state: 'paused', lastReason: 'captcha_cooldown' },
+    }),
+  };
+
+  const result = await runAutonomousBatch({
+    context: fakeContext,
+    ledgerPath,
+    capture: noopCapture,
+    rateGovernor: pausedGovernor,
+    command: {
+      sites: ['hiringcafe', 'hirist'],
+      execute: false,
+      limit: 2,
+    },
+  });
+
+  assert.equal(gotoCount, 0);
+  assert.equal(result.portal_statuses.hiringcafe.status, 'paused');
+  assert.equal(result.portal_statuses.hiringcafe.paused, true);
+  assert.equal(result.portal_statuses.hiringcafe.pause_reason, 'captcha_cooldown');
+  assert.equal(result.portal_statuses.hirist.status, 'paused');
+  assert.equal(result.portal_statuses.hirist.paused, true);
+  assert.equal(result.portal_statuses.hirist.pause_reason, 'http_429_cooldown');
+  assert.equal(result.jobs_discovered, 0);
+});
+
+test('runAutonomousBatch surfaces lane discovery/setup failure in portal_statuses without aborting sibling portals', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-lane-failure-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    sites: {},
+  }, null, 2));
+
+  const routePortal = await startLoopbackMultiPortal(t, url => {
+    if (url.hostname.includes('cutshort.io') && url.pathname === '/profile/all-jobs') {
+      return { body: '<article class="job-card"><h3>SDET GenAI</h3><a href="https://cutshort.io/job/SDET-GenAI-abc12345">View</a></article>' };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await routePortal(ctx);
+
+  const originalNewPage = ctx.newPage.bind(ctx);
+  let pageIdx = 0;
+  const wrappedContext = {
+    newPage: async () => {
+      pageIdx += 1;
+      // Fail the first lane (hirist) during page creation/setup; allow cutshort to succeed
+      if (pageIdx === 1) throw new Error('Simulated hirist discovery setup crash');
+      return originalNewPage();
+    },
+  };
+
+  const result = await runAutonomousBatch({
+    context: wrappedContext,
+    ledgerPath,
+    capture: noopCapture,
+    command: {
+      sites: ['hirist', 'cutshort'],
+      execute: false,
+      parallelPortals: true,
+      limit: 2,
+    },
+  });
+
+  assert.equal(result.portal_statuses.hirist.status, 'blocked');
+  assert.match(result.portal_statuses.hirist.error_message, /Simulated hirist discovery setup crash/);
+  assert.equal(result.portal_statuses.hirist.blocked, 1);
+  assert.ok(result.jobs_blocked >= 1);
+  assert.ok(result.portal_statuses.cutshort, 'Sibling portal cutshort should still run and report status');
+});
+
+test('runAutonomousBatch accounts for draft_aborted and unconfirmed outcomes in summary and portal_statuses', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-outcome-accounting-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  const resumePath = join(dir, 'resume.pdf');
+  const bytes = Buffer.from('%PDF-1.4\nsynthetic draft_aborted resume\n');
+  writeFileSync(resumePath, bytes);
+  const resumeSha256 = createHash('sha256').update(bytes).digest('hex');
+
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    candidate_facts: {
+      first_name: 'Asha',
+      last_name: 'Test',
+      email: 'asha.test@example.invalid',
+      phone: '+91-9876543210',
+    },
+    sites: {},
+    playwright_batch: {
+      id: 'batch-draft-aborted',
+      limits: { greenhouse: 1 },
+    },
+  }, null, 2));
+
+  const routePortal = await startLoopbackMultiPortal(t, url => {
+    if (url.hostname.includes('greenhouse.io')) {
+      return {
+        body: `
+          <h1>Staff SDET</h1>
+          <form>
+            <input name="first_name" type="text" required />
+            <input name="last_name" type="text" required />
+            <input name="email" type="email" required />
+            <input type="file" name="resume" accept=".pdf" />
+            <button type="submit">Submit Application</button>
+          </form>
+        `,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await routePortal(ctx);
+
+  const result = await runAutonomousBatch({
+    context: ctx,
+    ledgerPath,
+    capture: noopCapture,
+    requestHandover: async () => ({ op: 'answer', abort: true, reason: 'user_cancelled_draft' }),
+    command: {
+      execute: true,
+      atsMode: 'draft',
+      paceProfile: 'fast_test',
+      batchId: 'batch-draft-aborted',
+      limit: 1,
+      resumePath,
+      resumeSha256,
+      targets: [
+        {
+          site: 'greenhouse',
+          jobUrl: 'https://boards.greenhouse.io/acmecorp/jobs/999001',
+          expectedTitle: 'Staff SDET',
+          source_key: 'hiringcafe:hc-999001',
+        },
+      ],
+    },
+  });
+
+  assert.equal(result.jobs_draft_aborted, 1, JSON.stringify(result));
+  assert.equal(result.jobs_unconfirmed, 0);
+  assert.equal(result.jobs_submitted, 0);
+  assert.equal(result.status, 'batch_draft_aborted');
+  assert.equal(result.portal_statuses.greenhouse.status, 'draft_aborted');
+  assert.equal(result.portal_statuses.greenhouse.draft_aborted, 1);
+});

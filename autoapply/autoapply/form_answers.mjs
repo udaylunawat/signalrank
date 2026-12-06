@@ -23,22 +23,60 @@ export function normalizeSavedAnswerValues(answer, values) {
   return single ? [single] : [];
 }
 
-function matchValuesToOptions(savedValues, optionLabels) {
-  if (!Array.isArray(optionLabels) || optionLabels.length === 0) return savedValues;
+function escapeRegex(text) {
+  return String(text ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const TEXT_LIKE_CONTROLS = new Set(['text', 'textarea', 'email', 'tel', 'url', 'number']);
+
+export function normalizeControlType(controlType = 'text') {
+  const low = String(controlType ?? 'text').trim().toLowerCase();
+  if (!low) return 'text';
+  if (low === 'any') return 'any';
+  return TEXT_LIKE_CONTROLS.has(low) ? 'text' : low;
+}
+
+const OPTION_NEGATION_RE = /\b(?:not|no|non|never|outside|without|unable|cannot|can't|don't|do\s+not|does\s+not|disagree|decline|refuse|except|other\s+than)\b|(?:^|\s)non-/i;
+
+export function matchOptionValue(rawValue, optionLabels) {
+  if (!Array.isArray(optionLabels) || optionLabels.length === 0) return null;
   const normalizedOptions = optionLabels.map(opt => normalizeSpaces(opt)).filter(Boolean);
+  if (normalizedOptions.length === 0) return null;
+  const cleaned = normalizeSpaces(rawValue);
+  const low = cleaned.toLowerCase();
+  if (!low) return null;
+
+  // (a) Exact case-insensitive match
+  const exact = normalizedOptions.find(opt => opt.toLowerCase() === low);
+  if (exact) return exact;
+
+  // (b) Yes/No polarity prefix when saved value is Yes/No
+  if (/^yes$/i.test(low)) {
+    const yesHits = normalizedOptions.filter(opt => /^yes\b/i.test(opt));
+    return yesHits.length === 1 ? yesHits[0] : null;
+  }
+  if (/^no$/i.test(low)) {
+    const noHits = normalizedOptions.filter(opt => /^no\b/i.test(opt));
+    return noHits.length === 1 ? noHits[0] : null;
+  }
+
+  // (c) Word-bounded non-negated unique match
+  const escaped = escapeRegex(low);
+  const wordRe = new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i');
+  const valueNegated = OPTION_NEGATION_RE.test(low);
+  const hits = normalizedOptions.filter(opt => {
+    if (!wordRe.test(opt)) return false;
+    return OPTION_NEGATION_RE.test(opt) === valueNegated;
+  });
+  return hits.length === 1 ? hits[0] : null;
+}
+
+export function matchValuesToOptions(savedValues, optionLabels) {
+  if (!Array.isArray(optionLabels) || optionLabels.length === 0) return savedValues;
   const matched = [];
   for (const raw of savedValues) {
-    const low = normalizeSpaces(raw).toLowerCase();
-    if (!low) continue;
-    const exact = normalizedOptions.find(opt => opt.toLowerCase() === low);
-    if (exact) {
-      if (!matched.includes(exact)) matched.push(exact);
-      continue;
-    }
-    const partial = normalizedOptions.find(
-      opt => opt.toLowerCase().includes(low) || low.includes(opt.toLowerCase()),
-    );
-    if (partial && !matched.includes(partial)) matched.push(partial);
+    const hit = matchOptionValue(raw, optionLabels);
+    if (hit && !matched.includes(hit)) matched.push(hit);
   }
   return matched.length > 0 ? matched : null;
 }
@@ -108,20 +146,122 @@ export function jaccardSimilarity(setA, setB) {
   return { score: union > 0 ? shared / union : 0, shared };
 }
 
-function entryCandidateQuestions(entry) {
+const POLARITY_GROUPS = [
+  [['current', 'present', 'existing'], ['expected', 'desired', 'target']],
+  [['fixed', 'base'], ['variable', 'bonus', 'incentive']],
+  [['total', 'overall'], ['relevant']],
+  [['minimum', 'min'], ['maximum', 'max']],
+  [['willing', 'relocate', 'relocation', 'preferred'], ['current', 'present']],
+];
+
+const QUESTION_NEGATION_RE = /(?:^|[\s(])(?:not|non-|non\s|never|without|cannot|can't|don't|doesn't|didn't|unable|outside|unwilling)\b/i;
+
+const COUNTRY_GROUPS = [
+  { id: 'us', re: /\b(?:u\.?s\.?a?\.?|united\s+states|america|american)\b/i },
+  { id: 'uk', re: /\b(?:u\.?k\.?|united\s+kingdom|britain|british|england)\b/i },
+  { id: 'india', re: /\b(?:india|indian)\b/i },
+  { id: 'canada', re: /\b(?:canada|canadian)\b/i },
+  { id: 'australia', re: /\b(?:australia|australian)\b/i },
+  { id: 'singapore', re: /\b(?:singapore|singaporean)\b/i },
+  { id: 'eu', re: /\b(?:eu|europe|european|germany|france|ireland|netherlands)\b/i },
+  { id: 'uae', re: /\b(?:uae|dubai)\b/i },
+];
+
+const CURRENCY_GROUPS = [
+  { id: 'inr', re: /₹|\b(?:inr|lpa|lakhs?|lacs?|rupees?|rs\.?)\b/i },
+  { id: 'usd', re: /\$|\b(?:usd|dollars?)\b/i },
+  { id: 'eur', re: /€|\b(?:eur|euros?)\b/i },
+  { id: 'gbp', re: /£|\b(?:gbp|pounds?)\b/i },
+  { id: 'cad', re: /\bcad\b/i },
+  { id: 'aud', re: /\baud\b/i },
+  { id: 'sgd', re: /\bsgd\b/i },
+];
+
+const SENSITIVE_EXACT_ONLY_RE = /\b(?:visa|sponsorship|work\s*authori[sz]ation|authori[sz]ed\s+to\s+work|legally\s+authori[sz]ed|citizen(?:ship)?|green\s*card|h1b|h-1b|opt|cpt|ead|work\s*permit|consent|agree|agreement|terms|privacy|policy|gdpr|background\s*check|drug\s*test|criminal|felony|conviction|non-?compete|nda|eeo|equal\s*employment|gender|race|ethnicity|veteran|disability|disabled|hispanic|latino|pronouns?|sexual\s*orientation|lgbtq|protected\s*class)\b/i;
+
+function rawPolarityTokens(text) {
+  const cleaned = String(text ?? '')
+    .toLowerCase()
+    .replace(/['"`“”‘’]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  return cleaned ? new Set(cleaned.split(/\s+/)) : new Set();
+}
+
+function hasAnyPolarityToken(tokenSet, candidates) {
+  for (const token of candidates) {
+    if (tokenSet.has(token)) return true;
+  }
+  return false;
+}
+
+function extractGroupIds(text, groups) {
+  const ids = new Set();
+  for (const g of groups) {
+    if (g.re.test(text)) ids.add(g.id);
+  }
+  return ids;
+}
+
+function hasDisjointGroupConflict(textA, textB, groups) {
+  const idsA = extractGroupIds(textA, groups);
+  const idsB = extractGroupIds(textB, groups);
+  if (idsA.size === 0 || idsB.size === 0) return false;
+  for (const id of idsA) {
+    if (idsB.has(id)) return false;
+  }
+  return true;
+}
+
+export function hasQuestionPolarityConflict(questionA, questionB) {
+  const strA = String(questionA ?? '');
+  const strB = String(questionB ?? '');
+  const tokensA = rawPolarityTokens(strA);
+  const tokensB = rawPolarityTokens(strB);
+  if (tokensA.size === 0 || tokensB.size === 0) return false;
+
+  for (const [sideA, sideB] of POLARITY_GROUPS) {
+    const aHasA = hasAnyPolarityToken(tokensA, sideA);
+    const aHasB = hasAnyPolarityToken(tokensA, sideB);
+    const bHasA = hasAnyPolarityToken(tokensB, sideA);
+    const bHasB = hasAnyPolarityToken(tokensB, sideB);
+
+    if ((aHasA && !aHasB && bHasB && !bHasA) || (aHasB && !aHasA && bHasA && !bHasB)) {
+      return true;
+    }
+  }
+
+  if (QUESTION_NEGATION_RE.test(strA) !== QUESTION_NEGATION_RE.test(strB)) {
+    return true;
+  }
+
+  if (hasDisjointGroupConflict(strA, strB, COUNTRY_GROUPS)) {
+    return true;
+  }
+
+  if (hasDisjointGroupConflict(strA, strB, CURRENCY_GROUPS)) {
+    return true;
+  }
+
+  return false;
+}
+
+function entryCandidateQuestions(entry, { includeAliases = true } = {}) {
   const list = [];
   if (typeof entry.question === 'string' && entry.question.trim()) {
     list.push({
       raw: normalizeSpaces(entry.question).toLowerCase(),
       norm: entry.normalized_question || normalizeQuestionKey(entry.question),
+      polarityText: normalizeSpaces(entry.question),
     });
   }
-  if (Array.isArray(entry.aliases)) {
+  if (includeAliases && Array.isArray(entry.aliases)) {
     for (const alias of entry.aliases) {
       if (typeof alias !== 'string' || !alias.trim()) continue;
       list.push({
         raw: normalizeSpaces(alias).toLowerCase(),
         norm: normalizeQuestionKey(alias),
+        polarityText: normalizeSpaces(alias),
       });
     }
   }
@@ -139,10 +279,13 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
   if (!normalizedTarget && !rawTarget) return null;
 
   const siteLower = String(site ?? 'all').toLowerCase();
+  const targetControl = normalizeControlType(controlType);
   const eligible = savedAnswers.filter(entry => {
     if (!entry || typeof entry !== 'object') return false;
     const entrySite = String(entry.site ?? 'all').toLowerCase();
     if (entrySite !== 'all' && entrySite !== siteLower) return false;
+    const entryControl = normalizeControlType(entry.control_type ?? 'any');
+    if (entryControl !== 'any' && entryControl !== targetControl) return false;
     const vals = normalizeSavedAnswerValues(entry.answer, entry.values);
     return vals.length > 0;
   });
@@ -157,12 +300,12 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
 
   const tryMatchEntry = (entry, matchType) => {
     const vals = normalizeSavedAnswerValues(entry.answer, entry.values);
-    if (controlType === 'text') {
+    if (targetControl === 'text') {
       return { id: entry.id, values: [vals.join(', ')], source: 'saved_qa', matchType, entry };
     }
     const matchedOpts = matchValuesToOptions(vals, optionLabels);
     if (!matchedOpts) return null;
-    if (controlType === 'radio' || controlType === 'chip') {
+    if (targetControl === 'radio' || targetControl === 'chip') {
       return { id: entry.id, values: [matchedOpts[0]], source: 'saved_qa', matchType, entry };
     }
     return { id: entry.id, values: matchedOpts, source: 'saved_qa', matchType, entry };
@@ -170,7 +313,7 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
 
   // Pass 1: exact raw or normalized key match (including aliases).
   for (const entry of eligible) {
-    for (const candidate of entryCandidateQuestions(entry)) {
+    for (const candidate of entryCandidateQuestions(entry, { includeAliases: true })) {
       if ((rawTarget && candidate.raw === rawTarget) || (normalizedTarget && candidate.norm === normalizedTarget)) {
         const hit = tryMatchEntry(entry, 'exact');
         if (hit) return hit;
@@ -178,32 +321,41 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
     }
   }
 
-  // Pass 2: high-confidence containment match (min 8 chars to avoid false matches on short strings).
+  // Legal/consent/visa/work-authorization/EEO questions are restricted to Pass 1 exact match only.
+  if (SENSITIVE_EXACT_ONLY_RE.test(String(questionText ?? ''))) {
+    return null;
+  }
+
+  // Pass 2: high-confidence forward containment match (min 8 chars, primary question only, polarity-guarded).
   for (const entry of eligible) {
-    for (const candidate of entryCandidateQuestions(entry)) {
+    for (const candidate of entryCandidateQuestions(entry, { includeAliases: false })) {
       if (!candidate.norm || candidate.norm.length < 8 || normalizedTarget.length < 8) continue;
-      if (normalizedTarget.includes(candidate.norm) || candidate.norm.includes(normalizedTarget)) {
+      if (SENSITIVE_EXACT_ONLY_RE.test(candidate.polarityText)) continue;
+      if (normalizedTarget.includes(candidate.norm) && !hasQuestionPolarityConflict(questionText, candidate.polarityText)) {
         const hit = tryMatchEntry(entry, 'containment');
         if (hit) return hit;
       }
     }
   }
 
-  // Pass 3: fuzzy token/synonym Jaccard matching (>= 0.68 and >= 2 shared tokens).
+  // Pass 3: fuzzy token/synonym Jaccard matching (>= 0.68 and >= 2 shared tokens, primary question only, polarity-guarded).
   const targetTokens = tokenizeForFuzzyMatch(questionText);
   if (targetTokens.size >= 2) {
     let bestHit = null;
     let bestScore = 0;
     for (const entry of eligible) {
-      for (const candidate of entryCandidateQuestions(entry)) {
+      for (const candidate of entryCandidateQuestions(entry, { includeAliases: false })) {
+        if (SENSITIVE_EXACT_ONLY_RE.test(candidate.polarityText)) continue;
         const candidateTokens = tokenizeForFuzzyMatch(candidate.norm || candidate.raw);
         if (candidateTokens.size < 2) continue;
         const { score, shared } = jaccardSimilarity(targetTokens, candidateTokens);
         if (shared >= 2 && score >= 0.68 && score > bestScore) {
-          const hit = tryMatchEntry(entry, 'fuzzy');
-          if (hit) {
-            bestScore = score;
-            bestHit = hit;
+          if (!hasQuestionPolarityConflict(questionText, candidate.polarityText)) {
+            const hit = tryMatchEntry(entry, 'fuzzy');
+            if (hit) {
+              bestScore = score;
+              bestHit = hit;
+            }
           }
         }
       }
@@ -214,19 +366,27 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
   return null;
 }
 
+const NON_CURRENT_CTC_RE = /\b(?:expected|desired|target)\b/i;
+const NON_LPA_UNIT_RE = /%|\b(?:percent(?:age)?|usd|eur|gbp|monthly|per\s*month|hourly|per\s*hour)\b|[$€£]/i;
+const YES_NO_CTC_RE = /\b(?:do\s+you\s+have|is\s+there|are\s+you|does\s+your)\b/i;
+
 export function resolveExtendedDeterministicFact(questionText, facts = {}) {
   const q = normalizeSpaces(questionText).toLowerCase();
   if (!q || !facts || typeof facts !== 'object') return null;
 
+  const isLpaNumericCurrentCtc = !NON_CURRENT_CTC_RE.test(q) && !NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q);
+
   // Variable / bonus component of CTC (check BEFORE generic current/expected CTC)
-  if (/\b(?:variable|bonus|incentive|performance\s*pay)\b/i.test(q) &&
-      /\b(?:ctc|salary|compensation|package|pay|component|amount|lpa|%)\b/i.test(q) &&
+  if (isLpaNumericCurrentCtc &&
+      /\b(?:variable|bonus|incentive|performance\s*pay)\b/i.test(q) &&
+      /\b(?:ctc|salary|compensation|package|pay|component|amount|lpa)\b/i.test(q) &&
       facts.variable_ctc_lpa != null && String(facts.variable_ctc_lpa).trim() !== '') {
     return String(facts.variable_ctc_lpa);
   }
 
   // Fixed / base component of CTC
-  if (/\b(?:fixed|base)\b/i.test(q) &&
+  if (isLpaNumericCurrentCtc &&
+      /\b(?:fixed|base)\b/i.test(q) &&
       /\b(?:ctc|salary|compensation|package|pay|component|lpa)\b/i.test(q) &&
       facts.fixed_ctc_lpa != null && String(facts.fixed_ctc_lpa).trim() !== '') {
     return String(facts.fixed_ctc_lpa);
@@ -256,15 +416,18 @@ export function resolveExtendedDeterministicFact(questionText, facts = {}) {
     return String(facts.shift_flexible);
   }
 
-  // Relevant experience specifically (skip when a specific named skill in skill_experience_years is asked)
+  // Relevant experience specifically (skip when a specific named skill or unknown skill/topic is asked)
   if (/\b(?:relevant\s+(?:years?\s*(?:of\s*)?)?(?:work\s*)?experience|years?\s*(?:of\s*)?relevant\s*(?:work\s*)?experience)\b/i.test(q) &&
       facts.relevant_experience_years != null && String(facts.relevant_experience_years).trim() !== '') {
     const hasSpecificSkill = facts.skill_experience_years && typeof facts.skill_experience_years === 'object'
       && Object.keys(facts.skill_experience_years).some(skill => {
-        const escaped = String(skill).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const escaped = escapeRegex(skill);
         return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(q);
       });
-    if (!hasSpecificSkill) {
+    const topicMatch = /\b(?:in|with|on|using)\s+([a-z0-9.+#-]+(?:\s+[a-z0-9.+#-]+){0,2})/i.exec(q);
+    const genericTopicRe = /^(?:years?|yrs?|months?|this\s+(?:role|field|domain|area|industry)|the\s+(?:role|field|domain|area|industry)|qa|testing|quality\s+assurance|software\s+testing|test\s+automation|automation\s+testing|sdet)\b/i;
+    const hasUnknownSpecificTopic = Boolean(topicMatch && !genericTopicRe.test(topicMatch[1].trim()));
+    if (!hasSpecificSkill && !hasUnknownSpecificTopic) {
       return String(facts.relevant_experience_years);
     }
   }
@@ -285,6 +448,15 @@ export function resolveExtendedDeterministicFact(questionText, facts = {}) {
   return null;
 }
 
+function parseExplicitYesNo(val) {
+  if (val === true) return 'yes';
+  if (val === false) return 'no';
+  const s = normalizeSpaces(val).toLowerCase();
+  if (/^(?:yes|y|true)$/.test(s)) return 'yes';
+  if (/^(?:no|n|false)$/.test(s)) return 'no';
+  return null;
+}
+
 export function resolveExtendedOptionSelection(questionText, optionLabels, facts = {}) {
   const q = normalizeSpaces(questionText).toLowerCase();
   if (!q || !Array.isArray(optionLabels) || optionLabels.length === 0) return null;
@@ -294,46 +466,68 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
   const hasYes = normalizedOptions.find(o => /^yes$/i.test(o));
   const hasNo = normalizedOptions.find(o => /^no$/i.test(o));
   if (normalizedOptions.length === 2 && hasYes && hasNo) {
-    if (/\b(?:serving\s*notice|resigned)\b/i.test(q) && facts.serving_notice) {
-      return [/^yes$/i.test(String(facts.serving_notice)) ? hasYes : hasNo];
+    if (/\b(?:serving\s*notice|resigned)\b/i.test(q) && facts.serving_notice != null) {
+      const yn = parseExplicitYesNo(facts.serving_notice);
+      if (yn === 'yes') return [hasYes];
+      if (yn === 'no') return [hasNo];
+      return null;
     }
-    if (/\b(?:shift|rotational|night\s*shift)\b/i.test(q) && facts.shift_flexible) {
-      return [/^yes$/i.test(String(facts.shift_flexible)) ? hasYes : hasNo];
+    if (/\b(?:rotational|night\s*shift|shift\s*timings?)\b/i.test(q) && facts.shift_flexible != null) {
+      const yn = parseExplicitYesNo(facts.shift_flexible);
+      if (yn === 'yes') return [hasYes];
+      if (yn === 'no') return [hasNo];
+      return null;
     }
   }
 
   // Work mode options (Remote / Hybrid / Onsite / Work from office)
   if (/\b(?:work\s*mode|work\s*arrangement|remote|hybrid|onsite|work\s*from\s*office)\b/i.test(q) && facts.work_mode) {
-    const mode = normalizeSpaces(facts.work_mode).toLowerCase();
-    const match = normalizedOptions.find(o => o.toLowerCase() === mode) ||
-      normalizedOptions.find(o => o.toLowerCase().includes(mode) || mode.includes(o.toLowerCase()));
+    const match = matchOptionValue(facts.work_mode, normalizedOptions);
     if (match) return [match];
   }
 
   return null;
 }
 
+const NON_COMP_LAKHS_NOUN_RE = /^\s*(?:active\s+|monthly\s+|daily\s+)?(?:users?|customers?|downloads?|rows?|records?|visitors?|views?|followers?|subscribers?|transactions?|orders?|requests?|events?|messages?|items?|products?|students?|patients?|employees?)\b/i;
+const MONTHLY_SUFFIX_RE = /(?:\/\s*mo(?:nth)?\b|per\s+month\b|p\.?m\.?\b)/i;
+
 export function parseSalaryLpaFromText(text) {
   const raw = String(text ?? '');
   if (!raw) return { salary_lpa: null, max_salary_lpa: null };
   // Format 1: "25 - 38 LPA", "8-18 Lacs P.A.", "₹20L - ₹25L / yr", "₹1L - ₹15L/yr", "30 Lakhs"
-  const lpaMatch = /(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:l\b|lpa|lacs?|lakhs?)?\s*(?:[-–to]+\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*)?(?:l(?:\s*\/\s*yr)?\b|lpa\b|lacs?(?:\s*p\.?a\.?)?|lakhs?(?:\s*p\.?a\.?)?)/i.exec(raw);
-  if (lpaMatch) {
-    const low = Number(lpaMatch[1]);
-    const high = lpaMatch[2] != null ? Number(lpaMatch[2]) : low;
+  const lpaRe = /(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:l\b|lpa|lacs?|lakhs?)?\s*(?:(?:-|–|—|\bto\b)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*)?(?:l(?:\s*\/\s*(?:yr|year|mo|month))?\b|lpa\b|lacs?(?:\s*(?:p\.?a\.?|p\.?m\.?|per\s*(?:annum|year|month)|\/\s*(?:yr|year|mo|month)))?|lakhs?(?:\s*(?:p\.?a\.?|p\.?m\.?|per\s*(?:annum|year|month)|\/\s*(?:yr|year|mo|month)))?)/gi;
+  for (const m of raw.matchAll(lpaRe)) {
+    const after = raw.slice(m.index + m[0].length);
+    if (NON_COMP_LAKHS_NOUN_RE.test(after)) continue;
     // Guard against matching stray numbers like "8-10 years" without an L/LPA/Lacs suffix
-    if (/(?:l\s*\/\s*yr|lpa|lacs?|lakhs?|₹\s*\d+(?:\.\d+)?\s*l\b)/i.test(lpaMatch[0]) &&
-        Number.isFinite(low) && Number.isFinite(high) && low >= 1 && high <= 300) {
-      return { salary_lpa: low, max_salary_lpa: Math.max(low, high) };
+    if (!/(?:l\s*\/\s*(?:yr|year|mo|month)|lpa|lacs?|lakhs?|₹\s*\d+(?:\.\d+)?\s*l\b)/i.test(m[0])) continue;
+    let low = Number(m[1]);
+    let high = m[2] != null ? Number(m[2]) : low;
+    const isMonthly = MONTHLY_SUFFIX_RE.test(m[0]) || /^\s*(?:\/\s*mo(?:nth)?\b|per\s+month\b|p\.?m\.?\b)/i.test(after);
+    if (isMonthly) {
+      low = Number((low * 12).toFixed(1));
+      high = Number((high * 12).toFixed(1));
+    }
+    if (Number.isFinite(low) && Number.isFinite(high) && low >= 1 && low <= high && high <= 300) {
+      return { salary_lpa: low, max_salary_lpa: high };
     }
   }
-  // Format 2: "₹25,00,000 - ₹35,00,000" (annual INR)
-  const inrMatch = /(?:₹|rs\.?|inr)\s*(\d{1,2},\d{2},\d{3})(?:\s*[-–to]+\s*(?:₹|rs\.?|inr)?\s*(\d{1,2},\d{2},\d{3}))?/i.exec(raw);
-  if (inrMatch) {
-    const low = Number(inrMatch[1].replace(/,/g, '')) / 100000;
-    const high = inrMatch[2] ? Number(inrMatch[2].replace(/,/g, '')) / 100000 : low;
-    if (Number.isFinite(low) && Number.isFinite(high) && low >= 1 && high <= 300) {
-      return { salary_lpa: Number(low.toFixed(1)), max_salary_lpa: Number(Math.max(low, high).toFixed(1)) };
+  // Format 2: "₹25,00,000 - ₹35,00,000" (annual or monthly INR)
+  const inrRe = /(?:₹|rs\.?|inr)\s*(\d{1,2},\d{2},\d{3})(?:\s*(?:-|–|—|\bto\b)\s*(?:₹|rs\.?|inr)?\s*(\d{1,2},\d{2},\d{3}))?/gi;
+  for (const m of raw.matchAll(inrRe)) {
+    const after = raw.slice(m.index + m[0].length);
+    let low = Number(m[1].replace(/,/g, '')) / 100000;
+    let high = m[2] ? Number(m[2].replace(/,/g, '')) / 100000 : low;
+    const isMonthly = /^\s*(?:\/\s*mo(?:nth)?\b|per\s+month\b|p\.?m\.?\b)/i.test(after);
+    if (isMonthly) {
+      low *= 12;
+      high *= 12;
+    }
+    low = Number(low.toFixed(1));
+    high = Number(high.toFixed(1));
+    if (Number.isFinite(low) && Number.isFinite(high) && low >= 1 && low <= high && high <= 300) {
+      return { salary_lpa: low, max_salary_lpa: high };
     }
   }
   return { salary_lpa: null, max_salary_lpa: null };
@@ -342,7 +536,7 @@ export function parseSalaryLpaFromText(text) {
 export function parseExperienceRangeFromText(text) {
   const raw = String(text ?? '');
   if (!raw) return { min_exp_years: null, max_exp_years: null };
-  const range = /\b(\d{1,2})\s*(?:-|–|to)\s*(\d{1,2})\s*(?:years?|yrs?)\b/i.exec(raw);
+  const range = /(?<![\d.])(\d{1,2}(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d{1,2}(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(raw);
   if (range) {
     const low = Number(range[1]);
     const high = Number(range[2]);
@@ -350,7 +544,7 @@ export function parseExperienceRangeFromText(text) {
       return { min_exp_years: low, max_exp_years: high };
     }
   }
-  const plus = /\b(\d{1,2})\s*\+\s*(?:years?|yrs?)\b/i.exec(raw);
+  const plus = /(?<![\d.])(\d{1,2}(?:\.\d+)?)\s*\+\s*(?:years?|yrs?)\b/i.exec(raw);
   if (plus) {
     const low = Number(plus[1]);
     if (Number.isFinite(low) && low <= 30) {
@@ -395,11 +589,14 @@ export function matchesJobFilters(job, filters = {}) {
     }
   }
 
-  if (Array.isArray(filters.required_title_keywords) && filters.required_title_keywords.length > 0 && title) {
+  if (Array.isArray(filters.required_title_keywords) && filters.required_title_keywords.length > 0) {
+    if (!title) {
+      return { allowed: false, reason: 'missing_required_title_keyword:empty_title' };
+    }
     const matchedRequired = filters.required_title_keywords.some(rawKw => {
       const kw = normalizeSpaces(rawKw).toLowerCase();
       if (!kw) return false;
-      const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escaped = escapeRegex(kw);
       return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(title);
     });
     if (!matchedRequired) {
@@ -411,7 +608,8 @@ export function matchesJobFilters(job, filters = {}) {
     for (const rawKw of filters.excluded_title_keywords) {
       const kw = normalizeSpaces(rawKw).toLowerCase();
       if (!kw) continue;
-      if (title && title.includes(kw)) {
+      const escaped = escapeRegex(kw);
+      if (title && new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(title)) {
         return { allowed: false, reason: `excluded_title_keyword:${rawKw}` };
       }
     }
@@ -424,9 +622,9 @@ export function matchesJobFilters(job, filters = {}) {
     }
   }
 
-  // Salary floor check (use structured fields first, then parse fallback)
-  let salaryLow = typeof job.salary_lpa === 'number' && Number.isFinite(job.salary_lpa) ? job.salary_lpa : null;
-  let salaryHigh = typeof job.max_salary_lpa === 'number' && Number.isFinite(job.max_salary_lpa) ? job.max_salary_lpa : null;
+  // Salary floor check (use structured fields first, then parse fallback; <= 0 treated as undisclosed)
+  let salaryLow = typeof job.salary_lpa === 'number' && Number.isFinite(job.salary_lpa) && job.salary_lpa > 0 ? job.salary_lpa : null;
+  let salaryHigh = typeof job.max_salary_lpa === 'number' && Number.isFinite(job.max_salary_lpa) && job.max_salary_lpa > 0 ? job.max_salary_lpa : null;
   if (salaryLow === null && salaryHigh === null && bodySnippet) {
     const parsed = parseSalaryLpaFromText(bodySnippet);
     salaryLow = parsed.salary_lpa;

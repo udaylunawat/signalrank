@@ -17,7 +17,7 @@ function isAllowedPortalUrl(rawUrl, allowedHosts) {
   if (!allowedHosts || allowedHosts.size === 0) return true;
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === 'https:' && allowedHosts.has(parsed.hostname);
+    return parsed.protocol === 'https:' && allowedHosts.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }
@@ -28,7 +28,7 @@ export async function openApprovedCdpBridge(
   { timeoutMs = 180000, probeTimeoutMs = 1500, allowedHosts = null, log = () => {} } = {},
 ) {
   const endpoint = assertLoopbackEndpoint(upstreamUrl);
-  const allowedHostSet = allowedHosts ? new Set(allowedHosts) : null;
+  const allowedHostSet = allowedHosts ? new Set([...allowedHosts].map(h => String(h).toLowerCase())) : null;
   const upstream = new WebSocketClient(endpoint, [], { maxPayload: 256 * 1024 * 1024 });
 
   await new Promise((resolve, reject) => {
@@ -53,7 +53,7 @@ export async function openApprovedCdpBridge(
   const createdTargetIds = new Set();
   const pendingCreateIds = new Set();
   const responsiveTargetIds = new Set();
-  let probeCompleted = false;
+  const unresponsiveTargetIds = new Set();
   const ignoredSessionIds = new Set();
   let nextInternalId = 900000000;
 
@@ -91,7 +91,7 @@ export async function openApprovedCdpBridge(
       return true;
     }
     if (!isAllowedPortalUrl(targetInfo.url, allowedHostSet)) return false;
-    return !probeCompleted || responsiveTargetIds.has(targetInfo.targetId);
+    return !unresponsiveTargetIds.has(targetInfo.targetId);
   }
 
   upstream.on('message', raw => {
@@ -156,7 +156,6 @@ export async function openApprovedCdpBridge(
     }
   }
 
-  let unresponsiveCount = 0;
   if (portalCandidates.length > 0) {
     await Promise.all(portalCandidates.map(async targetId => {
       let probeSession = null;
@@ -167,12 +166,11 @@ export async function openApprovedCdpBridge(
         await sendInternal('Page.getFrameTree', {}, { sessionId: probeSession, waitMs: probeTimeoutMs });
         responsiveTargetIds.add(targetId);
       } catch {
-        unresponsiveCount += 1;
+        unresponsiveTargetIds.add(targetId);
       } finally {
         if (probeSession) fireAndForget('Target.detachFromTarget', { sessionId: probeSession });
       }
     }));
-    probeCompleted = true;
   }
 
   log({
@@ -180,7 +178,7 @@ export async function openApprovedCdpBridge(
     total: targetsResult?.targetInfos?.length ?? 0,
     portal_pages: portalCandidates.length,
     responsive_portal_pages: responsiveTargetIds.size,
-    unresponsive_portal_pages: unresponsiveCount,
+    unresponsive_portal_pages: unresponsiveTargetIds.size,
     types: typeCounts,
   });
 
@@ -198,6 +196,18 @@ export async function openApprovedCdpBridge(
       const text = typeof raw === 'string' ? raw : raw.toString('utf8');
       let msg;
       try { msg = JSON.parse(text); } catch { return; }
+      if (msg.method === 'Page.navigate' || msg.method === 'Target.createTarget') {
+        const targetUrl = msg.params?.url;
+        if (targetUrl && targetUrl !== 'about:blank' && !isAllowedPortalUrl(targetUrl, allowedHostSet)) {
+          if (msg.id !== undefined && socket.readyState === 1) {
+            const errPayload = msg.sessionId
+              ? { id: msg.id, sessionId: msg.sessionId, error: { code: -32000, message: 'Blocked navigation to non-allowed host' } }
+              : { id: msg.id, error: { code: -32000, message: 'Blocked navigation to non-allowed host' } };
+            socket.send(JSON.stringify(errPayload));
+          }
+          return;
+        }
+      }
       if (msg.id !== undefined && msg.method) {
         inflight.set(msg.id, { method: msg.method, sentAt: Date.now() });
         if (msg.method === 'Target.createTarget') pendingCreateIds.add(msg.id);

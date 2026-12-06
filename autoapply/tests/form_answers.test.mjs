@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import {
   findSavedFormAnswer,
   hasPastInterviewDate,
+  matchOptionValue,
+  matchValuesToOptions,
   matchesJobFilters,
   normalizeQuestionKey,
   normalizeSavedAnswerValues,
@@ -487,4 +489,225 @@ test('suitability engine parses salary/experience/past-dates and enforces >=30 L
   assert.match(matchesJobFilters({ title: 'SDET', location: 'Bengaluru', bodySnippet: '3 - 5 years' }, strict).reason, /underleveled_exp_band/);
   assert.match(matchesJobFilters({ title: 'SDET', location: 'Chennai', bodySnippet: '8 - 10 years' }, strict).reason, /location_not_preferred/);
   assert.match(matchesJobFilters({ title: 'Senior QA Engineer', company: 'CurrentEmployerCorp', location: 'Pune', bodySnippet: '8 - 10 years' }, strict).reason, /excluded_company/);
+});
+
+test('P0-11: matchOptionValue / matchValuesToOptions enforce exact, Yes/No prefix, and word-bounded non-negated unique matching', () => {
+  // Exact match
+  assert.equal(matchOptionValue('Hybrid', ['Remote', 'Hybrid', 'Onsite']), 'Hybrid');
+
+  // Yes/No polarity prefix
+  assert.equal(matchOptionValue('Yes', ['Yes, I am authorized', 'No, I need sponsorship']), 'Yes, I am authorized');
+  assert.equal(matchOptionValue('No', ['Yes, available now', 'No, serving notice']), 'No, serving notice');
+  // Reject "No" matching "now"
+  assert.equal(matchOptionValue('No', ['Available now', 'In 30 days']), null);
+
+  // Reject negation inversions and substring collisions
+  assert.equal(matchOptionValue('Agree', ['Strongly Disagree', 'Disagree']), null);
+  assert.equal(matchOptionValue('Authorized', ['Not authorized to work']), null);
+  assert.equal(matchOptionValue('Remote', ['Non-remote only', 'Onsite']), null);
+  assert.equal(matchOptionValue('Male', ['Female', 'Non-binary']), null);
+  assert.equal(matchOptionValue('India', ['Outside India', 'Europe']), null);
+  assert.equal(matchOptionValue('5', ['15 days', '30 days']), null);
+
+  // Ambiguous multiple hits return null
+  assert.equal(matchOptionValue('Remote', ['Remote (India)', 'Remote (Global)']), null);
+
+  // Unique word-bounded non-negated match succeeds
+  assert.equal(matchOptionValue('Bengaluru', ['Mumbai', 'Bengaluru (BLR)', 'Outside Bengaluru']), 'Bengaluru (BLR)');
+  assert.deepEqual(matchValuesToOptions(['Remote'], ['Non-remote', 'Onsite']), null);
+});
+
+test('P0-12: findSavedFormAnswer enforces control_type, sensitive exact-only, forward-only containment, polarity, and alias-exact-only', () => {
+  const savedAnswers = [
+    {
+      id: 'qa-radio-only',
+      question: 'Willing to relocate',
+      normalized_question: 'willing to relocate',
+      answer: 'Yes',
+      values: ['Yes'],
+      site: 'all',
+      control_type: 'radio',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'qa-visa',
+      question: 'Do you require visa sponsorship in the US?',
+      normalized_question: 'do you require visa sponsorship in the us',
+      answer: 'No',
+      values: ['No'],
+      site: 'all',
+      control_type: 'radio',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'qa-long-saved',
+      question: 'Current annual compensation package in INR LPA',
+      normalized_question: 'current annual compensation package in inr lpa',
+      aliases: ['Auto learned alias for salary'],
+      answer: '24 LPA',
+      values: ['24 LPA'],
+      site: 'all',
+      control_type: 'text',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+
+  // Control type mismatch: radio entry cannot fill text control
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Willing to relocate', { controlType: 'text' }),
+    null,
+  );
+  // Text-like control (textarea) matches text entry
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Current annual compensation package in INR LPA', { controlType: 'textarea' })?.id,
+    'qa-long-saved',
+  );
+
+  // Sensitive visa question: exact matches, containment/fuzzy blocked
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Do you require visa sponsorship in the US?', {
+      controlType: 'radio',
+      optionLabels: ['Yes', 'No'],
+    })?.id,
+    'qa-visa',
+  );
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Do you require visa sponsorship in the US now or in the future?', {
+      controlType: 'radio',
+      optionLabels: ['Yes', 'No'],
+    }),
+    null,
+  );
+
+  // Reverse containment dropped: short incoming question must not match longer saved question
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Current annual compensation', { controlType: 'text' }),
+    null,
+  );
+
+  // Polarity / currency conflict blocks Pass 2/3
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Expected annual compensation package in INR LPA', { controlType: 'text' }),
+    null,
+  );
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Current annual compensation package in USD', { controlType: 'text' }),
+    null,
+  );
+
+  // Aliases work in Pass 1 exact only, NOT Pass 2 containment
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Auto learned alias for salary', { controlType: 'text' })?.id,
+    'qa-long-saved',
+  );
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'What is your auto learned alias for salary today?', { controlType: 'text' }),
+    null,
+  );
+});
+
+test('P0-13: resolveExtendedDeterministicFact rejects unknown skills and non-LPA / expected / yes-no CTC questions', () => {
+  const facts = {
+    fixed_ctc_lpa: 18,
+    variable_ctc_lpa: 2.5,
+    relevant_experience_years: 7,
+    skill_experience_years: { playwright: 4 },
+  };
+
+  // Unknown specific skill/topic returns null
+  assert.equal(resolveExtendedDeterministicFact('Relevant experience with Kubernetes?', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Relevant experience in Rust', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Relevant experience using Terraform', facts), null);
+  // Generic QA/testing phrase still resolves
+  assert.equal(resolveExtendedDeterministicFact('Relevant experience in QA testing', facts), '7');
+
+  // Expected/desired/target, non-LPA units, and Yes/No CTC questions return null
+  assert.equal(resolveExtendedDeterministicFact('Expected fixed CTC in LPA', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Desired variable bonus in LPA', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('What is your variable bonus %?', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Fixed salary in USD', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Fixed monthly salary', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Do you have a variable component in your CTC?', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Is there a bonus component?', facts), null);
+});
+
+test('P1-27: parseSalaryLpaFromText uses matchAll, scales monthly x12, enforces bounds, and rejects non-comp Lakhs nouns', () => {
+  // Reject non-compensation Lakhs nouns and continue to real salary via matchAll
+  assert.deepEqual(
+    parseSalaryLpaFromText('Serving 50 Lakhs users worldwide · Compensation: 25 - 35 LPA'),
+    { salary_lpa: 25, max_salary_lpa: 35 },
+  );
+  assert.deepEqual(parseSalaryLpaFromText('Over 10 Lakhs downloads and 5 Lakhs customers'), { salary_lpa: null, max_salary_lpa: null });
+  assert.deepEqual(parseSalaryLpaFromText('Processes 20 Lakhs rows and 15 Lakhs records'), { salary_lpa: null, max_salary_lpa: null });
+
+  // Monthly scaling x12
+  assert.deepEqual(parseSalaryLpaFromText('₹2L / month'), { salary_lpa: 24, max_salary_lpa: 24 });
+  assert.deepEqual(parseSalaryLpaFromText('₹2,00,000 - ₹3,00,000 per month'), { salary_lpa: 24, max_salary_lpa: 36 });
+
+  // Em-dash and "to" separator
+  assert.deepEqual(parseSalaryLpaFromText('18 to 28 LPA'), { salary_lpa: 18, max_salary_lpa: 28 });
+  assert.deepEqual(parseSalaryLpaFromText('18 — 28 LPA'), { salary_lpa: 18, max_salary_lpa: 28 });
+
+  // Bounds check: low > high or > 300 rejected
+  assert.deepEqual(parseSalaryLpaFromText('40 - 20 LPA'), { salary_lpa: null, max_salary_lpa: null });
+  assert.deepEqual(parseSalaryLpaFromText('500 LPA'), { salary_lpa: null, max_salary_lpa: null });
+});
+
+test('P1-28: parseExperienceRangeFromText decimals and matchesJobFilters word boundaries, <=0 salary, empty title', () => {
+  assert.deepEqual(parseExperienceRangeFromText('1.5+ years'), { min_exp_years: 1.5, max_exp_years: null });
+  assert.deepEqual(parseExperienceRangeFromText('2.5 - 4.5 yrs'), { min_exp_years: 2.5, max_exp_years: 4.5 });
+
+  // Excluded title keyword uses word boundaries: Intern must NOT reject Internal
+  assert.deepEqual(
+    matchesJobFilters(
+      { company: 'TechNova', title: 'Senior Internal Tools QA Engineer', max_salary_lpa: 30 },
+      { excluded_title_keywords: ['Intern'] },
+    ),
+    { allowed: true, reason: null },
+  );
+
+  // salary <= 0 treated as undisclosed (null)
+  assert.deepEqual(
+    matchesJobFilters(
+      { company: 'TechNova', title: 'SDET', salary_lpa: 0, max_salary_lpa: 0 },
+      { min_salary_lpa: 25, allow_undisclosed_salary: true },
+    ),
+    { allowed: true, reason: null },
+  );
+  assert.deepEqual(
+    matchesJobFilters(
+      { company: 'TechNova', title: 'SDET', salary_lpa: 0, max_salary_lpa: -1 },
+      { min_salary_lpa: 25, allow_undisclosed_salary: false },
+    ),
+    { allowed: false, reason: 'undisclosed_salary_rejected' },
+  );
+
+  // Empty title fails closed when required_title_keywords is set
+  assert.equal(
+    matchesJobFilters({ company: 'TechNova', title: '' }, { required_title_keywords: ['sdet'] }).allowed,
+    false,
+  );
+});
+
+test('P1-29: resolveExtendedOptionSelection explicit Yes/No, narrowed shift regex, and word-bounded work_mode', () => {
+  // Boolean true must map to Yes, never silently inverted to No
+  assert.deepEqual(
+    resolveExtendedOptionSelection('Are you serving notice?', ['Yes', 'No'], { serving_notice: true }),
+    ['Yes'],
+  );
+  // Descriptive non-boolean text must return null, never silently inverted to No
+  assert.equal(
+    resolveExtendedOptionSelection('Flexible with rotational shift?', ['Yes', 'No'], { shift_flexible: 'Day shifts only' }),
+    null,
+  );
+  // Narrowed shift regex: generic "shift" (e.g. "shift left testing") must not match
+  assert.equal(
+    resolveExtendedOptionSelection('Do you practice shift left testing?', ['Yes', 'No'], { shift_flexible: 'No' }),
+    null,
+  );
+  // Work mode rejects negated option
+  assert.equal(
+    resolveExtendedOptionSelection('Work mode preference', ['Non-remote', 'Onsite'], { work_mode: 'Remote' }),
+    null,
+  );
 });

@@ -554,3 +554,132 @@ test('defaults match specification constants', () => {
   assert.equal(DEFAULT_MODEL_CATALOG_TTL_MS, 30 * 60 * 1000);
   assert.equal(DEFAULT_FUZZY_MAPPING_THRESHOLD, 0.75);
 });
+
+test('P1-25: strengthened polarity, negative exact-only, missing expires_at fail-closed, pinned exempt, text-like controlType, symmetric options_signature', () => {
+  // Strengthened polarity: negation, country, currency
+  assert.equal(hasPolarityConflict('Are you willing to relocate?', 'Are you not willing to relocate?'), true);
+  assert.equal(hasPolarityConflict('Work authorization in US', 'Work authorization in UK'), true);
+  assert.equal(hasPolarityConflict('Work authorization in India', 'Work authorization in US'), true);
+  assert.equal(hasPolarityConflict('Current salary in USD', 'Current salary in INR'), true);
+
+  const facts = { current_ctc_lpa: 18, work_mode: 'Hybrid' };
+  const currentHash = computeFactKeysHash(facts);
+  const nowMs = Date.parse('2026-06-01T12:00:00.000Z');
+  const futureIso = '2026-06-02T12:00:00.000Z';
+
+  const entries = [
+    {
+      id: 'c-text',
+      question_sample: 'Current CTC',
+      normalized_question: 'current ctc',
+      control_type: 'text',
+      options_signature: '',
+      fact_id: 'current_ctc_lpa',
+      site: 'all',
+      purpose: 'facts',
+      pinned: false,
+      hit_count: 1,
+      updated_at: '2026-05-01T00:00:00.000Z',
+    },
+    {
+      id: 'c-neg-no-expiry',
+      question_sample: 'Do you own a boat?',
+      normalized_question: 'do you own a boat',
+      control_type: 'text',
+      options_signature: '',
+      fact_id: null,
+      fact_keys_hash: currentHash,
+      site: 'all',
+      purpose: 'facts',
+      pinned: false,
+      hit_count: 1,
+      updated_at: '2026-05-01T00:00:00.000Z',
+      expires_at: null,
+    },
+    {
+      id: 'c-neg-pinned-no-expiry',
+      question_sample: 'Do you own a plane?',
+      normalized_question: 'do you own a plane',
+      control_type: 'text',
+      options_signature: '',
+      fact_id: null,
+      fact_keys_hash: currentHash,
+      site: 'all',
+      purpose: 'facts',
+      pinned: true,
+      hit_count: 1,
+      updated_at: '2026-05-01T00:00:00.000Z',
+      expires_at: null,
+    },
+    {
+      id: 'c-neg-valid-exact-only',
+      question_sample: 'Valid security clearance level',
+      normalized_question: 'valid security clearance level',
+      control_type: 'text',
+      options_signature: '',
+      fact_id: null,
+      fact_keys_hash: currentHash,
+      site: 'all',
+      purpose: 'facts',
+      pinned: false,
+      hit_count: 1,
+      updated_at: '2026-05-01T00:00:00.000Z',
+      expires_at: futureIso,
+    },
+    {
+      id: 'c-select-empty-sig',
+      question_sample: 'Preferred work mode',
+      normalized_question: 'preferred work mode',
+      control_type: 'select',
+      options_signature: '',
+      fact_id: 'work_mode',
+      site: 'all',
+      purpose: 'facts',
+      pinned: false,
+      hit_count: 1,
+      updated_at: '2026-05-01T00:00:00.000Z',
+    },
+  ];
+
+  // Text-like controlType normalization (textarea, number, email, tel, url -> text)
+  for (const ct of ['textarea', 'number', 'email', 'tel', 'url']) {
+    assert.equal(
+      lookupCachedFactMapping(entries, { questionText: 'Current CTC', controlType: ct, facts, nowMs })?.id,
+      'c-text',
+    );
+  }
+
+  // Negative unpinned entry with null expires_at fails closed
+  assert.equal(
+    lookupCachedFactMapping(entries, { questionText: 'Do you own a boat?', controlType: 'text', facts, nowMs }),
+    null,
+  );
+
+  // Pinned negative entry is exempt from expiry
+  assert.equal(
+    lookupCachedFactMapping(entries, { questionText: 'Do you own a plane?', controlType: 'text', facts, nowMs })?.id,
+    'c-neg-pinned-no-expiry',
+  );
+
+  // Negative entry matches Pass 1 exact only, NOT Pass 2 containment or Pass 3 fuzzy
+  assert.equal(
+    lookupCachedFactMapping(entries, { questionText: 'Valid security clearance level', controlType: 'text', facts, nowMs })?.id,
+    'c-neg-valid-exact-only',
+  );
+  assert.equal(
+    lookupCachedFactMapping(entries, { questionText: 'What is your valid security clearance level today?', controlType: 'text', facts, nowMs }),
+    null,
+  );
+
+  // Symmetric options_signature: entry with empty signature must NOT match lookup with non-empty options
+  assert.equal(
+    lookupCachedFactMapping(entries, {
+      questionText: 'Preferred work mode',
+      controlType: 'select',
+      options: ['Remote', 'Hybrid'],
+      facts,
+      nowMs,
+    }),
+    null,
+  );
+});

@@ -63,11 +63,11 @@ async function openOpportunityModalInSpa(page, job, expectedTitle, { rateGoverno
   await viewBtn.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
   await viewBtn.click({ timeout: 8000 }).catch(() => viewBtn.evaluate(el => el.click()));
 
-  const modalApply = page.locator('.modal button, [role="dialog"] button, #candidate-opportunity-modal button, [class*="modal"] button, button')
-    .filter({ hasText: /^Apply(?: Now)?$/i })
-    .filter({ visible: true });
-  await modalApply.first().waitFor({ state: 'visible', timeout: 15000 });
-  const modalBody = normalize(await page.locator('body').innerText().catch(() => ''));
+  const modalContainer = page.locator('#candidate-opportunity-modal, .modal.in, .modal.show, [role="dialog"]')
+    .filter({ visible: true })
+    .first();
+  await modalContainer.waitFor({ state: 'visible', timeout: 15000 });
+  const modalBody = normalize(await modalContainer.innerText().catch(() => ''));
   if (expectedTitle) {
     const coreTitle = expectedTitle.includes(' - ') ? expectedTitle.split(' - ').slice(1).join(' - ').trim() : expectedTitle;
     if (!modalBody.toLowerCase().includes(coreTitle.toLowerCase()) &&
@@ -75,6 +75,10 @@ async function openOpportunityModalInSpa(page, job, expectedTitle, { rateGoverno
       throw Error('Instahyre SPA modal title mismatch');
     }
   }
+  const modalApply = modalContainer.locator('button')
+    .filter({ hasText: /^Apply(?: Now)?$/i })
+    .filter({ visible: true });
+  await modalApply.first().waitFor({ state: 'visible', timeout: 15000 });
   return modalApply.first();
 }
 
@@ -264,8 +268,10 @@ export async function run({
 
     const accountHash = hashProfileIdentity(ledger.email);
     await benchmark.measure('instahyre.resume_upload', async () => {
-      if (shouldReuseSharedProfileResume(ledger, 'instahyre', resume.sha256, command, { accountHash }) ||
-          command.skipDashboardResumeUpload === true) {
+      if (command.forceResumeUpload !== true && (
+          shouldReuseSharedProfileResume(ledger, 'instahyre', resume.sha256, command, { accountHash }) ||
+          command.skipDashboardResumeUpload === true
+      )) {
         evidence.resume_upload = {
           confirmed: true,
           skipped: true,
@@ -361,9 +367,20 @@ export async function run({
 
     await benchmark.measure('instahyre.submit_to_confirmation', async () => {
       await rateGovernor?.waitIfCoolingDown?.('instahyre');
+      const isFirstPartyInstahyre = urlStr => {
+        try {
+          const host = new URL(urlStr).hostname.toLowerCase();
+          return host === 'instahyre.com' || host.endsWith('.instahyre.com');
+        } catch {
+          return false;
+        }
+      };
       const applyRespPromise = evidence.apply_mode === 'spa_modal'
         ? page.waitForResponse(
-          r => /candidate_opportunity|apply/i.test(r.url()) && ['POST', 'PUT', 'PATCH'].includes(r.request().method()) && r.status() < 400,
+          r => isFirstPartyInstahyre(r.url()) &&
+            /candidate_opportunity|apply/i.test(r.url()) &&
+            ['POST', 'PUT', 'PATCH'].includes(r.request().method()) &&
+            r.status() >= 200 && r.status() < 300,
           { timeout: 20000 },
         ).catch(() => null)
         : Promise.resolve(null);
@@ -371,9 +388,22 @@ export async function run({
       const signal = await Promise.race([
         page.waitForFunction(({ postingId, isSpa }) => {
           const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+          if (isSpa && !/\/candidate\/opportunities/i.test(location.pathname)) {
+            return false;
+          }
           const text = norm(document.body?.innerText);
           if (/application(?: has been)? submitted|successfully applied|you have applied|already applied/i.test(text)) return 'confirmed_text';
-          if ([...document.querySelectorAll('button')].some(b => /^applied$/i.test(norm(b.innerText)))) {
+          if (isSpa) {
+            const scopes = [
+              ...document.querySelectorAll('#candidate-opportunity-modal, .modal.in, .modal.show, [role="dialog"]'),
+            ];
+            const skillsEl = postingId ? document.querySelector(`#job-skills-${postingId}`) : null;
+            const targetCard = skillsEl?.closest('.employer-block');
+            if (targetCard) scopes.push(targetCard);
+            if (scopes.some(scope => [...scope.querySelectorAll('button')].some(b => /^applied$/i.test(norm(b.innerText))))) {
+              return 'applied_button';
+            }
+          } else if ([...document.querySelectorAll('button')].some(b => /^applied$/i.test(norm(b.innerText)))) {
             return 'applied_button';
           }
           if (isSpa && postingId && !document.querySelector(`#job-skills-${postingId}`)) {
@@ -384,6 +414,13 @@ export async function run({
           .then(async h => { const v = await h.jsonValue(); await h.dispose(); return v; }),
         applyRespPromise.then(resp => (resp ? 'spa_api_confirmed' : new Promise(() => {}))),
       ]);
+      if (evidence.apply_mode === 'spa_modal') {
+        const confirmPath = new URL(page.url()).pathname;
+        if (!/\/candidate\/opportunities/i.test(confirmPath) ||
+            /login|sign[-_]?in|change_mobile_number|verify_mobile_number/i.test(confirmPath)) {
+          throw Error(`Instahyre SPA confirmation left opportunities page (${confirmPath})`);
+        }
+      }
       evidence.confirmation = {
         url: page.url(),
         signal,

@@ -764,6 +764,22 @@
                 <label for="limitInstahyre">Instahyre Limit</label>
                 <input type="number" id="limitInstahyre" min="0" value="0" />
               </div>
+              <div class="field">
+                <label for="limitGreenhouse">Greenhouse Limit (optional)</label>
+                <input type="number" id="limitGreenhouse" min="0" value="0" />
+              </div>
+              <div class="field">
+                <label for="limitLever">Lever Limit (optional)</label>
+                <input type="number" id="limitLever" min="0" value="0" />
+              </div>
+              <div class="field">
+                <label for="limitAshby">Ashby Limit (optional)</label>
+                <input type="number" id="limitAshby" min="0" value="0" />
+              </div>
+              <div class="field">
+                <label for="limitWorkday">Workday Limit (optional)</label>
+                <input type="number" id="limitWorkday" min="0" value="0" />
+              </div>
               <div class="field full">
                 <label for="batchDeferredInput">Deferred Portals (comma-separated)</label>
                 <input type="text" id="batchDeferredInput" value="instahyre" />
@@ -1821,12 +1837,16 @@
             approveBtn.className = 'btn btn-primary';
             approveBtn.textContent = 'Approve & Submit';
             approveBtn.addEventListener('click', async () => {
-              await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
-                method: 'POST',
-                body: JSON.stringify({ action: 'approve', source: 'dashboard_ui' }),
-              });
-              showToast('Draft approved for submission');
-              await loadState();
+              try {
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({ action: 'approve', source: 'dashboard_ui' }),
+                });
+                showToast('Draft approved for submission');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
             });
 
             const abortBtn = document.createElement('button');
@@ -1834,12 +1854,16 @@
             abortBtn.className = 'btn btn-danger';
             abortBtn.textContent = 'Abort Safely';
             abortBtn.addEventListener('click', async () => {
-              await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
-                method: 'POST',
-                body: JSON.stringify({ action: 'abort', reason: 'draft_rejected_by_user', source: 'dashboard_ui' }),
-              });
-              showToast('Draft submission aborted');
-              await loadState();
+              try {
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({ action: 'abort', reason: 'draft_rejected_by_user', source: 'dashboard_ui' }),
+                });
+                showToast('Draft submission aborted');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
             });
 
             actions.append(approveBtn, abortBtn);
@@ -1859,12 +1883,16 @@
             resumeBtn.className = 'btn btn-primary';
             resumeBtn.textContent = "I've Completed It — Resume";
             resumeBtn.addEventListener('click', async () => {
-              await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
-                method: 'POST',
-                body: JSON.stringify({ action: 'resume', source: 'dashboard_ui' }),
-              });
-              showToast('Handover resumed');
-              await loadState();
+              try {
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({ action: 'resume', source: 'dashboard_ui' }),
+                });
+                showToast('Handover resumed');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
             });
 
             const abortBtn = document.createElement('button');
@@ -1872,12 +1900,16 @@
             abortBtn.className = 'btn btn-danger';
             abortBtn.textContent = 'Abort Safely';
             abortBtn.addEventListener('click', async () => {
-              await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
-                method: 'POST',
-                body: JSON.stringify({ action: 'abort', reason: 'aborted_by_user', source: 'dashboard_ui' }),
-              });
-              showToast('Handover aborted safely');
-              await loadState();
+              try {
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({ action: 'abort', reason: 'aborted_by_user', source: 'dashboard_ui' }),
+                });
+                showToast('Handover aborted safely');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
             });
 
             actions.append(resumeBtn, abortBtn);
@@ -1952,25 +1984,29 @@
             submitBtn.className = 'btn btn-primary';
             submitBtn.textContent = 'Submit Answer & Continue';
             submitBtn.addEventListener('click', async () => {
-              const val = answerInput.value.trim();
-              if (!val) {
-                showToast('Please enter or select an answer');
-                return;
+              try {
+                const val = answerInput.value.trim();
+                if (!val) {
+                  showToast('Please enter or select an answer');
+                  return;
+                }
+                const isMulti = String(h.controlType || '').toLowerCase() === 'checkbox';
+                const vals = isMulti ? parseListString(val) : [val];
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    action: 'answer',
+                    value: vals.length === 1 ? vals[0] : val,
+                    values: vals,
+                    saveAnswer: saveChk.checked,
+                    source: 'dashboard_ui',
+                  }),
+                });
+                showToast('Answer submitted');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
               }
-              const isMulti = String(h.controlType || '').toLowerCase() === 'checkbox';
-              const vals = isMulti ? parseListString(val) : [val];
-              await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
-                method: 'POST',
-                body: JSON.stringify({
-                  action: 'answer',
-                  value: vals.length === 1 ? vals[0] : val,
-                  values: vals,
-                  saveAnswer: saveChk.checked,
-                  source: 'dashboard_ui',
-                }),
-              });
-              showToast('Answer submitted');
-              await loadState();
             });
 
             const abortBtn = document.createElement('button');
@@ -1978,12 +2014,16 @@
             abortBtn.className = 'btn btn-danger';
             abortBtn.textContent = 'Abort';
             abortBtn.addEventListener('click', async () => {
-              await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
-                method: 'POST',
-                body: JSON.stringify({ action: 'abort', reason: 'aborted_by_user', source: 'dashboard_ui' }),
-              });
-              showToast('Question aborted');
-              await loadState();
+              try {
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({ action: 'abort', reason: 'aborted_by_user', source: 'dashboard_ui' }),
+                });
+                showToast('Question aborted');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
             });
 
             actions.append(submitBtn, abortBtn);
@@ -2593,6 +2633,15 @@
             cutshort: Number(el('limitCutshort').value || 0),
             instahyre: Number(el('limitInstahyre').value || 0),
           };
+          for (const [atsKey, inputId] of [
+            ['greenhouse', 'limitGreenhouse'],
+            ['lever', 'limitLever'],
+            ['ashby', 'limitAshby'],
+            ['workday', 'limitWorkday'],
+          ]) {
+            const val = Number(el(inputId)?.value || 0);
+            if (val > 0) limits[atsKey] = val;
+          }
           const deferred = parseListString(el('batchDeferredInput').value);
           await api('/api/batch/advance', {
             method: 'POST',

@@ -1,12 +1,22 @@
-import { defaultConfirmSubmission, runTier1AtsApplication } from './_ats_engine.mjs';
+import {
+  defaultConfirmSubmission,
+  resolveFirstMatchingLocator,
+  runTier1AtsApplication,
+} from './_ats_engine.mjs';
 
 export async function run(params) {
   return runTier1AtsApplication({
     ...params,
     site: 'greenhouse',
     hooks: {
-      formSelector: '#application_form, form[action*="greenhouse"], form[id*="application"], form',
-      resumeSelector: '#resume, input[type="file"][name*="resume" i], input[type="file"]',
+      formSelector: ['#application_form', 'form[action*="greenhouse"]', 'form[id*="application"]', 'form'],
+      resumeSelector: [
+        'input[type="file"]#resume',
+        '#application_form input[type="file"][name*="resume" i]',
+        'input[type="file"][name*="resume" i]',
+        '#application_form input[type="file"]',
+        'input[type="file"]',
+      ],
       uploadBeforeFill: false,
       async prepareForm(page) {
         // Modern Greenhouse boards sometimes hide the form behind an "Apply" button/tab
@@ -22,11 +32,15 @@ export async function run(params) {
         }
       },
       submitLocator(page) {
-        return page.locator('#submit_app, button[type="submit"], input[type="submit"]').first();
+        return resolveFirstMatchingLocator(
+          page,
+          ['#submit_app', '#application_form button[type="submit"]', '#application_form input[type="submit"]', 'button[type="submit"]', 'input[type="submit"]'],
+          { visible: true },
+        );
       },
       async confirmSubmission(page, ctx) {
         const base = await defaultConfirmSubmission(page, ctx);
-        if (base.confirmed) return base;
+        if (base.confirmed || base.rejected_reason) return base;
         const confirmed = await page.locator('#application_confirmation, [data-testid="application-confirmation"]')
           .first().isVisible().catch(() => false);
         return { ...base, confirmed: base.confirmed || confirmed };

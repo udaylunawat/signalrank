@@ -17,6 +17,7 @@ after(async () => {
 });
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import { advancePilotBatch } from '../autoapply/pilot_guard.mjs';
+import { detectHumanGate } from '../autoapply/pilot_adapters/_shared.mjs';
 import { run as runCutshort } from '../autoapply/pilot_adapters/cutshort.mjs';
 import { run as runHirist } from '../autoapply/pilot_adapters/hirist.mjs';
 import { run as runInstahyre } from '../autoapply/pilot_adapters/instahyre.mjs';
@@ -577,4 +578,45 @@ test('naukri handover auto-saves unknown Q&A for reuse on second job, and Fixed/
   assert.equal(evidence2.chatbot_trace?.[0]?.answerSource, 'saved_qa');
   const ledgerAfter2 = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
   assert.equal(ledgerAfter2.saved_form_answers[0].use_count, 1);
+});
+
+test('P1-20: detectHumanGate handles hidden/solved CAPTCHA, login/sign in to apply, and JD prose false positives', async t => {
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+
+  // 1. Hidden captcha widget should NOT trigger
+  await page.setContent(`
+    <h1>Senior SDET</h1>
+    <div class="g-recaptcha" style="display:none"></div>
+    <button>Apply</button>
+  `);
+  assert.equal(await detectHumanGate(page, { site: 'hirist' }), null);
+
+  // 2. Visible captcha widget WITH solved token should NOT trigger
+  await page.setContent(`
+    <h1>Senior SDET</h1>
+    <div class="cf-turnstile" style="width:100px;height:50px"></div>
+    <input type="hidden" name="cf-turnstile-response" value="solved-token-xyz" />
+    <button>Apply</button>
+  `);
+  assert.equal(await detectHumanGate(page, { site: 'cutshort' }), null);
+
+  // 3. "Login to apply" and "Sign in to apply" trigger login gate
+  await page.setContent(`<h1>Senior SDET</h1><button>Login to apply</button>`);
+  const g1 = await detectHumanGate(page, { site: 'naukri' });
+  assert.equal(g1?.kind, 'login');
+
+  await page.setContent(`<h1>Senior SDET</h1><button>Sign in to apply</button>`);
+  const g2 = await detectHumanGate(page, { site: 'naukri' });
+  assert.equal(g2?.kind, 'login');
+
+  // 4. Long JD prose mentioning "security check" and "one-time password" alongside an Apply button should NOT trigger
+  const jdFiller = 'We build distributed fintech systems with high reliability and automated testing. '.repeat(8);
+  await page.setContent(`
+    <h1>Security QA Engineer</h1>
+    <button>Apply</button>
+    <p>${jdFiller} You will test our security check pipeline and one-time password authentication flows.</p>
+  `);
+  assert.equal(await detectHumanGate(page, { site: 'hirist' }), null);
 });

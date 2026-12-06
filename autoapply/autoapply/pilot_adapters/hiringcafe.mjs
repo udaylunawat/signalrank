@@ -93,6 +93,9 @@ export function classifyAtsDestination(rawUrl) {
   if (!['https:', 'http:'].includes(parsed.protocol)) {
     return { ats: 'unknown', tier: 2, canonicalKey: null, canonicalUrl: null, applyUrl: parsed.toString(), reason: 'unsupported_protocol' };
   }
+  if (parsed.username || parsed.password) {
+    return { ats: 'unknown', tier: 2, canonicalKey: null, canonicalUrl: null, applyUrl: '', reason: 'credential_bearing_url' };
+  }
 
   const host = parsed.hostname.toLowerCase();
   const tier1Ats = TIER1_HOST_TO_ATS[host];
@@ -478,6 +481,10 @@ export async function discoverHiringCafeJobs({
       if (!normalized) continue;
 
       const atsInfo = classifyAtsDestination(normalized.apply_url);
+      if (['missing_apply_url', 'invalid_apply_url', 'unsupported_protocol', 'credential_bearing_url'].includes(atsInfo.reason)) {
+        skippedFiltered += 1;
+        continue;
+      }
 
       // Dual-key deduplication: skip if EITHER HiringCafe ID OR destination ATS canonical key was seen/blocked,
       // or if already closed in assisted_ats_queue (applied_manual / dismissed) by key or normalized apply_url.

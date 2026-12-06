@@ -1,4 +1,8 @@
-import { defaultConfirmSubmission, runTier1AtsApplication } from './_ats_engine.mjs';
+import {
+  defaultConfirmSubmission,
+  resolveFirstMatchingLocator,
+  runTier1AtsApplication,
+} from './_ats_engine.mjs';
 
 export function ensureLeverApplyUrl(rawUrl) {
   try {
@@ -17,8 +21,14 @@ export async function run(params) {
     ...params,
     site: 'lever',
     hooks: {
-      formSelector: 'form.application-form, form[action*="/apply"], form',
-      resumeSelector: 'input[name="resume"], input[type="file"][name*="resume" i], input[type="file"]',
+      formSelector: ['form.application-form', 'form[action*="/apply"]', 'form'],
+      resumeSelector: [
+        'form.application-form input[type="file"][name="resume"]',
+        'input[type="file"][name="resume"]',
+        'input[type="file"][name*="resume" i]',
+        'form.application-form input[type="file"]',
+        'input[type="file"]',
+      ],
       // Lever auto-parses uploaded resumes and overwrites form fields — upload FIRST and let parser settle!
       uploadBeforeFill: true,
       prepareUrl(rawUrl) {
@@ -53,10 +63,15 @@ export async function run(params) {
         await page.waitForTimeout(250);
       },
       submitLocator(page) {
-        return page.locator('#btn-submit, button[data-qa="btn-submit"], button[type="submit"]').first();
+        return resolveFirstMatchingLocator(
+          page,
+          ['#btn-submit', 'button[data-qa="btn-submit"]', 'form.application-form button[type="submit"]', 'button[type="submit"]'],
+          { visible: true },
+        );
       },
       async confirmSubmission(page, ctx) {
         const base = await defaultConfirmSubmission(page, ctx);
+        if (base.rejected_reason) return base;
         const urlThanks = /\/thanks(?:\/|$)/i.test(new URL(page.url()).pathname);
         return {
           ...base,

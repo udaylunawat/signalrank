@@ -18,6 +18,7 @@ after(async () => {
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import {
   buildCollegeMatcher,
+  completeCutshortPostApplyQuestionnaire,
   formatNoticeEndDate,
   matchExperienceYearsToBucket,
   matchJoiningDaysToBucket,
@@ -931,7 +932,7 @@ test('cutshort adapter handles all-jobs modal with dd-mm-yyyy notice date and cu
     if (url.pathname === '/profile/all-jobs') {
       return {
         body: `<div id="mixpanel-notification-overlay" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.1)"></div>
-          <div id="card"><button id="applyNow">Apply now</button></div>
+          <div id="card"><h2>Senior Quality Engineer</h2><button id="applyNow">Apply now</button></div>
           <div id="modal-root"></div>
           <script>
             document.getElementById('applyNow').addEventListener('click', () => {
@@ -1063,7 +1064,7 @@ test('cutshort adapter supports skipDashboardResumeUpload and redacts 400 /save-
     }
     if (url.pathname === '/profile/all-jobs') {
       return {
-        body: `<div id="card"><button id="applyNow">Apply now</button></div>
+        body: `<div id="card"><h2>Senior Quality Engineer</h2><button id="applyNow">Apply now</button></div>
           <div id="modal-root"></div>
           <script>
             document.getElementById('applyNow').addEventListener('click', () => {
@@ -1148,7 +1149,7 @@ test('cutshort adapter handles 2-screen verification modal with achievements and
     }
     if (url.pathname === '/profile/all-jobs') {
       return {
-        body: `<div id="card"><button id="applyNow">Apply now</button></div>
+        body: `<div id="card"><h2>Java SDET</h2><button id="applyNow">Apply now</button></div>
           <div id="modal-root"></div>
           <script>
             document.getElementById('applyNow').addEventListener('click', () => {
@@ -1290,7 +1291,7 @@ test('cutshort adapter submits Direct Apply Dialog (You are applying for + intro
     }
     if (url.pathname === '/profile/all-jobs') {
       return {
-        body: `<div id="card"><button id="applyNow">Apply now</button></div>
+        body: `<div id="card"><h2>Senior SDET</h2><button id="applyNow">Apply now</button></div>
           <div id="modal-root"></div>
           <script>
             document.getElementById('applyNow').addEventListener('click', () => {
@@ -1664,7 +1665,11 @@ test('cutshort adapter selects arbitrary college and toggles hash-free custom ch
           <button id="applyBtn">Apply to this job</button>
           <script>
             document.getElementById('applyBtn').addEventListener('click', () => {
-              location.href = 'https://cutshort.io/profile/matches/123?view=survey';
+              if (${declaredOnSubmit}) {
+                document.getElementById('applyBtn').outerHTML = '<button>Applied</button>';
+              } else {
+                location.href = 'https://cutshort.io/profile/matches/123?view=survey';
+              }
             });
           </script>`,
       };
@@ -2011,4 +2016,241 @@ test('resolveOptionSelection never matches "No" inside "Noida" and maps skill ye
     matchJoiningDaysToBucket(47, ['Immediately', 'Within 15-30 days', 'Within 30-60 days']),
     'Within 30-60 days',
   );
+});
+
+test('P0-9 & P1-13: instahyre SPA modal scopes title/Apply strictly to modal, rejects login redirect, and honors forceResumeUpload', async t => {
+  let modalMode = 'mismatch';
+  let profileUploads = 0;
+  const attachRoute = await startLoopbackFixture(t, url => {
+    if (url.pathname === '/candidate/profile/') {
+      return {
+        body: `<p>Asha Test</p><p>asha.test@example.invalid</p>
+          <input type="file" accept=".pdf" id="cv" />
+          <div id="toast" style="display:none">Resume uploaded successfully</div>
+          <script>
+            document.getElementById('cv').addEventListener('change', () => {
+              fetch('/candidate/profile/upload', { method: 'POST' });
+              document.getElementById('toast').style.display = 'block';
+            });
+          </script>`,
+      };
+    }
+    if (url.pathname === '/candidate/profile/upload') {
+      profileUploads += 1;
+      return { status: 200, body: '{"ok":true}' };
+    }
+    if (url.pathname === '/login/') {
+      return { body: '<h1>Sign In</h1><input type="password" />' };
+    }
+    if (url.pathname === '/candidate/opportunities/') {
+      return {
+        body: `
+          <div class="employer-block">
+            <h3>Other Company - Frontend Engineer</h3>
+            <ul id="job-skills-999999"><li>React</li></ul>
+            <button>Applied</button>
+          </div>
+          <div class="employer-block">
+            <h3>Acme - Python Engineer</h3>
+            <ul id="job-skills-446412"><li>Python</li></ul>
+            <button class="btn-interested" id="viewJob">View</button>
+          </div>
+          <button id="strayApply">Apply</button>
+          <div id="candidate-opportunity-modal" class="modal" style="display:none"></div>
+          <script>
+            document.getElementById('viewJob').addEventListener('click', () => {
+              const modal = document.getElementById('candidate-opportunity-modal');
+              modal.style.display = 'block';
+              modal.classList.add('show');
+              if ('${modalMode}' === 'mismatch') {
+                modal.innerHTML = '<h2>Wrong Role Title</h2><button id="modalApply">Apply</button>';
+              } else if ('${modalMode}' === 'login_redirect') {
+                modal.innerHTML = '<h2>Python Engineer</h2><button id="modalApply">Apply</button>';
+                document.getElementById('modalApply').addEventListener('click', () => {
+                  location.href = 'https://www.instahyre.com/login/';
+                });
+              } else {
+                modal.innerHTML = '<h2>Python Engineer</h2><button id="modalApply">Apply</button>';
+                document.getElementById('modalApply').addEventListener('click', async () => {
+                  await fetch('/api/v1/candidate_opportunity/446412/apply', { method: 'POST' });
+                  document.getElementById('modalApply').textContent = 'Applied';
+                });
+              }
+            });
+          </script>`,
+      };
+    }
+    if (url.pathname === '/api/v1/candidate_opportunity/446412/apply') {
+      return { status: 200, body: '{"ok":true}' };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await attachRoute(ctx, ['instahyre.com', 'www.instahyre.com']);
+
+  // 1. Modal title mismatch fails closed even though document.body contains "Python Engineer"
+  const envMismatch = makeFixtureEnv(t);
+  await assert.rejects(() => runInstahyre({
+    context: ctx, ledgerPath: envMismatch.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'instahyre', execute: false, useSpaOpportunities: true,
+      jobUrl: 'https://www.instahyre.com/job-446412-python-engineer-at-acme-2/',
+      expectedTitle: 'Acme - Python Engineer',
+      resumePath: envMismatch.resumePath, resumeSha256: envMismatch.resumeSha256,
+    },
+  }), /modal title mismatch/i);
+
+  // 2. forceResumeUpload: true overrides skipDashboardResumeUpload: true and confirms scoped SPA submit
+  modalMode = 'ok';
+  const envForce = makeFixtureEnv(t);
+  const resOk = await runInstahyre({
+    context: ctx, ledgerPath: envForce.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'instahyre', execute: true, batchId: envForce.batchId,
+      useSpaOpportunities: true, skipDashboardResumeUpload: true, forceResumeUpload: true,
+      jobUrl: 'https://www.instahyre.com/job-446412-python-engineer-at-acme-2/',
+      expectedTitle: 'Acme - Python Engineer',
+      resumePath: envForce.resumePath, resumeSha256: envForce.resumeSha256,
+    },
+  });
+  assert.equal(resOk.status, 'submitted');
+  assert.equal(profileUploads, 1);
+  const evOk = JSON.parse(readFileSync(resOk.evidencePath, 'utf8'));
+  assert.equal(evOk.resume_upload.skipped, false);
+});
+
+test('P1-14, P1-15, P1-18: cutshort fails closed on mismatched all-jobs, login redirect, and 400 /save-resume-in-user cache guard', async t => {
+  let mode = 'mismatch_all_jobs';
+  const attachRoute = await startLoopbackFixture(t, url => {
+    if (url.pathname === '/profile/candidate-settings/profile') {
+      return { body: '<input name="fullName" value="Asha Test" /><p>Connected Google as (asha.test@example.invalid)</p>' };
+    }
+    if (url.pathname === '/profile/candidate-dashboard') {
+      return {
+        body: `<p>Your talent card</p><p>Asha Test</p><p>Conversations with companies</p>
+          <button>Update resume</button><input id="cvInput" type="file" accept=".pdf" />
+          <div id="cutshortToast" style="display:none">Resume updated</div>
+          <script>
+            document.getElementById('cvInput').addEventListener('change', async () => {
+              await fetch('/save-resume-in-user', { method: 'POST', body: '{}' });
+              document.getElementById('cutshortToast').style.display = 'block';
+            });
+          </script>`,
+      };
+    }
+    if (url.pathname === '/save-resume-in-user') {
+      return { status: mode === 'save_400' ? 400 : 200, body: '{"error":"bad"}' };
+    }
+    if (url.pathname === '/login') {
+      return { body: '<h1>Login</h1><input type="password" />' };
+    }
+    if (url.pathname === '/job/Senior-Quality-Engineer-LSsBCTlZ') {
+      return {
+        body: `<h1>Senior Quality Engineer</h1><button id="applyJob">Apply to this job</button>
+          <script>
+            document.getElementById('applyJob').addEventListener('click', () => {
+              if ('${mode}' === 'login_redirect') {
+                location.href = 'https://cutshort.io/login';
+              } else {
+                location.href = 'https://cutshort.io/profile/all-jobs?jobid=other-job-id';
+              }
+            });
+          </script>`,
+      };
+    }
+    if (url.pathname === '/profile/all-jobs') {
+      return { body: '<div id="card"><h2>Unrelated Marketing Role</h2><button id="applyNow">Apply now</button></div>' };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await attachRoute(ctx, ['cutshort.io', 'www.cutshort.io']);
+
+  // P1-14: mismatched all-jobs detail panel fails closed
+  const env1 = makeFixtureEnv(t);
+  await assert.rejects(() => runCutshort({
+    context: ctx, ledgerPath: env1.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'cutshort', execute: true, batchId: env1.batchId,
+      jobUrl: 'https://cutshort.io/job/Senior-Quality-Engineer-LSsBCTlZ',
+      expectedTitle: 'Senior Quality Engineer',
+      resumePath: env1.resumePath, resumeSha256: env1.resumeSha256,
+    },
+  }), /all-jobs detail panel does not match/i);
+
+  // P1-15 & P1-18: /login redirect rejected as unconfirmed AND 400 /save-resume-in-user not cached in ledger
+  mode = 'save_400';
+  const env2 = makeFixtureEnv(t);
+  await assert.rejects(() => runCutshort({
+    context: ctx, ledgerPath: env2.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'cutshort', execute: true, batchId: env2.batchId, forceResumeUpload: true,
+      jobUrl: 'https://cutshort.io/job/Senior-Quality-Engineer-LSsBCTlZ',
+      expectedTitle: 'Senior Quality Engineer',
+      resumePath: env2.resumePath, resumeSha256: env2.resumeSha256,
+    },
+  }), /all-jobs detail panel does not match/i);
+  const ledgerAfter400 = JSON.parse(readFileSync(env2.ledgerPath, 'utf8'));
+  assert.equal(ledgerAfter400.shared_profile_resumes?.cutshort, undefined);
+
+  mode = 'login_redirect';
+  const env3 = makeFixtureEnv(t);
+  await assert.rejects(() => runCutshort({
+    context: ctx, ledgerPath: env3.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'cutshort', execute: true, batchId: env3.batchId,
+      jobUrl: 'https://cutshort.io/job/Senior-Quality-Engineer-LSsBCTlZ',
+      expectedTitle: 'Senior Quality Engineer',
+      resumePath: env3.resumePath, resumeSha256: env3.resumeSha256,
+    },
+  }), /auth page/i);
+  assert.equal(JSON.parse(readFileSync(env3.ledgerPath, 'utf8')).playwright_attempts[0].status, 'unconfirmed');
+});
+
+test('P1-16: cutshort post-apply questionnaire preserves DOM indices, accepts reply.value, honors saveAnswer=false, and requires submit to hide', async t => {
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+  await page.route('**/*', route => {
+    if (route.request().url().includes('/profile/conversations/candidate/123')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: `
+          <div id="message_response_type_screening"></div>
+          <div>
+            <form>
+              <ol role="list">
+                <li role="listitem">
+                  <legend>Are you comfortable with weekend on-call?</legend>
+                  <fieldset>
+                    <div tabindex="0" data-idx="0">   </div>
+                    <div tabindex="0" data-idx="1" onclick="window.__clickedIdx = 1">Yes</div>
+                    <div tabindex="0" data-idx="2" onclick="window.__clickedIdx = 2">No</div>
+                  </fieldset>
+                </li>
+              </ol>
+              <button type="button" id="submitBtn">Submit</button>
+            </form>
+          </div>`,
+      });
+    }
+    return route.abort();
+  });
+  await page.goto('https://cutshort.io/profile/conversations/candidate/123');
+  const env = makeFixtureEnv(t);
+  const ledger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  const report = await completeCutshortPostApplyQuestionnaire(page, ledger, env.ledgerPath, { posting_id: '123' }, {
+    command: { handoverPostApply: true },
+    requestHandover: async () => ({ value: 'Yes', saveAnswer: false }),
+  });
+  const clickedIdx = await page.evaluate(() => window.__clickedIdx);
+  assert.equal(clickedIdx, 1);
+  assert.equal(report.submitted, false);
+  const ledgerAfter = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  assert.equal((ledgerAfter.saved_form_answers ?? []).length, 0);
 });

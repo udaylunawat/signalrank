@@ -92,3 +92,51 @@ test('empty fact registry and invalid registry IDs send no model traffic',async(
  assert.equal((await mapUnfamiliar([field('q1','Unknown')],{'not a schema ID':'PRIVATE'},noNetwork)).reason,'invalid_fact_id');
  assert.equal((await mapUnfamiliar([field('q1','Unknown')],{},{...noNetwork,purpose:'execute'})).reason,'unsupported_purpose');
 });
+
+test('outbound PII scrubber redacts local facts, emails, phones, IDs, URLs, and caps lengths before OpenRouter and onCacheStore',async()=>{
+ const facts={name:'Aarav Sharma',city:'Bengaluru'};
+ const longLabel='Describe your work for aarav sharma at alice@example.invalid call +91 98765 43210 ref ABCDE1234F id 123-45-6789 code 1234 5678 9012 https://private.example.invalid/profile '+'x'.repeat(300);
+ const longOption='Option for Bengaluru via bob@example.invalid 9876543210 www.example.invalid/doc '+'y'.repeat(160);
+ const storedFields=[];
+ const {result}=await mappingCase(
+  [{id:'q1',label:longLabel,type:'select',required:true,options:[longOption]}],
+  facts,
+  {q1:'city'},
+  body=>{
+   const serialized=JSON.stringify(body);
+   for(const secret of ['aarav sharma','Aarav Sharma','Bengaluru','alice@example.invalid','bob@example.invalid','98765 43210','9876543210','ABCDE1234F','123-45-6789','1234 5678 9012','https://private.example.invalid','www.example.invalid']){
+    assert.ok(!serialized.includes(secret),`leaked ${secret}`);
+   }
+   const content=JSON.parse(body.messages[1].content);
+   assert.ok(content.fields[0].label.length<=240);
+   assert.ok(content.fields[0].options[0].length<=120);
+   assert.ok(content.fields[0].label.includes('[REDACTED]'));
+   assert.ok(content.fields[0].options[0].includes('[REDACTED]'));
+  },
+  {onCacheStore:scrubbedField=>storedFields.push(scrubbedField)}
+ );
+ assert.equal(result.status,'passed');
+ assert.equal(storedFields.length,1);
+ assert.ok(!storedFields[0].label.includes('alice@example.invalid'));
+ assert.ok(!storedFields[0].label.includes('ABCDE1234F'));
+ assert.ok(!storedFields[0].options[0].includes('Bengaluru'));
+ assert.ok(storedFields[0].label.length<=240);
+ assert.ok(storedFields[0].options[0].length<=120);
+});
+
+test('requirements purpose also scrubs PII from labels and options before sending',async()=>{
+ const {result}=await mappingCase(
+  [{id:'btn1',label:'Verify alice.req@example.invalid via +1 (555) 123-4567 https://portal.example.invalid/auth',type:'button',required:false,options:['Send to 123-45-6789']}],
+  {verification_request:'Request verification'},
+  {btn1:'verification_request'},
+  body=>{
+   const serialized=JSON.stringify(body);
+   for(const secret of ['alice.req@example.invalid','555','123-4567','https://portal.example.invalid','123-45-6789']){
+    assert.ok(!serialized.includes(secret),`leaked ${secret}`);
+   }
+  },
+  {purpose:'requirements'}
+ );
+ assert.equal(result.status,'passed');
+ assert.equal(result.mapping.btn1,'verification_request');
+});

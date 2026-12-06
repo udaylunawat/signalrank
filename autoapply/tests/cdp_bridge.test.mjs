@@ -195,3 +195,155 @@ test('openApprovedCdpBridge skips unresponsive portal tabs discovered during pro
   assert.equal(received.filter(m => m.method === 'Target.attachedToTarget').length, 1);
   assert.equal(received.find(m => m.method === 'Target.attachedToTarget').params.sessionId, 's-alive');
 });
+
+test('openApprovedCdpBridge blocks Page.navigate and Target.createTarget to non-allowed hosts', async t => {
+  const upstreamServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise(resolve => upstreamServer.once('listening', resolve));
+  t.after(() => {
+    for (const sock of upstreamServer.clients ?? []) sock.terminate();
+    return new Promise(resolve => upstreamServer.close(() => resolve()));
+  });
+
+  const forwarded = [];
+  upstreamServer.on('connection', sock => {
+    sock.on('message', raw => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.method === 'Browser.getVersion') {
+        sock.send(JSON.stringify({ id: msg.id, result: { product: 'Chrome/158.0.0.0' } }));
+      } else if (msg.method === 'Target.getTargets') {
+        sock.send(JSON.stringify({ id: msg.id, result: { targetInfos: [] } }));
+      } else {
+        forwarded.push(msg);
+        sock.send(JSON.stringify({ id: msg.id, sessionId: msg.sessionId, result: { ok: true } }));
+      }
+    });
+  });
+
+  const port = upstreamServer.address().port;
+  const bridge = await openApprovedCdpBridge(`ws://127.0.0.1:${port}/devtools/browser`, {
+    timeoutMs: 5000,
+    allowedHosts: ['WWW.HIRIST.COM'],
+  });
+  t.after(() => bridge.close());
+
+  const client = new WebSocketClient(bridge.wsEndpoint);
+  await new Promise(resolve => client.once('open', resolve));
+  t.after(() => client.close());
+
+  const sendAndWait = payload => new Promise(resolve => {
+    client.once('message', raw => resolve(JSON.parse(raw.toString('utf8'))));
+    client.send(JSON.stringify(payload));
+  });
+
+  // Blocked Page.navigate
+  const blockedNav = await sendAndWait({
+    id: 21,
+    sessionId: 's-1',
+    method: 'Page.navigate',
+    params: { url: 'https://evil.example.com/phish' },
+  });
+  assert.equal(blockedNav.id, 21);
+  assert.equal(blockedNav.sessionId, 's-1');
+  assert.equal(blockedNav.error.code, -32000);
+  assert.equal(blockedNav.error.message, 'Blocked navigation to non-allowed host');
+
+  // Blocked Target.createTarget
+  const blockedCreate = await sendAndWait({
+    id: 22,
+    method: 'Target.createTarget',
+    params: { url: 'https://evil.example.com/tab' },
+  });
+  assert.equal(blockedCreate.id, 22);
+  assert.equal(blockedCreate.error.code, -32000);
+  assert.equal(blockedCreate.error.message, 'Blocked navigation to non-allowed host');
+
+  // Allowed Page.navigate (case-insensitive allowedHosts)
+  const allowedNav = await sendAndWait({
+    id: 23,
+    sessionId: 's-1',
+    method: 'Page.navigate',
+    params: { url: 'https://www.hirist.com/jobs' },
+  });
+  assert.equal(allowedNav.id, 23);
+  assert.deepEqual(allowedNav.result, { ok: true });
+
+  // Allowed Target.createTarget with about:blank
+  const blankCreate = await sendAndWait({
+    id: 24,
+    method: 'Target.createTarget',
+    params: { url: 'about:blank' },
+  });
+  assert.equal(blankCreate.id, 24);
+  assert.deepEqual(blankCreate.result, { ok: true });
+
+  assert.deepEqual(forwarded.map(m => m.id), [23, 24]);
+});
+
+test('openApprovedCdpBridge allows newly opened portal tabs after startup probe completes', async t => {
+  const upstreamServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise(resolve => upstreamServer.once('listening', resolve));
+  t.after(() => {
+    for (const sock of upstreamServer.clients ?? []) sock.terminate();
+    return new Promise(resolve => upstreamServer.close(() => resolve()));
+  });
+
+  const detached = [];
+  let upstreamSock = null;
+  upstreamServer.on('connection', sock => {
+    upstreamSock = sock;
+    sock.on('message', raw => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.method === 'Browser.getVersion') {
+        sock.send(JSON.stringify({ id: msg.id, result: { product: 'Chrome/158.0.0.0' } }));
+      } else if (msg.method === 'Target.getTargets') {
+        sock.send(JSON.stringify({
+          id: msg.id,
+          result: {
+            targetInfos: [
+              { targetId: 't-alive', type: 'page', url: 'https://www.hirist.com/myprofile' },
+              { targetId: 't-stuck', type: 'page', url: 'https://www.naukri.com/' },
+            ],
+          },
+        }));
+      } else if (msg.method === 'Target.attachToTarget') {
+        sock.send(JSON.stringify({ id: msg.id, result: { sessionId: `probe-${msg.params.targetId}` } }));
+      } else if (msg.method === 'Page.getFrameTree') {
+        if (msg.sessionId === 'probe-t-alive') {
+          sock.send(JSON.stringify({ id: msg.id, sessionId: msg.sessionId, result: { frameTree: {} } }));
+        }
+      } else if (msg.method === 'Target.detachFromTarget') {
+        detached.push(msg.params.sessionId);
+      }
+    });
+  });
+
+  const port = upstreamServer.address().port;
+  const bridge = await openApprovedCdpBridge(`ws://127.0.0.1:${port}/devtools/browser`, {
+    timeoutMs: 5000,
+    probeTimeoutMs: 100,
+    allowedHosts: ['www.hirist.com', 'www.naukri.com'],
+  });
+  t.after(() => bridge.close());
+
+  const client = new WebSocketClient(bridge.wsEndpoint);
+  await new Promise(resolve => client.once('open', resolve));
+  t.after(() => client.close());
+
+  const attachedPromise = new Promise(resolve => {
+    client.once('message', raw => resolve(JSON.parse(raw.toString('utf8'))));
+  });
+
+  // Simulate a new target="_blank" / window.open allowed portal tab attaching after probe
+  upstreamSock.send(JSON.stringify({
+    method: 'Target.attachedToTarget',
+    params: {
+      sessionId: 's-new-popup',
+      targetInfo: { targetId: 't-new-popup', type: 'page', url: 'https://www.hirist.com/job/123' },
+    },
+  }));
+
+  const msg = await attachedPromise;
+  assert.equal(msg.method, 'Target.attachedToTarget');
+  assert.equal(msg.params.sessionId, 's-new-popup');
+  assert.ok(!detached.includes('s-new-popup'));
+});
