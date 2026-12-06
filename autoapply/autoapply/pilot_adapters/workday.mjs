@@ -172,7 +172,16 @@ export async function run({
     }
 
     await page.goto(command.jobUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => null);
+    await page.locator(
+      '[data-automation-id="adventureButton"], [data-automation-id="autofillWithResume"], [data-automation-id="signInContent"], [data-automation-id="bottom-navigation-next-button"], input[data-automation-id="file-upload-input-ref"]',
+    ).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
+
+    // Dismiss optional Workday cookie consent banner if present (non-blocking)
+    const cookieBtn = page.locator('button[data-automation-id="legalNoticeAcceptButton"], button:has-text("Decline")').first();
+    if (await cookieBtn.isVisible().catch(() => false)) {
+      await cookieBtn.click().catch(() => null);
+      await page.waitForTimeout(250);
+    }
 
     await assertPageJobSuitability(page, {
       site,
@@ -185,12 +194,16 @@ export async function run({
     const applyBtn = page.locator('[data-automation-id="adventureButton"], a:has-text("Apply"), button:has-text("Apply")').first();
     if (await applyBtn.isVisible().catch(() => false)) {
       await applyBtn.click();
-      await page.waitForTimeout(300);
+      await page.locator(
+        '[data-automation-id="autofillWithResume"], [data-automation-id="applyManually"], [data-automation-id="signInContent"], input[type="password"]',
+      ).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
     }
     const autofillBtn = page.locator('[data-automation-id="autofillWithResume"], button:has-text("Autofill with Resume")').first();
     if (await autofillBtn.isVisible().catch(() => false)) {
       await autofillBtn.click();
-      await page.waitForTimeout(300);
+      await page.locator(
+        '[data-automation-id="signInContent"], input[type="password"], input[data-automation-id="file-upload-input-ref"], [data-automation-id="bottom-navigation-next-button"]',
+      ).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
     }
 
     // Mandatory human-in-the-loop Sign-In / Account-Creation gate (NEVER auto-register or fill passwords!)
