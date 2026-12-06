@@ -111,7 +111,7 @@ async function startLoopback(t, handler) {
 }
 
 test('Greenhouse adapter: React-Select, OpenRouter cache hit, reCAPTCHA pause/resume, EEO untouched, confirmation receipt', async t => {
-  const env = makeEnv(t);
+  const env = makeEnv(t, { authorized: true });
   // Seed zero-PII OpenRouter semantic cache entry mapping an unfamiliar custom label to `city`
   const { openRouterRegistry } = buildAtsFacts(env.ledger);
   upsertOpenRouterMapping(env.ledgerPath, {
@@ -210,9 +210,11 @@ test('Greenhouse adapter: React-Select, OpenRouter cache hit, reCAPTCHA pause/re
       expectedTitle: 'Staff SDET',
       execute: true,
       atsMode: 'submit',
+      execute: true,
       batchId: env.batchId,
       resumePath: env.resume.path,
       resumeSha256: env.resume.sha256,
+      batchId: env.batchId,
     },
     requestHandover: async req => {
       handovers.push(req);
@@ -242,7 +244,7 @@ test('Greenhouse adapter: React-Select, OpenRouter cache hit, reCAPTCHA pause/re
 });
 
 test('Lever adapter: /apply redirect, upload-before-fill defeats auto-parser overwrite, /thanks receipt', async t => {
-  const env = makeEnv(t);
+  const env = makeEnv(t, { authorized: true });
   let submittedPayload = null;
 
   const attachRoute = await startLoopback(t, (url, req, rawBody) => {
@@ -320,9 +322,11 @@ test('Lever adapter: /apply redirect, upload-before-fill defeats auto-parser ove
       expectedTitle: 'Principal QA Engineer',
       execute: true,
       atsMode: 'submit',
+      execute: true,
       batchId: env.batchId,
       resumePath: env.resume.path,
       resumeSha256: env.resume.sha256,
+      batchId: env.batchId,
     },
   });
 
@@ -337,7 +341,7 @@ test('Lever adapter: /apply redirect, upload-before-fill defeats auto-parser ove
 });
 
 test('Ashby adapter: Apply tab, Yes/No toggle buttons, Turnstile pause/resume, confirmation', async t => {
-  const env = makeEnv(t);
+  const env = makeEnv(t, { authorized: true });
   let submittedPayload = null;
   const handovers = [];
 
@@ -414,9 +418,11 @@ test('Ashby adapter: Apply tab, Yes/No toggle buttons, Turnstile pause/resume, c
       expectedTitle: 'QA Automation Architect',
       execute: true,
       atsMode: 'submit',
+      execute: true,
       batchId: env.batchId,
       resumePath: env.resume.path,
       resumeSha256: env.resume.sha256,
+      batchId: env.batchId,
     },
     requestHandover: async req => {
       handovers.push(req);
@@ -439,7 +445,7 @@ test('Ashby adapter: Apply tab, Yes/No toggle buttons, Turnstile pause/resume, c
 });
 
 test('Draft mode (atsMode: "draft"): abort performs ZERO POST and ZERO ledger claim; approve submits cleanly', async t => {
-  const env = makeEnv(t);
+  const env = makeEnv(t, { authorized: true });
   let postCount = 0;
 
   const attachRoute = await startLoopback(t, (url, req) => {
@@ -489,6 +495,7 @@ test('Draft mode (atsMode: "draft"): abort performs ZERO POST and ZERO ledger cl
       batchId: env.batchId,
       resumePath: env.resume.path,
       resumeSha256: env.resume.sha256,
+      batchId: env.batchId,
     },
     requestHandover: async req => {
       reviewPayload = req;
@@ -517,6 +524,7 @@ test('Draft mode (atsMode: "draft"): abort performs ZERO POST and ZERO ledger cl
       batchId: env.batchId,
       resumePath: env.resume.path,
       resumeSha256: env.resume.sha256,
+      batchId: env.batchId,
     },
     requestHandover: async req => {
       assert.equal(req.kind, 'review_before_submit');
@@ -530,7 +538,7 @@ test('Draft mode (atsMode: "draft"): abort performs ZERO POST and ZERO ledger cl
 });
 
 test('Account-creation wall guard refuses employer registration and routes to Assisted ATS Queue', async t => {
-  const env = makeEnv(t);
+  const env = makeEnv(t, { authorized: true });
   let postCount = 0;
 
   const attachRoute = await startLoopback(t, (url, req) => {
@@ -564,9 +572,11 @@ test('Account-creation wall guard refuses employer registration and routes to As
         expectedTitle: 'Staff QA Lead',
         execute: true,
         atsMode: 'submit',
+      execute: true,
         batchId: env.batchId,
         resumePath: env.resume.path,
         resumeSha256: env.resume.sha256,
+      batchId: env.batchId,
       },
     }),
     /Account creation or Tier-2 ATS wall detected/,
@@ -581,7 +591,7 @@ test('Account-creation wall guard refuses employer registration and routes to As
 });
 
 test('Per-JD isolated resume uploads verify two distinct SHA-256 PDFs across two Greenhouse jobs', async t => {
-  const env = makeEnv(t);
+  const env = makeEnv(t, { authorized: true });
   const resumeA = makeResume(env.dir, 'tailored-alpha.pdf', 'tailored resume for Alpha Corp');
   const resumeB = makeResume(env.dir, 'tailored-beta.pdf', 'tailored resume for Beta Corp');
   assert.notEqual(resumeA.sha256, resumeB.sha256);
@@ -634,6 +644,7 @@ test('Per-JD isolated resume uploads verify two distinct SHA-256 PDFs across two
       expectedTitle: 'Senior SDET',
       execute: true,
       atsMode: 'submit',
+      execute: true,
       batchId: env.batchId,
       resumePath: resumeA.path,
       resumeSha256: resumeA.sha256,
@@ -649,6 +660,7 @@ test('Per-JD isolated resume uploads verify two distinct SHA-256 PDFs across two
       expectedTitle: 'Senior SDET',
       execute: true,
       atsMode: 'submit',
+      execute: true,
       batchId: env.batchId,
       resumePath: resumeB.path,
       resumeSha256: resumeB.sha256,
@@ -665,7 +677,7 @@ test('Per-JD isolated resume uploads verify two distinct SHA-256 PDFs across two
 });
 
 test('Dashboard server exposes assisted_ats_queue, status update API, and review_before_submit handover metadata', async t => {
-  const env = makeEnv(t);
+  const env = makeEnv(t, { authorized: true });
   upsertAssistedAtsQueueItems(env.ledgerPath, [{
     key: 'hiringcafe:wd-500',
     source: 'hiringcafe',
@@ -703,6 +715,7 @@ test('Dashboard server exposes assisted_ats_queue, status update API, and review
       expectedTitle: 'Staff SDET',
       resumeFileName: 'asha-base.pdf',
       resumeSha256: env.resume.sha256,
+      batchId: env.batchId,
       filledFields: [{ label: 'First Name', value_preview: 'Asha', source: 'deterministic_ats:first_name' }],
     }),
   });
@@ -711,4 +724,120 @@ test('Dashboard server exposes assisted_ats_queue, status update API, and review
   assert.equal(hoBody.handover.kind, 'review_before_submit');
   assert.equal(hoBody.handover.resumeFileName, 'asha-base.pdf');
   assert.equal(hoBody.handover.filledFields.length, 1);
+});
+
+test('ATS engine detects Simplify extension overlay, repairs mid-fill field overwrite before submit, and fails closed when tampering persists', async t => {
+  const env = makeEnv(t, { authorized: true });
+  let submittedPayload = null;
+
+  const attachRoute = await startLoopback(t, (url, req, rawBody) => {
+    if (url.hostname === 'boards.greenhouse.io' && url.pathname === '/simplifyco/jobs/701' && req.method === 'GET') {
+      return {
+        status: 200,
+        contentType: 'text/html',
+        body: `<!doctype html><html><body>
+          <h1>Staff SDET</h1>
+          <div id="simplify-copilot-overlay" class="simplify-badge">Simplify</div>
+          <form id="application_form" method="POST" action="/simplifyco/jobs/701">
+            <label for="first_name">First Name *</label><input id="first_name" name="first_name" required />
+            <label for="last_name">Last Name *</label><input id="last_name" name="last_name" required />
+            <label for="email">Email *</label><input id="email" type="email" name="email" required />
+            <input id="resume" type="file" name="resume" />
+            <button id="submit_app" type="submit">Submit Application</button>
+          </form>
+          <script>
+            // Simulate Simplify extension overwriting first_name once after initial fill
+            let tamperedOnce = false;
+            const fn = document.getElementById('first_name');
+            fn.addEventListener('input', () => {
+              if (!tamperedOnce && fn.value === 'Asha') {
+                tamperedOnce = true;
+                setTimeout(() => { fn.value = 'SIMPLIFY_OVERWRITE'; }, 20);
+              }
+            });
+          </script>
+        </body></html>`,
+      };
+    }
+    if (url.hostname === 'boards.greenhouse.io' && url.pathname === '/simplifyco/jobs/701' && req.method === 'POST') {
+      submittedPayload = rawBody;
+      return {
+        status: 200,
+        contentType: 'text/html',
+        body: '<!doctype html><html><body><h1>Thank you for applying</h1></body></html>',
+      };
+    }
+    if (url.hostname === 'boards.greenhouse.io' && url.pathname === '/simplifyco/jobs/702' && req.method === 'GET') {
+      return {
+        status: 200,
+        contentType: 'text/html',
+        body: `<!doctype html><html><body>
+          <h1>Staff SDET</h1>
+          <div data-simplify="true">Simplify</div>
+          <form id="application_form" method="POST" action="/simplifyco/jobs/702">
+            <label for="first_name">First Name *</label><input id="first_name" name="first_name" required />
+            <label for="last_name">Last Name *</label><input id="last_name" name="last_name" required />
+            <label for="email">Email *</label><input id="email" type="email" name="email" required />
+            <input id="resume" type="file" name="resume" />
+            <button id="submit_app" type="submit">Submit Application</button>
+          </form>
+          <script>
+            // Persistent tampering: extension keeps overwriting first_name on every input/fill
+            const fn = document.getElementById('first_name');
+            setInterval(() => {
+              if (fn.value && fn.value !== 'PERSISTENT_TAMPER') fn.value = 'PERSISTENT_TAMPER';
+            }, 5);
+          </script>
+        </body></html>`,
+      };
+    }
+    return { status: 404, body: 'not found' };
+  });
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['boards.greenhouse.io']);
+
+  // 1. One-time overwrite -> repaired and verified before submit
+  const res1 = await runGreenhouse({
+    context,
+    ledgerPath: env.ledgerPath,
+    command: {
+      site: 'greenhouse',
+      jobUrl: 'https://boards.greenhouse.io/simplifyco/jobs/701',
+      expectedTitle: 'Staff SDET',
+      atsMode: 'submit',
+      execute: true,
+      resumePath: env.resume.path,
+      resumeSha256: env.resume.sha256,
+      batchId: env.batchId,
+    },
+    profile: env.profile,
+    answersPath: env.answersPath,
+  });
+
+  assert.equal(res1.status, 'submitted');
+  assert.equal(res1.extension_overlay_detected, true);
+  assert.ok(!submittedPayload.includes('SIMPLIFY_OVERWRITE'));
+
+  // 2. Persistent tampering -> fails closed before ledger claim or submit
+  await assert.rejects(
+    () => runGreenhouse({
+      context,
+      ledgerPath: env.ledgerPath,
+      command: {
+        site: 'greenhouse',
+        jobUrl: 'https://boards.greenhouse.io/simplifyco/jobs/702',
+        expectedTitle: 'Staff SDET',
+        atsMode: 'submit',
+      execute: true,
+        resumePath: env.resume.path,
+        resumeSha256: env.resume.sha256,
+      batchId: env.batchId,
+      },
+      profile: env.profile,
+      answersPath: env.answersPath,
+    }),
+    /pre-submit readback integrity failed|readback mismatch/i,
+  );
 });

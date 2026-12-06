@@ -394,3 +394,84 @@ test('runAutonomousBatch routes HiringCafe Tier-1 jobs into Greenhouse preflight
   assert.equal(batchResult.assisted_ats_queue.length, 1);
   assert.equal(batchResult.assisted_ats_queue[0].ats, 'workday');
 });
+
+test('discoverHiringCafeJobs skips assisted_ats_queue jobs with status applied_manual or dismissed by key or normalized apply_url', async t => {
+  const env = makeEnv(t);
+  const ledger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  // Seed assisted_ats_queue with one applied_manual (matched by key) and one dismissed (matched by normalized apply_url)
+  ledger.assisted_ats_queue = [
+    {
+      key: 'hiringcafe:wd-applied-1',
+      apply_url: 'https://example.wd5.myworkdayjobs.com/en-US/Ext/job/Applied-1',
+      status: 'applied_manual',
+    },
+    {
+      key: 'other:key-not-matching',
+      apply_url: 'https://example.wd5.myworkdayjobs.com/en-US/Ext/job/Dismissed-2/',
+      status: 'dismissed',
+    },
+  ];
+  writeFileSync(env.ledgerPath, JSON.stringify(ledger, null, 2));
+
+  const attachRoute = await startLoopback(t, url => {
+    if (url.hostname === 'hiring.cafe' && url.pathname === '/api/search-jobs') {
+      return {
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          results: [
+            {
+              id: 'wd-applied-1',
+              title: 'Staff QA Engineer',
+              company: 'AppliedCo',
+              location: 'Remote',
+              apply_url: 'https://example.wd5.myworkdayjobs.com/en-US/Ext/job/Applied-1',
+            },
+            {
+              id: 'wd-dismissed-2',
+              title: 'Senior SDET',
+              company: 'DismissedCo',
+              location: 'Remote',
+              apply_url: 'https://example.wd5.myworkdayjobs.com/en-US/Ext/job/Dismissed-2#section',
+            },
+            {
+              id: 'gh-fresh-3',
+              title: 'Automation Engineer',
+              company: 'FreshCo',
+              location: 'Remote',
+              apply_url: 'https://boards.greenhouse.io/freshco/jobs/333333',
+            },
+          ],
+        }),
+      };
+    }
+    if (url.hostname === 'hiring.cafe') {
+      return {
+        status: 200,
+        contentType: 'text/html',
+        body: `<!doctype html><html><body>
+          <script>
+            fetch('/api/search-jobs', { method: 'POST', body: '{}' }).catch(() => {});
+          </script>
+        </body></html>`,
+      };
+    }
+    return { status: 404, body: 'not found' };
+  });
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['hiring.cafe']);
+
+  const res = await discoverHiringCafeJobs({
+    context,
+    ledgerPath: env.ledgerPath,
+    searchUrl: 'https://hiring.cafe/',
+    seen: new Set(),
+    limit: 5,
+  });
+
+  assert.equal(res.skipped_seen, 2);
+  assert.equal(res.jobs.length, 1);
+  assert.equal(res.jobs[0].posting_id, 'freshco:333333');
+});

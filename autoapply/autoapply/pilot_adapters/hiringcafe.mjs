@@ -317,19 +317,27 @@ export async function discoverHiringCafeJobs({
   page.setDefaultTimeout(15000);
 
   const capturedApiItems = [];
+  const observedJsonResponses = [];
   let apiCapturedResolve = null;
   const apiCapturedPromise = new Promise(resolve => { apiCapturedResolve = resolve; });
 
   const onResponse = async response => {
     try {
       const url = response.url();
-      if (!/\/api\/(?:v\d+\/)?(?:search-jobs|jobs\/search)/i.test(url)) return;
       if (response.status() < 200 || response.status() >= 300) return;
       const contentType = response.headers()['content-type'] || '';
       if (!contentType.includes('json')) return;
+      if (!/hiring\.cafe|hiringcafe\.com|127\.0\.0\.1|localhost|\/api\//i.test(url)) return;
       const body = await response.json().catch(() => null);
+      if (observedJsonResponses.length < 10) {
+        const u = new URL(url);
+        observedJsonResponses.push({
+          path: u.pathname,
+          keys: body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body).slice(0, 10) : (Array.isArray(body) ? [`array(${body.length})`] : []),
+        });
+      }
       const items = extractJobsArrayFromApiPayload(body);
-      if (items.length > 0) {
+      if (items.length > 0 && items.some(it => it && typeof it === 'object' && (it.apply_url || it.applyUrl || it.job_information || it.v5_processed_job_data))) {
         capturedApiItems.push(...items);
         apiCapturedResolve?.(true);
       }
@@ -343,9 +351,8 @@ export async function discoverHiringCafeJobs({
     await page.goto(feedUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await Promise.race([
       apiCapturedPromise,
-      page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => null),
-      page.locator('[data-job-id], a[data-apply-url], a[href*="/job/"], a[href*="/viewjob/"]').first()
-        .waitFor({ state: 'visible', timeout: 6000 })
+      page.locator('[data-job-id], a[data-apply-url], a[href*="/job/"], a[href*="/viewjob/"], a:has-text("Apply Directly"), button:has-text("Apply Directly")').first()
+        .waitFor({ state: 'visible', timeout: 12000 })
         .catch(() => null),
     ]);
     // Brief settle so any in-flight JSON parse callback completes.
@@ -363,34 +370,74 @@ export async function discoverHiringCafeJobs({
         const cards = [...document.querySelectorAll(
           '[data-job-id], [data-testid="job-card"], article[class*="job" i], [class*="job-card" i], [class*="jobCard" i]',
         )];
-        return cards.map(card => {
-          const id = norm(card.getAttribute('data-job-id') || '');
-          const titleEl = card.querySelector('h1, h2, h3, h4, [class*="title" i], [data-testid*="title" i]');
-          const companyEl = card.querySelector('[class*="company" i], [data-testid*="company" i]');
-          const locEl = card.querySelector('[class*="location" i], [data-testid*="location" i]');
-          const salaryEl = card.querySelector('[class*="salary" i], [class*="comp" i], [data-testid*="salary" i]');
-          const applyAnchor = card.querySelector(
-            'a[data-apply-url], a[href*="greenhouse.io"], a[href*="lever.co"], a[href*="ashbyhq.com"], a[href*="myworkdayjobs.com"], a[class*="apply" i], a[target="_blank"]',
-          );
-          const hcAnchor = card.querySelector('a[href*="/job/"], a[href*="/viewjob/"]');
-          const applyUrl = norm(applyAnchor?.getAttribute('data-apply-url') || applyAnchor?.href || '');
-          const hcHref = norm(hcAnchor?.href || '');
-          let derivedId = id;
-          if (!derivedId && hcHref) {
-            const m = /\/(?:job|viewjob)\/([A-Za-z0-9_-]+)/.exec(hcHref);
-            if (m) derivedId = m[1];
+        if (cards.length > 0) {
+          return cards.map(card => {
+            const id = norm(card.getAttribute('data-job-id') || '');
+            const titleEl = card.querySelector('h1, h2, h3, h4, [class*="title" i], [data-testid*="title" i]');
+            const companyEl = card.querySelector('[class*="company" i], [data-testid*="company" i]');
+            const locEl = card.querySelector('[class*="location" i], [data-testid*="location" i]');
+            const salaryEl = card.querySelector('[class*="salary" i], [class*="comp" i], [data-testid*="salary" i]');
+            const applyAnchor = card.querySelector(
+              'a[data-apply-url], a[href*="greenhouse.io"], a[href*="lever.co"], a[href*="ashbyhq.com"], a[href*="myworkdayjobs.com"], a[class*="apply" i], a[target="_blank"]',
+            );
+            const hcAnchor = card.querySelector('a[href*="/job/"], a[href*="/viewjob/"]');
+            const applyUrl = norm(applyAnchor?.getAttribute('data-apply-url') || applyAnchor?.href || '');
+            const hcHref = norm(hcAnchor?.href || '');
+            let derivedId = id;
+            if (!derivedId && hcHref) {
+              const m = /\/(?:job|viewjob)\/([A-Za-z0-9_-]+)/.exec(hcHref);
+              if (m) derivedId = m[1];
+            }
+            return {
+              id: derivedId,
+              hiringcafe_url: hcHref,
+              title: norm(titleEl?.innerText || ''),
+              company: norm(companyEl?.innerText || ''),
+              location: norm(locEl?.innerText || ''),
+              salary_text: norm(salaryEl?.innerText || ''),
+              apply_url: applyUrl,
+              description: norm(card.innerText || '').slice(0, 800),
+            };
+          }).filter(item => item.apply_url);
+        }
+
+        // Fallback 2: HiringCafe.com "Apply Directly" anchors (use textContent to handle nested SVG/spans)
+        const directAnchors = [...document.querySelectorAll('a[href]')]
+          .filter(a => {
+            const txt = norm(a.textContent || a.innerText);
+            const href = a.href || '';
+            return /\bapply\s+directly\b/i.test(txt) ||
+              /greenhouse\.io\/[^/]+\/jobs\/|jobs\.lever\.co\/|jobs\.ashbyhq\.com\/|myworkdayjobs\.com\//i.test(href);
+          });
+        const seenHref = new Set();
+        return directAnchors.map(anchor => {
+          const applyUrl = norm(anchor.href || '');
+          if (!applyUrl || seenHref.has(applyUrl)) return null;
+          seenHref.add(applyUrl);
+          // Walk up to the enclosing job card (bounded to avoid grabbing whole page)
+          let card = anchor.parentElement;
+          for (let depth = 0; depth < 6 && card && card !== document.body; depth += 1) {
+            const txt = norm(card.innerText || '');
+            if (txt.length >= 60 && txt.length <= 2500) break;
+            card = card.parentElement;
           }
+          const cardText = norm(card?.innerText || '');
+          const lines = (card?.innerText || '').split('\n').map(l => norm(l)).filter(Boolean);
+          const title = lines.find(l => l.length >= 4 && l.length <= 120 && !/^(?:\d+[hdm]|apply directly|save|mark applied|job posting|view all)$/i.test(l)) || '';
+          const hcAnchor = card?.querySelector('a[href*="/job/"], a[href*="/viewjob/"]');
+          const hcHref = norm(hcAnchor?.href || '');
+          const m = /\/(?:job|viewjob)\/([A-Za-z0-9_-]+)/.exec(hcHref);
           return {
-            id: derivedId,
+            id: m ? m[1] : '',
             hiringcafe_url: hcHref,
-            title: norm(titleEl?.innerText || ''),
-            company: norm(companyEl?.innerText || ''),
-            location: norm(locEl?.innerText || ''),
-            salary_text: norm(salaryEl?.innerText || ''),
+            title,
+            company: '',
+            location: '',
+            salary_text: '',
             apply_url: applyUrl,
-            description: norm(card.innerText || '').slice(0, 800),
+            description: cardText.slice(0, 800),
           };
-        }).filter(item => item.apply_url);
+        }).filter(Boolean);
       });
     }
 
@@ -403,15 +450,43 @@ export async function discoverHiringCafeJobs({
       ? jobFilters.max_per_company_per_batch
       : null;
 
+    const closedAssistedKeys = new Set();
+    const closedAssistedUrls = new Set();
+    const normalizeApplyUrl = rawUrl => {
+      const s = String(rawUrl ?? '').trim();
+      if (!s) return '';
+      try {
+        const u = new URL(s);
+        u.hash = '';
+        return u.toString().replace(/\/+$/, '').toLowerCase();
+      } catch {
+        return s.replace(/\/+$/, '').toLowerCase();
+      }
+    };
+    if (Array.isArray(ledger?.assisted_ats_queue)) {
+      for (const entry of ledger.assisted_ats_queue) {
+        if (entry?.status === 'applied_manual' || entry?.status === 'dismissed') {
+          if (entry.key) closedAssistedKeys.add(String(entry.key));
+          const normUrl = normalizeApplyUrl(entry.apply_url);
+          if (normUrl) closedAssistedUrls.add(normUrl);
+        }
+      }
+    }
+
     for (const raw of rawItems) {
       const normalized = normalizeHiringCafeItem(raw);
       if (!normalized) continue;
 
       const atsInfo = classifyAtsDestination(normalized.apply_url);
 
-      // Dual-key deduplication: skip if EITHER HiringCafe ID OR destination ATS canonical key was seen/blocked.
+      // Dual-key deduplication: skip if EITHER HiringCafe ID OR destination ATS canonical key was seen/blocked,
+      // or if already closed in assisted_ats_queue (applied_manual / dismissed) by key or normalized apply_url.
       const keysToCheck = [normalized.hiringCafeKey, atsInfo.canonicalKey].filter(Boolean);
-      const isDuplicate = keysToCheck.some(k => seen.has(k) || (ledger && isAttemptKeyBlocked(ledger, k)));
+      const normalizedApplyUrl = normalizeApplyUrl(normalized.apply_url);
+      const isClosedAssisted = keysToCheck.some(k => closedAssistedKeys.has(k))
+        || (normalizedApplyUrl && closedAssistedUrls.has(normalizedApplyUrl));
+      const isDuplicate = isClosedAssisted
+        || keysToCheck.some(k => seen.has(k) || (ledger && isAttemptKeyBlocked(ledger, k)));
       if (isDuplicate) {
         skippedSeen += 1;
         continue;
@@ -488,6 +563,7 @@ export async function discoverHiringCafeJobs({
       skipped_filtered: skippedFiltered,
       jobs: tier1Only ? tier1Jobs : [...tier1Jobs],
       assisted_queue: tier2Queue,
+      ...(rawItems.length === 0 && observedJsonResponses.length > 0 ? { observed_json: observedJsonResponses } : {}),
     };
   } finally {
     page.off('response', onResponse);

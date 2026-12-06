@@ -17,10 +17,11 @@ const hosts = {
   hirist: ['hirist.com', 'www.hirist.com'],
   instahyre: ['instahyre.com', 'www.instahyre.com'],
   naukri: ['naukri.com', 'www.naukri.com'],
-  hiringcafe: ['hiring.cafe', 'www.hiring.cafe'],
+  hiringcafe: ['hiring.cafe', 'www.hiring.cafe', 'hiringcafe.com', 'www.hiringcafe.com'],
   greenhouse: ['boards.greenhouse.io', 'job-boards.greenhouse.io'],
   lever: ['jobs.lever.co'],
   ashby: ['jobs.ashbyhq.com'],
+  workday: ['myworkdayjobs.com', 'myworkdaysite.com'],
 };
 const paths = {
   cutshort: /^\/job\/[A-Za-z0-9][A-Za-z0-9-]*-([A-Za-z0-9]+)\/?$/,
@@ -31,6 +32,7 @@ const paths = {
   greenhouse: /^\/([A-Za-z0-9_-]+)\/jobs\/(\d+)(?:\/.*)?$/,
   lever: /^\/([A-Za-z0-9_.-]+)\/([0-9a-f-]{8,})(?:\/apply)?\/?$/i,
   ashby: /^\/([A-Za-z0-9_.-]+)\/([0-9a-f-]{8,})(?:\/application)?\/?$/i,
+  workday: /^\/(?:[a-z]{2}(?:-[A-Z]{2})?\/)?[^/]+\/job\/.+$/,
 };
 const CANONICAL_ORIGINS = {
   cutshort: 'https://cutshort.io',
@@ -51,13 +53,23 @@ const LOCK_WAIT_SAB = new Int32Array(new SharedArrayBuffer(4));
 
 export function canonicalJob(site, rawUrl) {
   const url = new URL(rawUrl);
+  const hostOk = site === 'workday'
+    ? /^[a-z0-9-]+\.(?:wd\d+\.)?(?:myworkdayjobs|myworkdaysite)\.com$/i.test(url.hostname)
+    : hosts[site]?.includes(url.hostname);
   if (!Object.hasOwn(hosts, site) || url.protocol !== 'https:' ||
-      !hosts[site].includes(url.hostname) || url.username || url.password ||
+      !hostOk || url.username || url.password ||
       url.port) throw Error('Unsupported job destination');
   const match = paths[site].exec(url.pathname);
   if (!match) throw Error('Unsupported job posting path');
-  const posting_id = match[2] ? `${match[1]}:${match[2]}` : match[1];
-  const origin = site === 'greenhouse' ? `https://${url.hostname}` : CANONICAL_ORIGINS[site];
+  let posting_id;
+  if (site === 'workday') {
+    const tenant = url.hostname.split('.')[0].toLowerCase();
+    const lastSeg = url.pathname.replace(/\/apply\/?$/i, '').replace(/\/$/, '').split('/').pop();
+    posting_id = `${tenant}:${lastSeg}`;
+  } else {
+    posting_id = match[2] ? `${match[1]}:${match[2]}` : match[1];
+  }
+  const origin = (site === 'greenhouse' || site === 'workday') ? `https://${url.hostname}` : CANONICAL_ORIGINS[site];
   const cleanPath = url.pathname.replace(/\/$/, '');
   return {
     site, posting_id, key: `${site}:${posting_id}`,
@@ -386,7 +398,7 @@ const FACT_TO_CUTSHORT_MAP = [
 ];
 const ALLOWED_QA_SITES = new Set([
   'all', 'naukri', 'hirist', 'cutshort', 'instahyre',
-  'hiringcafe', 'greenhouse', 'lever', 'ashby',
+  'hiringcafe', 'greenhouse', 'lever', 'ashby', 'workday',
 ]);
 const ALLOWED_QA_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'chip']);
 const ALLOWED_OPENROUTER_PURPOSES = new Set(['facts', 'requirements']);

@@ -28,6 +28,7 @@ const ALLOWED_CONTROL_ACTIONS = new Set([
   'dry_run',
   'run_batch',
   'auto_reconcile',
+  'discover_hiringcafe',
 ]);
 
 /**
@@ -106,6 +107,66 @@ function buildCutshortPreferences(ledger) {
     }
   }
   return base;
+}
+
+function buildSimplifySyncSummary(ledger) {
+  const facts = ledger?.candidate_facts && typeof ledger.candidate_facts === 'object' ? ledger.candidate_facts : {};
+  const cutshort = buildCutshortPreferences(ledger);
+  const pick = (...vals) => vals.find((v) => v !== undefined && v !== null && v !== '') ?? null;
+
+  const candidate = pick(ledger?.candidate, facts.candidate, cutshort.candidate);
+  const nameParts = typeof candidate === 'string' && candidate.trim() ? candidate.trim().split(/\s+/) : [];
+  const fallbackFirst = nameParts.length > 0 ? nameParts[0] : null;
+  const fallbackLast = nameParts.length > 1 ? nameParts.slice(1).join(' ') : null;
+
+  const summary = {
+    candidate,
+    email: pick(ledger?.email, facts.email, cutshort.email),
+    first_name: pick(facts.first_name, fallbackFirst),
+    last_name: pick(facts.last_name, fallbackLast),
+    city: pick(facts.city, facts.current_city, cutshort.current_city),
+    current_company: pick(facts.current_company, facts.current_employer),
+    college: pick(facts.college, cutshort.college),
+    linkedin_url: pick(facts.linkedin_url, cutshort.linkedin_url),
+    github_url: pick(facts.github_url),
+    portfolio_url: pick(facts.portfolio_url, facts.website_url),
+    work_authorization: pick(facts.work_authorization),
+    requires_sponsorship: facts.requires_sponsorship ?? null,
+    eeo_default_decline: facts.eeo_default_decline ?? null,
+    experience_years: pick(facts.experience_years, facts.total_experience_years, cutshort.experience_years),
+    relevant_experience_years: pick(facts.relevant_experience_years),
+    current_ctc_lpa: pick(facts.current_ctc_lpa, cutshort.current_salary_lpa),
+    expected_ctc_lpa: pick(facts.expected_ctc_lpa, cutshort.desired_salary_lpa),
+    notice_days: pick(facts.notice_days, facts.notice_period_days, cutshort.notice_period_days),
+    notice_period_label: pick(facts.notice_period_label, cutshort.notice_period_label),
+    notice_end_date: pick(facts.notice_end_date, facts.last_working_day, cutshort.notice_end_date),
+    work_mode: pick(facts.work_mode),
+    preferred_locations: Array.isArray(facts.preferred_locations) ? facts.preferred_locations : [],
+    relocation_cities: Array.isArray(facts.relocation_cities) ? facts.relocation_cities : [],
+    skill_experience_years: facts.skill_experience_years && typeof facts.skill_experience_years === 'object' && !Array.isArray(facts.skill_experience_years)
+      ? facts.skill_experience_years
+      : {},
+  };
+
+  const lines = [];
+  for (const [k, v] of Object.entries(summary)) {
+    if (v === null || v === undefined || v === '') continue;
+    if (Array.isArray(v)) {
+      if (v.length > 0) lines.push(`${k}: ${v.join(', ')}`);
+    } else if (typeof v === 'object') {
+      const entries = Object.entries(v);
+      if (entries.length > 0) {
+        lines.push(`${k}: ${entries.map(([sk, sv]) => `${sk}=${sv}`).join(', ')}`);
+      }
+    } else {
+      lines.push(`${k}: ${v}`);
+    }
+  }
+
+  return {
+    ...summary,
+    formatted_text: lines.join('\n'),
+  };
 }
 
 function buildPortalResumeCache(ledger) {
@@ -600,6 +661,12 @@ export async function startDashboardServer({
         const handover = handoverStore.create(body);
         broadcast('handover_created', { token: handover.token, handover });
         sendJson(res, 201, { token: handover.token, handover });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/simplify-sync-summary') {
+        const ledger = readLedgerSafe(resolvedLedgerPath);
+        sendJson(res, 200, buildSimplifySyncSummary(ledger));
         return;
       }
 

@@ -27,6 +27,8 @@ export const DEFAULT_ALLOWED_HOSTS = [
 export const ATS_ALLOWED_HOSTS = [
   'hiring.cafe',
   'www.hiring.cafe',
+  'hiringcafe.com',
+  'www.hiringcafe.com',
   'boards.greenhouse.io',
   'job-boards.greenhouse.io',
   'jobs.lever.co',
@@ -630,6 +632,12 @@ export async function runPilot(config) {
           context,
           site: command.site,
           searchUrl: command.searchUrl,
+          searchState: command.searchState,
+          query: command.query,
+          location: command.location,
+          locations: command.locations,
+          workplaceTypes: command.workplaceTypes,
+          seniorityLevels: command.seniorityLevels,
           ledgerPath,
           limit: command.limit ?? 3,
         }));
@@ -687,7 +695,7 @@ export async function runPilot(config) {
           announce({ benchmark_path: file });
         }
       } else if (command.op === 'run') {
-        if (!['cutshort', 'hirist', 'naukri', 'instahyre', 'greenhouse', 'lever', 'ashby'].includes(command.site)) {
+        if (!['cutshort', 'hirist', 'naukri', 'instahyre', 'greenhouse', 'lever', 'ashby', 'workday'].includes(command.site)) {
           throw Error('Site not authorized');
         }
         const adapter = await import(`../autoapply/pilot_adapters/${command.site}.mjs?t=${Date.now()}`);

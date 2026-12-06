@@ -628,6 +628,58 @@ async function fillSingleAtsField(page, field, value) {
   throw Error(`Unsupported ATS control type: ${field.type}`);
 }
 
+const READBACK_INTEGRITY_TYPES = new Set(['text', 'textarea', 'select', 'radio', 'checkbox']);
+
+async function detectExtensionOverlay(page) {
+  return page.evaluate(() => Boolean(
+    document.querySelector('[id*="simplify" i], [class*="simplify" i], [data-simplify]'),
+  )).catch(() => false);
+}
+
+async function readBackFieldMatches(page, field, expectedValue) {
+  const locator = page.locator(`[data-autoapply-field="${field.fieldId}"]`);
+  const valStr = normalize(expectedValue);
+
+  if (field.type === 'text' || field.type === 'textarea') {
+    const readback = normalize(await locator.first().inputValue());
+    return readback === valStr;
+  }
+  if (field.type === 'select') {
+    const selected = normalize(await locator.first().locator('option:checked').innerText());
+    return selected.toLowerCase() === valStr.toLowerCase();
+  }
+  if (field.type === 'radio') {
+    const allRadios = await locator.all();
+    for (const radio of allRadios) {
+      const optLabel = normalize(await radio.getAttribute('data-autoapply-option'));
+      if (optLabel.toLowerCase() === valStr.toLowerCase()) {
+        return radio.isChecked();
+      }
+    }
+    return false;
+  }
+  if (field.type === 'checkbox') {
+    const shouldCheck = /^(?:yes|true|agree|accept|checked|1)$/i.test(valStr);
+    return (await locator.first().isChecked()) === shouldCheck;
+  }
+  return true;
+}
+
+async function verifyAndRepairFilledFields(page, filledRecords) {
+  for (const { field, expectedValue } of filledRecords) {
+    if (!READBACK_INTEGRITY_TYPES.has(field.type)) continue;
+    const ok = await readBackFieldMatches(page, field, expectedValue);
+    if (ok) continue;
+
+    // Extension or DOM-race overwrote the field mid-fill: re-apply once and re-verify.
+    await fillSingleAtsField(page, field, expectedValue);
+    const reverified = await readBackFieldMatches(page, field, expectedValue);
+    if (!reverified) {
+      throw Error(`ATS pre-submit readback integrity failed on "${field.label}" (possible extension DOM race)`);
+    }
+  }
+}
+
 async function uploadIsolatedResume(page, resume, { resumeSelector = 'input[type="file"]' } = {}) {
   const fileInput = page.locator(resumeSelector).first();
   await fileInput.waitFor({ state: 'attached', timeout: 15000 });
@@ -786,6 +838,7 @@ export async function runTier1AtsApplication({
     }
 
     const filledSummary = [];
+    const filledRecords = [];
     const skippedOptional = [];
     const unresolvedForOpenRouter = [];
     const pendingResolutions = new Map();
@@ -967,6 +1020,7 @@ export async function runTier1AtsApplication({
       }
 
       const written = await fillSingleAtsField(page, field, res.value);
+      filledRecords.push({ field, expectedValue: written });
       filledSummary.push({
         label: field.label,
         type: field.type,
@@ -983,7 +1037,11 @@ export async function runTier1AtsApplication({
       }
     }
 
-    // 8. Draft-before-submit review gate
+    // 8. Pre-draft / pre-submit extension overlay detection & readback integrity pass
+    let extensionOverlayDetected = await detectExtensionOverlay(page);
+    await verifyAndRepairFilledFields(page, filledRecords);
+
+    // 9. Draft-before-submit review gate
     if (atsMode === 'draft') {
       if (typeof requestHandover !== 'function') {
         throw Error('Draft mode requires requestHandover for review_before_submit confirmation');
@@ -999,6 +1057,7 @@ export async function runTier1AtsApplication({
         resumeSha256: resumeUpload.sha256,
         filledFields: filledSummary,
         skippedOptional,
+        extensionOverlayDetected,
         reason: 'Draft ATS form filled; awaiting explicit user approval before clicking Submit.',
         instructions: 'Inspect the filled ATS form in Chrome, then click Approve & Submit or Abort.',
       });
@@ -1010,6 +1069,7 @@ export async function runTier1AtsApplication({
           url: page.url(),
           ats_mode: atsMode,
           submitted: false,
+          extension_overlay_detected: extensionOverlayDetected,
           filled_fields: filledSummary,
           skipped_optional: skippedOptional,
           resume_upload: resumeUpload,
@@ -1017,7 +1077,7 @@ export async function runTier1AtsApplication({
       }
     }
 
-    // 9. Re-check human gate immediately before claiming attempt
+    // 10. Re-check human gate immediately before claiming attempt
     await pauseForHumanGate(page, {
       site,
       stage: 'pre_submit',
@@ -1025,6 +1085,8 @@ export async function runTier1AtsApplication({
       requestHandover,
       rateGovernor,
     });
+    extensionOverlayDetected = extensionOverlayDetected || await detectExtensionOverlay(page);
+    await verifyAndRepairFilledFields(page, filledRecords);
 
     // 10. Atomic ledger claim (one executor per attempt)
     const attempt = claimPilotAttempt(ledgerPath, {
@@ -1078,6 +1140,7 @@ export async function runTier1AtsApplication({
       expected_title: command.expectedTitle,
       ats_mode: atsMode,
       status: finalStatus,
+      extension_overlay_detected: extensionOverlayDetected,
       resume_upload: resumeUpload,
       shared_profile_asset: false,
       filled_fields: filledSummary,
@@ -1099,6 +1162,7 @@ export async function runTier1AtsApplication({
       attemptId: attempt.id,
       evidencePath,
       ats_mode: atsMode,
+      extension_overlay_detected: extensionOverlayDetected,
       resume_upload: resumeUpload,
       filled_fields: filledSummary,
       skipped_optional: skippedOptional,

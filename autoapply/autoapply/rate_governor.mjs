@@ -1,6 +1,6 @@
 const KNOWN_PORTALS = [
   'hirist', 'naukri', 'cutshort', 'instahyre',
-  'hiringcafe', 'greenhouse', 'lever', 'ashby',
+  'hiringcafe', 'greenhouse', 'lever', 'ashby', 'workday',
 ];
 const VALID_STATES = new Set([
   'closed',
@@ -20,9 +20,12 @@ const FIRST_PARTY_HOST_SUFFIXES = [
   'cutshort.io',
   'instahyre.com',
   'hiring.cafe',
+  'hiringcafe.com',
   'greenhouse.io',
   'lever.co',
   'ashbyhq.com',
+  'myworkdayjobs.com',
+  'myworkdaysite.com',
 ];
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 

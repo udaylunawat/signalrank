@@ -38,6 +38,7 @@ const adapters = {
   greenhouse: () => import(`./pilot_adapters/greenhouse.mjs?t=${Date.now()}`),
   lever: () => import(`./pilot_adapters/lever.mjs?t=${Date.now()}`),
   ashby: () => import(`./pilot_adapters/ashby.mjs?t=${Date.now()}`),
+  workday: () => import(`./pilot_adapters/workday.mjs?t=${Date.now()}`),
 };
 
 function slugify(value) {
