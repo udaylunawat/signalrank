@@ -663,7 +663,7 @@
           <div class="card">
             <div class="kpi-label">Saved Q&amp;A Rules</div>
             <div class="kpi-value" id="kpiQaCount">0</div>
-            <div class="kpi-meta">Reusable portal form answers</div>
+            <div class="kpi-meta" id="kpiQaMeta">0 saved answers · 0 LLM calls saved</div>
           </div>
           <div class="card">
             <div class="kpi-label">Pending Assistance</div>
@@ -1057,6 +1057,29 @@
             </table>
           </div>
         </div>
+
+        <div class="card" id="openrouterCacheCard" style="margin-top:18px;">
+          <div class="card-title">
+            <span>Learned OpenRouter Fact Mappings</span>
+            <div class="header-actions">
+              <span class="pill pill-muted" id="openrouterCacheSummaryPill">0 mappings · 0 LLM calls saved</span>
+              <button class="btn btn-sm" id="clearUnpinnedCacheBtn" type="button">Clear Unpinned</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Question &amp; Aliases</th>
+                  <th>Mapped Fact &amp; Live Preview</th>
+                  <th>Status &amp; Hits</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="openrouterCacheTableBody"></tbody>
+            </table>
+          </div>
+        </div>
       </section>
     </main>
   </div>
@@ -1269,7 +1292,9 @@
         }
 
         const qaList = d.saved_form_answers || [];
+        const hitsSaved = d.openrouter_cache_stats?.total_hits_saved ?? 0;
         el('kpiQaCount').textContent = String(qaList.length);
+        el('kpiQaMeta').textContent = `${qaList.length} saved answers · ${hitsSaved} LLM calls saved`;
         el('qaBadge').textContent = String(qaList.length);
 
         const pending = d.pending_handovers || [];
@@ -1914,12 +1939,216 @@
         }
       }
 
+      function formatFactPreview(facts, factId) {
+        if (!factId) {
+          return 'Unmapped (negative cache)';
+        }
+        let val;
+        if (facts && Object.prototype.hasOwnProperty.call(facts, factId)) {
+          val = facts[factId];
+        } else if (facts && String(factId).includes('.')) {
+          val = String(factId).split('.').reduce((acc, part) => (
+            acc && typeof acc === 'object' ? acc[part] : undefined
+          ), facts);
+        }
+        if (val === undefined || val === null || val === '') {
+          return 'Live: (not set in candidate_facts)';
+        }
+        if (Array.isArray(val)) {
+          return `Live: ${val.join(', ')}`;
+        }
+        if (typeof val === 'object') {
+          return `Live: ${JSON.stringify(val)}`;
+        }
+        return `Live: ${String(val)}`;
+      }
+
+      function renderOpenRouterCache() {
+        const entries = Array.isArray(state.data?.openrouter_fact_map_cache)
+          ? state.data.openrouter_fact_map_cache
+          : [];
+        const stats = state.data?.openrouter_cache_stats || {};
+        const total = stats.total ?? entries.length;
+        const hitsSaved = stats.total_hits_saved ?? entries.reduce((sum, item) => sum + (Number(item?.hit_count) || 0), 0);
+        el('openrouterCacheSummaryPill').textContent = `${total} mappings · ${hitsSaved} LLM calls saved`;
+
+        const tbody = el('openrouterCacheTableBody');
+        tbody.replaceChildren();
+        if (entries.length === 0) {
+          const tr = document.createElement('tr');
+          const td = document.createElement('td');
+          td.colSpan = 4;
+          td.className = 'empty-state';
+          td.textContent = 'No learned OpenRouter fact mappings yet.';
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+
+        const facts = state.data?.candidate_facts || {};
+        const factKeys = Object.keys(facts);
+
+        for (const entry of entries) {
+          const tr = document.createElement('tr');
+          tr.dataset.cacheId = String(entry.id || '');
+
+          // 1. Question & Aliases
+          const tdQuestion = document.createElement('td');
+          const qMain = document.createElement('div');
+          qMain.style.fontWeight = '500';
+          qMain.textContent = entry.question_sample || entry.normalized_question || '(unknown question)';
+          tdQuestion.appendChild(qMain);
+
+          const metaRow = document.createElement('div');
+          metaRow.style.display = 'flex';
+          metaRow.style.flexWrap = 'wrap';
+          metaRow.style.gap = '6px';
+          metaRow.style.marginTop = '4px';
+
+          const aliases = Array.isArray(entry.aliases) ? entry.aliases : [];
+          if (aliases.length > 0) {
+            const aliasPill = document.createElement('span');
+            aliasPill.className = 'pill pill-primary';
+            aliasPill.textContent = `+${aliases.length} aliases`;
+            metaRow.appendChild(aliasPill);
+          }
+
+          const siteBadge = document.createElement('span');
+          siteBadge.className = 'pill pill-muted';
+          siteBadge.textContent = `${entry.site || 'all'} / ${entry.control_type || 'any'}`;
+          metaRow.appendChild(siteBadge);
+          tdQuestion.appendChild(metaRow);
+
+          // 2. Mapped Fact & Live Preview
+          const tdMapping = document.createElement('td');
+          const factSelect = document.createElement('select');
+          factSelect.className = 'openrouter-fact-select';
+          factSelect.style.marginBottom = '4px';
+
+          const unmappedOpt = document.createElement('option');
+          unmappedOpt.value = '';
+          unmappedOpt.textContent = '(unmapped / negative cache)';
+          factSelect.appendChild(unmappedOpt);
+
+          const optionKeys = [...factKeys];
+          if (entry.fact_id && !optionKeys.includes(entry.fact_id)) {
+            optionKeys.push(entry.fact_id);
+          }
+          for (const key of optionKeys) {
+            const opt = document.createElement('option');
+            opt.value = key;
+            opt.textContent = key;
+            factSelect.appendChild(opt);
+          }
+          factSelect.value = entry.fact_id || '';
+
+          const previewEl = document.createElement('div');
+          previewEl.className = 'mono openrouter-live-preview';
+          previewEl.style.color = 'var(--text-muted)';
+          previewEl.textContent = formatFactPreview(facts, factSelect.value || null);
+
+          factSelect.addEventListener('change', () => {
+            previewEl.textContent = formatFactPreview(facts, factSelect.value || null);
+          });
+
+          tdMapping.append(factSelect, previewEl);
+
+          // 3. Status & Hits
+          const tdStatus = document.createElement('td');
+          const statusWrap = document.createElement('div');
+          statusWrap.style.display = 'flex';
+          statusWrap.style.flexWrap = 'wrap';
+          statusWrap.style.gap = '6px';
+          statusWrap.style.alignItems = 'center';
+
+          if (entry.pinned) {
+            const pinnedPill = document.createElement('span');
+            pinnedPill.className = 'pill pill-success';
+            pinnedPill.textContent = 'Pinned';
+            statusWrap.appendChild(pinnedPill);
+          }
+          const hitsPill = document.createElement('span');
+          hitsPill.className = 'pill pill-muted';
+          hitsPill.textContent = `${Number(entry.hit_count) || 0} hits`;
+          statusWrap.appendChild(hitsPill);
+          tdStatus.appendChild(statusWrap);
+
+          // 4. Actions
+          const tdActions = document.createElement('td');
+          tdActions.style.whiteSpace = 'nowrap';
+          const btnGroup = document.createElement('div');
+          btnGroup.className = 'action-btn-group';
+
+          const pinBtn = document.createElement('button');
+          pinBtn.type = 'button';
+          pinBtn.className = 'btn btn-sm openrouter-pin-btn';
+          pinBtn.textContent = entry.pinned ? 'Unpin' : 'Pin';
+          pinBtn.addEventListener('click', async () => {
+            try {
+              await api(`/api/openrouter-cache/${encodeURIComponent(entry.id)}`, {
+                method: 'PUT',
+                body: JSON.stringify({
+                  factId: factSelect.value ? factSelect.value : null,
+                  pinned: !entry.pinned,
+                }),
+              });
+              showToast(entry.pinned ? 'Mapping unpinned' : 'Mapping pinned');
+              await loadState();
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
+
+          const saveBtn = document.createElement('button');
+          saveBtn.type = 'button';
+          saveBtn.className = 'btn btn-primary btn-sm openrouter-save-btn';
+          saveBtn.textContent = 'Save';
+          saveBtn.addEventListener('click', async () => {
+            try {
+              await api(`/api/openrouter-cache/${encodeURIComponent(entry.id)}`, {
+                method: 'PUT',
+                body: JSON.stringify({
+                  factId: factSelect.value ? factSelect.value : null,
+                }),
+              });
+              showToast('OpenRouter mapping saved');
+              await loadState();
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn btn-danger btn-sm openrouter-delete-btn';
+          delBtn.textContent = 'Delete';
+          delBtn.addEventListener('click', async () => {
+            try {
+              await api(`/api/openrouter-cache/${encodeURIComponent(entry.id)}`, {
+                method: 'DELETE',
+              });
+              showToast('OpenRouter mapping deleted');
+              await loadState();
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
+
+          btnGroup.append(pinBtn, saveBtn, delBtn);
+          tdActions.appendChild(btnGroup);
+
+          tr.append(tdQuestion, tdMapping, tdStatus, tdActions);
+          tbody.appendChild(tr);
+        }
+      }
+
       async function loadState() {
         state.data = await api('/api/state');
         renderOverview();
         renderInbox();
         renderPreferences();
         renderQaBank();
+        renderOpenRouterCache();
       }
 
       async function savePreferences(e) {
@@ -2015,7 +2244,10 @@
           method: 'POST',
           body: JSON.stringify(parsed),
         });
-        showToast(`Imported profile (${summary.imported_answers ?? summary.saved_form_answers_count ?? 0} Q&A rules)`);
+        const importedQa = summary.imported_answers ?? summary.saved_form_answers_count ?? 0;
+        const importedMappings = summary.imported_openrouter_mappings ?? 0;
+        const mappingNote = importedMappings > 0 ? `, ${importedMappings} OpenRouter mappings` : '';
+        showToast(`Imported profile (${importedQa} Q&A rules${mappingNote})`);
         await loadState();
       }
 
@@ -2099,6 +2331,18 @@
 
       el('qaSearchInput').addEventListener('input', renderQaBank);
       el('qaPortalFilter').addEventListener('change', renderQaBank);
+      el('clearUnpinnedCacheBtn').addEventListener('click', async () => {
+        try {
+          await api('/api/openrouter-cache/clear', {
+            method: 'POST',
+            body: JSON.stringify({ preservePinned: true }),
+          });
+          showToast('Cleared unpinned OpenRouter mappings');
+          await loadState();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
 
       el('closeReconcileModalBtn').addEventListener('click', () => {
         el('reconcileModal').classList.remove('open');

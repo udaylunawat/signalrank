@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {propose,knownFact,protectedField,resolveValue,mapUnfamiliar,fillVerified} from '../autoapply/generic_autofill.mjs';
+import { computeFactKeysHash } from '../autoapply/openrouter_cache.mjs';
 import {postingIdentity,uniquePostings,classifyObservedPage} from '../autoapply/naukri.mjs';
 const f=(label,extra={})=>({id:'f0',label,type:'text',required:true,...extra});
 test('deterministic known fields use explicit facts',()=>{assert.equal(knownFact(f('Your full name')),'name');assert.equal(propose({fields:[f('Your full name')]},{name:'TEST'})[0].value,'TEST');});
@@ -48,4 +52,194 @@ test('already applied observation blocks new action without inventing a verified
  const seen=classifyObservedPage({buttons:['Applied','Apply']});
  assert.equal(seen.status,'already_applied_observed');assert.equal(seen.reconciliation_required,true);assert.equal(seen.auto_submit,false);
  assert.equal(classifyObservedPage({buttons:['Applied'],inputs:[{type:'password'}]}).status,'authentication_required');
+});
+
+test('mapUnfamiliar cache hit succeeds with zero inference even without key and during active cooldown', async t => {
+ const dir = mkdtempSync(join(tmpdir(), 'autofill-cooldown-'));
+ t.after(() => rmSync(dir, { recursive: true, force: true }));
+ const cooldownPath = join(dir, 'cooldown.json');
+ const now = Date.now();
+ writeFileSync(cooldownPath, JSON.stringify({ retry_at: now + 60_000 }));
+
+ const cacheEntries = [{
+  id: 'orm-hit-1',
+  question_sample: 'Which university did you graduate from?',
+  normalized_question: 'university did graduate from',
+  aliases: [],
+  control_type: 'text',
+  site: 'naukri',
+  purpose: 'facts',
+  fact_id: 'college',
+  fact_keys_hash: computeFactKeysHash({ college: 'SYNTHETIC_UNI' }),
+  hit_count: 0,
+  created_at: new Date(now).toISOString(),
+  updated_at: new Date(now).toISOString(),
+ }];
+ let hitCallbackCalled = 0;
+ const result = await mapUnfamiliar(
+  [f('Which university did you graduate from?')],
+  { college: 'SYNTHETIC_UNI' },
+  {
+   key: undefined,
+   statePath: cooldownPath,
+   now,
+   site: 'naukri',
+   cacheEntries,
+   fetcher: () => assert.fail('network should not be called on cache hit'),
+   onCacheHit: () => { hitCallbackCalled += 1; },
+  },
+ );
+ assert.equal(result.status, 'passed');
+ assert.equal(result.inference_requests, 0);
+ assert.equal(result.cache_hits, 1);
+ assert.equal(result.mapping.f0, 'college');
+ assert.equal(hitCallbackCalled, 1);
+});
+
+test('negative cache skips inference when fact_keys_hash matches and invalidates on new fact key', async () => {
+ const now = Date.now();
+ const baseFacts = { city: 'Pune' };
+ const cacheEntries = [{
+  id: 'orm-neg-1',
+  question_sample: 'What is your favorite hobby?',
+  normalized_question: 'what is favorite hobby',
+  aliases: [],
+  control_type: 'text',
+  site: 'all',
+  purpose: 'facts',
+  fact_id: null,
+  fact_keys_hash: computeFactKeysHash(baseFacts),
+  hit_count: 0,
+  created_at: new Date(now).toISOString(),
+  updated_at: new Date(now).toISOString(),
+ }];
+
+ const hitRes = await mapUnfamiliar(
+  [f('What is your favorite hobby?')],
+  baseFacts,
+  {
+   key: undefined,
+   now,
+   cacheEntries,
+   fetcher: () => assert.fail('network should not be called on valid negative cache'),
+  },
+ );
+ assert.equal(hitRes.status, 'passed');
+ assert.equal(hitRes.inference_requests, 0);
+ assert.equal(hitRes.cache_hits, 1);
+ assert.equal(hitRes.mapping.f0, null);
+
+ const model = {
+  id: 'fixture/test:free',
+  architecture: { output_modalities: ['text'] },
+  supported_parameters: ['response_format'],
+  pricing: { prompt: '0', completion: '0' },
+ };
+ let chatCalls = 0;
+ const fetcher = async url => {
+  if (String(url).endsWith('/models')) return new Response(JSON.stringify({ data: [model] }));
+  chatCalls += 1;
+  return new Response(JSON.stringify({
+   model: model.id,
+   usage: { cost: 0 },
+   choices: [{ message: { content: JSON.stringify({ f0: 'hobby' }) } }],
+  }));
+ };
+ const stored = [];
+ const expandedFacts = { city: 'Pune', hobby: 'Chess' };
+ const missRes = await mapUnfamiliar(
+  [f('What is your favorite hobby?')],
+  expandedFacts,
+  {
+   key: 'SYNTHETIC',
+   modelId: model.id,
+   statePath: '/tmp/nonexistent-autoapply-cooldown-for-unit-test',
+   now,
+   cacheEntries,
+   fetcher,
+   onCacheStore: (_field, info) => stored.push(info),
+  },
+ );
+ assert.equal(missRes.status, 'passed');
+ assert.equal(missRes.inference_requests, 1);
+ assert.equal(missRes.cache_hits, 0);
+ assert.equal(missRes.mapping.f0, 'hobby');
+ assert.equal(chatCalls, 1);
+ assert.equal(stored.length, 1);
+ assert.equal(stored[0].factId, 'hobby');
+ assert.equal(stored[0].factKeysHash, computeFactKeysHash(expandedFacts));
+});
+
+test('/models catalog cache deduplicates GET /models across 2 cache-miss calls', async () => {
+ const model = {
+  id: 'fixture/catalog-cache:free',
+  architecture: { output_modalities: ['text'] },
+  supported_parameters: ['response_format'],
+  pricing: { prompt: '0', completion: '0' },
+ };
+ let modelsCalls = 0;
+ let chatCalls = 0;
+ const fetcher = async url => {
+  if (String(url).endsWith('/models')) {
+   modelsCalls += 1;
+   return new Response(JSON.stringify({ data: [model] }));
+  }
+  chatCalls += 1;
+  return new Response(JSON.stringify({
+   model: model.id,
+   usage: { cost: 0 },
+   choices: [{ message: { content: JSON.stringify({ f0: 'city' }) } }],
+  }));
+ };
+ const opts = {
+  key: 'SYNTHETIC',
+  modelId: model.id,
+  statePath: '/tmp/nonexistent-autoapply-cooldown-for-unit-test',
+  fetcher,
+  now: Date.now(),
+ };
+ const r1 = await mapUnfamiliar([f('Hometown?')], { city: 'Pune' }, opts);
+ const r2 = await mapUnfamiliar([f('Current municipality?')], { city: 'Pune' }, opts);
+ assert.equal(r1.status, 'passed');
+ assert.equal(r2.status, 'passed');
+ assert.equal(modelsCalls, 1);
+ assert.equal(chatCalls, 2);
+});
+
+test('protected fields bypass cache read and cache store', async () => {
+ const now = Date.now();
+ const cacheEntries = [{
+  id: 'orm-prot-1',
+  question_sample: 'Current annual CTC in INR',
+  normalized_question: 'current annual ctc in inr',
+  aliases: [],
+  control_type: 'text',
+  site: 'all',
+  purpose: 'facts',
+  fact_id: 'city',
+  fact_keys_hash: computeFactKeysHash({ city: 'Pune' }),
+  hit_count: 0,
+  created_at: new Date(now).toISOString(),
+  updated_at: new Date(now).toISOString(),
+ }];
+ let hitCalls = 0;
+ let storeCalls = 0;
+ const res = await mapUnfamiliar(
+  [f('Current annual CTC in INR')],
+  { city: 'Pune' },
+  {
+   key: undefined,
+   now,
+   cacheEntries,
+   fetcher: () => assert.fail('network should not be called for protected field'),
+   onCacheHit: () => { hitCalls += 1; },
+   onCacheStore: () => { storeCalls += 1; },
+  },
+ );
+ assert.equal(res.status, 'passed');
+ assert.equal(res.inference_requests, 0);
+ assert.equal(res.cache_hits, 0);
+ assert.equal(res.mapping.f0, null);
+ assert.equal(hitCalls, 0);
+ assert.equal(storeCalls, 0);
 });

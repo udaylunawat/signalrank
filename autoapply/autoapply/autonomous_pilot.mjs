@@ -451,8 +451,14 @@ export async function runAutonomousBatch({
           resumeSha256: resumeSpec.resumeSha256,
           allowIncompleteOnboarding: command.allowIncompleteOnboarding,
           allowMixedProfile: command.allowMixedProfile,
+          skipDashboardResumeUpload: command.skipDashboardResumeUpload,
+          forceResumeUpload: command.forceResumeUpload,
+          forceProfileCheck: command.forceProfileCheck,
           trimTrackers: command.trimTrackers,
           deferHistoryReconciliation,
+          ...(command.openRouterKey !== undefined ? { openRouterKey: command.openRouterKey } : {}),
+          ...(command.openRouterFetcher !== undefined ? { openRouterFetcher: command.openRouterFetcher } : {}),
+          ...(command.openRouterModelId !== undefined ? { openRouterModelId: command.openRouterModelId } : {}),
         };
 
         const t0 = performance.now();

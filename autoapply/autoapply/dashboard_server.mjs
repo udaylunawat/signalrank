@@ -5,11 +5,14 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   advancePilotBatch,
+  clearOpenRouterMappings,
+  deleteOpenRouterMapping,
   deleteSavedFormAnswer,
   exportPreferencesSnapshot,
   importPreferencesSnapshot,
   recordReconciliation,
   updateCandidatePreferences,
+  upsertOpenRouterMapping,
   upsertSavedFormAnswer,
 } from './pilot_guard.mjs';
 import { buildSummary } from '../scripts/benchmark_summary.mjs';
@@ -246,6 +249,31 @@ export function createHandoverStore() {
   return { create, listPending, getPending, resolve: resolveHandover, wait, closeAll };
 }
 
+function buildOpenRouterCacheStats(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  let positive = 0;
+  let negative = 0;
+  let pinned = 0;
+  let totalHitsSaved = 0;
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (typeof entry.fact_id === 'string' && entry.fact_id.trim().length > 0) {
+      positive += 1;
+    } else {
+      negative += 1;
+    }
+    if (entry.pinned) pinned += 1;
+    totalHitsSaved += Number(entry.hit_count) || 0;
+  }
+  return {
+    total: list.length,
+    positive,
+    negative,
+    pinned,
+    total_hits_saved: totalHitsSaved,
+  };
+}
+
 function buildStatePayload({
   pilotDir,
   ledgerPath,
@@ -254,6 +282,9 @@ function buildStatePayload({
   controlQueue,
 }) {
   const ledger = readLedgerSafe(ledgerPath);
+  const openrouterCache = Array.isArray(ledger.openrouter_fact_map_cache)
+    ? ledger.openrouter_fact_map_cache
+    : [];
   return {
     pilot_dir: pilotDir,
     ledger_path: ledgerPath,
@@ -262,6 +293,8 @@ function buildStatePayload({
     candidate_facts: ledger.candidate_facts ?? {},
     cutshort_preferences: buildCutshortPreferences(ledger),
     saved_form_answers: Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers : [],
+    openrouter_fact_map_cache: openrouterCache,
+    openrouter_cache_stats: buildOpenRouterCacheStats(openrouterCache),
     active_batch: ledger.playwright_batch ?? null,
     batch_history_count: Array.isArray(ledger.playwright_batch_history)
       ? ledger.playwright_batch_history.length
@@ -482,6 +515,44 @@ export async function startDashboardServer({
         if (method === 'DELETE') {
           const result = deleteSavedFormAnswer(resolvedLedgerPath, id);
           broadcast('state_changed', { reason: 'saved_answer_deleted', id });
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+      }
+
+      if (method === 'POST' && pathname === '/api/openrouter-cache/clear') {
+        const body = await readJsonBody(req);
+        const result = clearOpenRouterMappings(resolvedLedgerPath, {
+          preservePinned: body?.preservePinned !== false,
+        });
+        broadcast('state_changed', { reason: 'openrouter_cache_cleared', ...result });
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      const openrouterCacheMatch = /^\/api\/openrouter-cache\/([^/]+)$/.exec(pathname);
+      if (openrouterCacheMatch) {
+        const id = decodeURIComponent(openrouterCacheMatch[1]);
+        if (method === 'PUT') {
+          const body = await readJsonBody(req);
+          const entry = upsertOpenRouterMapping(resolvedLedgerPath, {
+            ...body,
+            ...(body.question !== undefined || body.question_sample !== undefined
+              ? { question: body.question ?? body.question_sample }
+              : {}),
+            ...(body.factId !== undefined || body.fact_id !== undefined
+              ? { factId: body.factId !== undefined ? body.factId : body.fact_id }
+              : {}),
+            id,
+            pinned: body.pinned ?? true,
+          });
+          broadcast('state_changed', { reason: 'openrouter_cache_updated', id });
+          sendJson(res, 200, { ok: true, entry });
+          return;
+        }
+        if (method === 'DELETE') {
+          const result = deleteOpenRouterMapping(resolvedLedgerPath, id);
+          broadcast('state_changed', { reason: 'openrouter_cache_deleted', id });
           sendJson(res, 200, { ok: true, ...result });
           return;
         }

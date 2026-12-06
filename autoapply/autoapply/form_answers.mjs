@@ -43,7 +43,7 @@ function matchValuesToOptions(savedValues, optionLabels) {
   return matched.length > 0 ? matched : null;
 }
 
-const TOKEN_SYNONYMS = Object.freeze({
+export const TOKEN_SYNONYMS = Object.freeze({
   ctc: 'salary',
   salary: 'salary',
   compensation: 'salary',
@@ -64,15 +64,30 @@ const TOKEN_SYNONYMS = Object.freeze({
   variable: 'variable',
   bonus: 'variable',
   incentive: 'variable',
+  graduate: 'graduate',
+  graduated: 'graduate',
+  graduation: 'graduate',
+  graduating: 'graduate',
+  universities: 'university',
+  colleges: 'college',
+  repositories: 'repository',
+  repo: 'repository',
+  repos: 'repository',
+  profiles: 'profile',
+  links: 'url',
+  link: 'url',
+  url: 'url',
+  urls: 'url',
 });
 
-const FUZZY_STOP_WORDS = new Set([
+export const FUZZY_STOP_WORDS = new Set([
   'a', 'an', 'the', 'is', 'are', 'was', 'were', 'do', 'does', 'did',
   'you', 'have', 'what', 'which', 'who', 'how', 'many', 'much',
-  'in', 'of', 'for', 'to', 'on', 'at', 'with', 'or', 'and',
+  'in', 'of', 'for', 'to', 'on', 'at', 'with', 'or', 'and', 'from', 'about',
+  'your', 'my', 'any', 'this', 'that', 'these', 'those',
 ]);
 
-function tokenizeForFuzzyMatch(text) {
+export function tokenizeForFuzzyMatch(text) {
   const norm = normalizeQuestionKey(text);
   if (!norm) return new Set();
   const tokens = new Set();
@@ -83,7 +98,7 @@ function tokenizeForFuzzyMatch(text) {
   return tokens;
 }
 
-function jaccardSimilarity(setA, setB) {
+export function jaccardSimilarity(setA, setB) {
   if (setA.size === 0 || setB.size === 0) return { score: 0, shared: 0 };
   let shared = 0;
   for (const token of setA) {
@@ -140,24 +155,24 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
     return String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? ''));
   });
 
-  const tryMatchEntry = entry => {
+  const tryMatchEntry = (entry, matchType) => {
     const vals = normalizeSavedAnswerValues(entry.answer, entry.values);
     if (controlType === 'text') {
-      return { id: entry.id, values: [vals.join(', ')], source: 'saved_qa', entry };
+      return { id: entry.id, values: [vals.join(', ')], source: 'saved_qa', matchType, entry };
     }
     const matchedOpts = matchValuesToOptions(vals, optionLabels);
     if (!matchedOpts) return null;
     if (controlType === 'radio' || controlType === 'chip') {
-      return { id: entry.id, values: [matchedOpts[0]], source: 'saved_qa', entry };
+      return { id: entry.id, values: [matchedOpts[0]], source: 'saved_qa', matchType, entry };
     }
-    return { id: entry.id, values: matchedOpts, source: 'saved_qa', entry };
+    return { id: entry.id, values: matchedOpts, source: 'saved_qa', matchType, entry };
   };
 
   // Pass 1: exact raw or normalized key match (including aliases).
   for (const entry of eligible) {
     for (const candidate of entryCandidateQuestions(entry)) {
       if ((rawTarget && candidate.raw === rawTarget) || (normalizedTarget && candidate.norm === normalizedTarget)) {
-        const hit = tryMatchEntry(entry);
+        const hit = tryMatchEntry(entry, 'exact');
         if (hit) return hit;
       }
     }
@@ -168,7 +183,7 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
     for (const candidate of entryCandidateQuestions(entry)) {
       if (!candidate.norm || candidate.norm.length < 8 || normalizedTarget.length < 8) continue;
       if (normalizedTarget.includes(candidate.norm) || candidate.norm.includes(normalizedTarget)) {
-        const hit = tryMatchEntry(entry);
+        const hit = tryMatchEntry(entry, 'containment');
         if (hit) return hit;
       }
     }
@@ -185,7 +200,7 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
         if (candidateTokens.size < 2) continue;
         const { score, shared } = jaccardSimilarity(targetTokens, candidateTokens);
         if (shared >= 2 && score >= 0.68 && score > bestScore) {
-          const hit = tryMatchEntry(entry);
+          const hit = tryMatchEntry(entry, 'fuzzy');
           if (hit) {
             bestScore = score;
             bestHit = hit;
@@ -241,10 +256,17 @@ export function resolveExtendedDeterministicFact(questionText, facts = {}) {
     return String(facts.shift_flexible);
   }
 
-  // Relevant experience specifically
-  if (/\b(?:relevant\s*(?:work\s*)?experience)\b/i.test(q) &&
+  // Relevant experience specifically (skip when a specific named skill in skill_experience_years is asked)
+  if (/\b(?:relevant\s+(?:years?\s*(?:of\s*)?)?(?:work\s*)?experience|years?\s*(?:of\s*)?relevant\s*(?:work\s*)?experience)\b/i.test(q) &&
       facts.relevant_experience_years != null && String(facts.relevant_experience_years).trim() !== '') {
-    return String(facts.relevant_experience_years);
+    const hasSpecificSkill = facts.skill_experience_years && typeof facts.skill_experience_years === 'object'
+      && Object.keys(facts.skill_experience_years).some(skill => {
+        const escaped = String(skill).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(q);
+      });
+    if (!hasSpecificSkill) {
+      return String(facts.relevant_experience_years);
+    }
   }
 
   // Preferred locations list

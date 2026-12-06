@@ -5,6 +5,12 @@ import {
 } from 'node:fs';
 import { resolve } from 'node:path';
 import { normalizeQuestionKey, normalizeSavedAnswerValues } from './form_answers.mjs';
+import {
+  DEFAULT_NEGATIVE_CACHE_TTL_MS,
+  DEFAULT_OPENROUTER_CACHE_LIMIT,
+  computeFactKeysHash,
+  computeOptionsSignature,
+} from './openrouter_cache.mjs';
 
 const hosts = {
   cutshort: ['cutshort.io', 'www.cutshort.io'],
@@ -361,6 +367,41 @@ const FACT_TO_CUTSHORT_MAP = [
 ];
 const ALLOWED_QA_SITES = new Set(['all', 'naukri', 'hirist', 'cutshort', 'instahyre']);
 const ALLOWED_QA_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'chip']);
+const ALLOWED_OPENROUTER_PURPOSES = new Set(['facts', 'requirements']);
+const ALLOWED_OPENROUTER_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'select', 'chip']);
+const OPENROUTER_FACT_ID_RE = /^[_a-z][a-z0-9_]{0,63}$/i;
+const MAX_CACHE_ALIASES = 12;
+
+function appendDistinctAlias(entry, alias, baseQuestion = entry.question) {
+  if (typeof alias !== 'string') return;
+  const trimmed = alias.trim();
+  if (!trimmed) return;
+  const aliasNorm = normalizeQuestionKey(trimmed);
+  if (!aliasNorm) return;
+  const entryNorm = entry.normalized_question || normalizeQuestionKey(baseQuestion);
+  if (aliasNorm === entryNorm) return;
+
+  const existing = Array.isArray(entry.aliases) ? entry.aliases : [];
+  if (existing.length >= MAX_CACHE_ALIASES) return;
+  const existingNorms = new Set(existing.map(a => normalizeQuestionKey(a)).filter(Boolean));
+  if (existingNorms.has(aliasNorm)) return;
+  entry.aliases = [...existing, trimmed];
+}
+
+function enforceOpenRouterCacheLimit(ledger) {
+  const list = Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [];
+  if (list.length <= DEFAULT_OPENROUTER_CACHE_LIMIT) return;
+  const pinned = list.filter(item => item && item.pinned === true);
+  const unpinned = list.filter(item => item && item.pinned !== true);
+  const allowedUnpinned = Math.max(0, DEFAULT_OPENROUTER_CACHE_LIMIT - pinned.length);
+  if (unpinned.length <= allowedUnpinned) return;
+  unpinned.sort((a, b) => {
+    const aTs = String(a.last_used_at || a.updated_at || a.created_at || '');
+    const bTs = String(b.last_used_at || b.updated_at || b.created_at || '');
+    return bTs.localeCompare(aTs);
+  });
+  ledger.openrouter_fact_map_cache = [...pinned, ...unpinned.slice(0, allowedUnpinned)];
+}
 
 function normalizeNumericOrString(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
@@ -684,7 +725,7 @@ export function deleteSavedFormAnswer(ledgerPath, id) {
   });
 }
 
-export function recordSavedFormAnswerUse(ledgerPath, id, { now = new Date().toISOString() } = {}) {
+export function recordSavedFormAnswerUse(ledgerPath, id, { alias = null, now = new Date().toISOString() } = {}) {
   if (typeof id !== 'string' || !id.trim()) return null;
   return mutate(ledgerPath, ledger => {
     const list = Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers : [];
@@ -692,7 +733,201 @@ export function recordSavedFormAnswerUse(ledgerPath, id, { now = new Date().toIS
     if (!entry) return null;
     entry.use_count = (Number.isFinite(entry.use_count) ? entry.use_count : 0) + 1;
     entry.last_used_at = now;
-    return { ...entry, values: Array.isArray(entry.values) ? [...entry.values] : [] };
+    appendDistinctAlias(entry, alias, entry.question);
+    return {
+      ...entry,
+      values: Array.isArray(entry.values) ? [...entry.values] : [],
+      ...(Array.isArray(entry.aliases) ? { aliases: [...entry.aliases] } : {}),
+    };
+  });
+}
+
+/**
+ * Inserts or updates an OpenRouter semantic mapping cache entry atomically under the ledger lock.
+ */
+export function upsertOpenRouterMapping(ledgerPath, {
+  id,
+  question,
+  aliases,
+  controlType,
+  options,
+  factId,
+  factKeysHash,
+  site,
+  purpose,
+  modelId,
+  pinned,
+  negativeTtlMs = DEFAULT_NEGATIVE_CACHE_TTL_MS,
+  now = new Date().toISOString(),
+} = {}) {
+  const hasId = id !== undefined && id !== null && String(id).trim() !== '';
+  const nowMs = Date.parse(now);
+
+  return mutate(ledgerPath, ledger => {
+    if (!Array.isArray(ledger.openrouter_fact_map_cache)) ledger.openrouter_fact_map_cache = [];
+    const list = ledger.openrouter_fact_map_cache;
+
+    let existing = null;
+    if (hasId) {
+      existing = list.find(item => item && item.id === id);
+      if (!existing) throw Error(`Unknown OpenRouter mapping: ${id}`);
+    }
+
+    const resolvedQuestion = question !== undefined
+      ? (typeof question === 'string' ? question.trim() : '')
+      : (existing ? existing.question_sample : '');
+    if (!resolvedQuestion) throw Error('Question is required');
+
+    const resolvedSite = site !== undefined ? site : (existing ? existing.site : 'all');
+    if (typeof resolvedSite !== 'string' || !ALLOWED_QA_SITES.has(resolvedSite)) {
+      throw Error(`Unsupported site: ${resolvedSite}`);
+    }
+
+    const resolvedPurpose = purpose !== undefined ? purpose : (existing ? existing.purpose : 'facts');
+    if (typeof resolvedPurpose !== 'string' || !ALLOWED_OPENROUTER_PURPOSES.has(resolvedPurpose)) {
+      throw Error(`Unsupported purpose: ${resolvedPurpose}`);
+    }
+
+    const resolvedControlType = controlType !== undefined ? controlType : (existing ? existing.control_type : 'text');
+    if (typeof resolvedControlType !== 'string' || !ALLOWED_OPENROUTER_CONTROL_TYPES.has(resolvedControlType)) {
+      throw Error(`Unsupported controlType: ${resolvedControlType}`);
+    }
+
+    const resolvedFactId = factId !== undefined ? factId : (existing ? existing.fact_id : null);
+    if (resolvedFactId !== null && (typeof resolvedFactId !== 'string' || !OPENROUTER_FACT_ID_RE.test(resolvedFactId))) {
+      throw Error(`Invalid factId: ${resolvedFactId}`);
+    }
+
+    const normalized_question = normalizeQuestionKey(resolvedQuestion);
+    const options_signature = options !== undefined
+      ? computeOptionsSignature(options)
+      : (existing ? (existing.options_signature ?? '') : '');
+
+    if (!existing) {
+      existing = list.find(item =>
+        item &&
+        item.purpose === resolvedPurpose &&
+        item.site === resolvedSite &&
+        item.normalized_question === normalized_question &&
+        item.control_type === resolvedControlType &&
+        (item.options_signature ?? '') === options_signature,
+      );
+    }
+
+    if (existing && existing.pinned === true && pinned === undefined) {
+      return structuredClone(existing);
+    }
+
+    const resolvedFactKeysHash = resolvedFactId === null
+      ? (typeof factKeysHash === 'string' && factKeysHash
+        ? factKeysHash
+        : (existing && existing.fact_id === null && existing.fact_keys_hash
+          ? existing.fact_keys_hash
+          : computeFactKeysHash(ledger.candidate_facts || {})))
+      : (typeof factKeysHash === 'string' && factKeysHash ? factKeysHash : null);
+
+    const expires_at = resolvedFactId === null
+      ? (existing && existing.fact_id === null && existing.expires_at && factId === undefined
+        ? existing.expires_at
+        : new Date((Number.isFinite(nowMs) ? nowMs : Date.now()) + negativeTtlMs).toISOString())
+      : null;
+
+    if (existing) {
+      Object.assign(existing, {
+        question_sample: resolvedQuestion,
+        normalized_question,
+        control_type: resolvedControlType,
+        options_signature,
+        fact_id: resolvedFactId,
+        fact_keys_hash: resolvedFactKeysHash,
+        site: resolvedSite,
+        purpose: resolvedPurpose,
+        model_id: modelId !== undefined ? (modelId ?? null) : (existing.model_id ?? null),
+        pinned: pinned === undefined ? Boolean(existing.pinned) : Boolean(pinned),
+        hit_count: Number.isFinite(existing.hit_count) ? existing.hit_count : 0,
+        created_at: existing.created_at ?? now,
+        updated_at: now,
+        last_used_at: existing.last_used_at ?? null,
+        expires_at,
+      });
+      if (Array.isArray(aliases)) {
+        for (const a of aliases) appendDistinctAlias(existing, a, resolvedQuestion);
+      }
+      enforceOpenRouterCacheLimit(ledger);
+      return structuredClone(existing);
+    }
+
+    const entry = {
+      id: randomUUID(),
+      question_sample: resolvedQuestion,
+      normalized_question,
+      aliases: [],
+      control_type: resolvedControlType,
+      options_signature,
+      fact_id: resolvedFactId,
+      fact_keys_hash: resolvedFactKeysHash,
+      site: resolvedSite,
+      purpose: resolvedPurpose,
+      model_id: modelId ?? null,
+      pinned: Boolean(pinned),
+      hit_count: 0,
+      created_at: now,
+      updated_at: now,
+      last_used_at: null,
+      expires_at,
+    };
+    if (Array.isArray(aliases)) {
+      for (const a of aliases) appendDistinctAlias(entry, a, resolvedQuestion);
+    }
+    list.push(entry);
+    enforceOpenRouterCacheLimit(ledger);
+    return structuredClone(entry);
+  });
+}
+
+/**
+ * Records a cache hit for an OpenRouter mapping entry and optionally promotes a distinct alias.
+ */
+export function recordOpenRouterMappingHit(ledgerPath, id, { alias = null, now = new Date().toISOString() } = {}) {
+  if (typeof id !== 'string' || !id.trim()) return null;
+  return mutate(ledgerPath, ledger => {
+    const list = Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [];
+    const entry = list.find(item => item && item.id === id);
+    if (!entry) return null;
+    entry.hit_count = (Number.isFinite(entry.hit_count) ? entry.hit_count : 0) + 1;
+    entry.last_used_at = now;
+    appendDistinctAlias(entry, alias, entry.question_sample);
+    return structuredClone(entry);
+  });
+}
+
+/**
+ * Deletes an OpenRouter semantic mapping entry by ID under the ledger lock.
+ */
+export function deleteOpenRouterMapping(ledgerPath, id) {
+  if (typeof id !== 'string' || !id.trim()) {
+    throw Error('OpenRouter mapping ID required');
+  }
+  return mutate(ledgerPath, ledger => {
+    const list = Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [];
+    const index = list.findIndex(item => item && item.id === id);
+    if (index === -1) throw Error(`Unknown OpenRouter mapping: ${id}`);
+    list.splice(index, 1);
+    ledger.openrouter_fact_map_cache = list;
+    return { deleted: true, id };
+  });
+}
+
+/**
+ * Clears unpinned (or all) OpenRouter semantic mapping entries under the ledger lock.
+ */
+export function clearOpenRouterMappings(ledgerPath, { preservePinned = true } = {}) {
+  return mutate(ledgerPath, ledger => {
+    const list = Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [];
+    const kept = preservePinned ? list.filter(item => item && item.pinned === true) : [];
+    const cleared = list.length - kept.length;
+    ledger.openrouter_fact_map_cache = kept;
+    return { cleared, remaining: kept.length };
   });
 }
 
@@ -827,6 +1062,27 @@ export function exportPreferencesSnapshot(ledger) {
       : null,
     rate_profile: ledger.rate_profile ?? null,
     saved_form_answers,
+    openrouter_fact_map_cache: Array.isArray(ledger.openrouter_fact_map_cache)
+      ? ledger.openrouter_fact_map_cache
+        .filter(item =>
+          item &&
+          typeof item === 'object' &&
+          typeof item.question_sample === 'string' &&
+          typeof item.fact_id === 'string' &&
+          OPENROUTER_FACT_ID_RE.test(item.fact_id),
+        )
+        .map(item => ({
+          question_sample: item.question_sample,
+          normalized_question: item.normalized_question ?? normalizeQuestionKey(item.question_sample),
+          aliases: Array.isArray(item.aliases) ? [...item.aliases] : [],
+          control_type: item.control_type ?? 'text',
+          options_signature: typeof item.options_signature === 'string' ? item.options_signature : '',
+          fact_id: item.fact_id,
+          site: item.site ?? 'all',
+          purpose: item.purpose ?? 'facts',
+          pinned: Boolean(item.pinned),
+        }))
+      : [],
   };
 }
 
@@ -907,9 +1163,85 @@ export function importPreferencesSnapshot(ledgerPath, snapshot, { now = new Date
       }
     }
 
+    let importedOpenRouterMappings = 0;
+    if (Array.isArray(snapshot.openrouter_fact_map_cache)) {
+      if (!Array.isArray(ledger.openrouter_fact_map_cache)) ledger.openrouter_fact_map_cache = [];
+      const cacheList = ledger.openrouter_fact_map_cache;
+      for (const rawEntry of snapshot.openrouter_fact_map_cache) {
+        if (!rawEntry || typeof rawEntry !== 'object') continue;
+        const trimmedQuestion = typeof rawEntry.question_sample === 'string' ? rawEntry.question_sample.trim() : '';
+        if (!trimmedQuestion) continue;
+        if (typeof rawEntry.fact_id !== 'string' || !OPENROUTER_FACT_ID_RE.test(rawEntry.fact_id)) continue;
+
+        const site = ALLOWED_QA_SITES.has(rawEntry.site) ? rawEntry.site : 'all';
+        const purpose = ALLOWED_OPENROUTER_PURPOSES.has(rawEntry.purpose) ? rawEntry.purpose : 'facts';
+        const controlType = ALLOWED_OPENROUTER_CONTROL_TYPES.has(rawEntry.control_type) ? rawEntry.control_type : 'text';
+        const normalized_question = normalizeQuestionKey(trimmedQuestion);
+        const options_signature = typeof rawEntry.options_signature === 'string' ? rawEntry.options_signature : '';
+
+        const existing = cacheList.find(item =>
+          item &&
+          item.purpose === purpose &&
+          item.site === site &&
+          item.normalized_question === normalized_question &&
+          item.control_type === controlType &&
+          (item.options_signature ?? '') === options_signature,
+        );
+
+        if (existing) {
+          if (existing.pinned === true && rawEntry.pinned === undefined) {
+            continue;
+          }
+          Object.assign(existing, {
+            question_sample: trimmedQuestion,
+            normalized_question,
+            control_type: controlType,
+            options_signature,
+            fact_id: rawEntry.fact_id,
+            fact_keys_hash: null,
+            site,
+            purpose,
+            pinned: rawEntry.pinned === undefined ? Boolean(existing.pinned) : Boolean(rawEntry.pinned),
+            expires_at: null,
+            updated_at: now,
+          });
+          if (Array.isArray(rawEntry.aliases)) {
+            for (const a of rawEntry.aliases) appendDistinctAlias(existing, a, trimmedQuestion);
+          }
+        } else {
+          const entry = {
+            id: randomUUID(),
+            question_sample: trimmedQuestion,
+            normalized_question,
+            aliases: [],
+            control_type: controlType,
+            options_signature,
+            fact_id: rawEntry.fact_id,
+            fact_keys_hash: null,
+            site,
+            purpose,
+            model_id: null,
+            pinned: Boolean(rawEntry.pinned),
+            hit_count: 0,
+            created_at: now,
+            updated_at: now,
+            last_used_at: null,
+            expires_at: null,
+          };
+          if (Array.isArray(rawEntry.aliases)) {
+            for (const a of rawEntry.aliases) appendDistinctAlias(entry, a, trimmedQuestion);
+          }
+          cacheList.push(entry);
+        }
+        importedOpenRouterMappings += 1;
+      }
+      enforceOpenRouterCacheLimit(ledger);
+    }
+
     return {
       ...prefSummary,
       imported_answers: importedAnswers,
+      imported_openrouter_mappings: importedOpenRouterMappings,
     };
   });
 }

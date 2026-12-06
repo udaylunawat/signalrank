@@ -445,3 +445,15 @@ test('matchesJobFilters checks excluded_companies, excluded_title_keywords, and 
     { allowed: true, reason: null },
   );
 });
+
+test('relevant years of experience resolves distinctly from total and skill-specific experience', () => {
+  const facts = {
+    experience_years: '8',
+    relevant_experience_years: '6',
+    skill_experience_years: { playwright: 4 },
+  };
+  assert.equal(resolveExtendedDeterministicFact('What is your relevant years of experience?', facts), '6');
+  assert.equal(resolveExtendedDeterministicFact('Years of relevant work experience?', facts), '6');
+  // Skill-specific relevant experience defers to skill_experience_years matcher
+  assert.equal(resolveExtendedDeterministicFact('How many years of relevant experience do you have in Playwright?', facts), null);
+});

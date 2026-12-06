@@ -1773,3 +1773,172 @@ test('cutshort adapter selects arbitrary college and toggles hash-free custom ch
   assert.equal(declaredOnSubmit, true);
   assert.equal(toggleCount, 1);
 });
+
+test('naukri OpenRouter semantic cache persists mappings, resolves live updated facts on paraphrases, and works offline', async t => {
+  const openRouterBodies = [];
+  const openRouterFetcher = async (url, init) => {
+    if (String(url).endsWith('/models')) {
+      return {
+        ok: true,
+        json: async () => ({
+          data: [{
+            id: 'liquid/lfm-3-1.7b:free',
+            architecture: { output_modalities: ['text'] },
+            pricing: { prompt: '0', completion: '0' },
+            supported_parameters: ['response_format', 'structured_outputs'],
+          }],
+        }),
+      };
+    }
+    openRouterBodies.push(JSON.parse(init.body));
+    return {
+      ok: true,
+      json: async () => ({
+        model: 'liquid/lfm-3-1.7b:free',
+        choices: [{ message: { content: JSON.stringify({ q0: 'college' }) } }],
+        usage: { cost: 0 },
+      }),
+    };
+  };
+
+  const appliedJobs = new Set();
+  const jobSpecs = {
+    '/job-listings-cache-one-231126006851': {
+      id: '231126006851',
+      question: 'Which university did you graduate from?',
+      expectedValue: 'SYNTHETIC_UNI_V1',
+    },
+    '/job-listings-cache-two-231126006852': {
+      id: '231126006852',
+      question: 'What university did you graduate from?',
+      expectedValue: 'SYNTHETIC_UNI_V2',
+    },
+    '/job-listings-cache-three-231126006853': {
+      id: '231126006853',
+      question: 'What university did you graduate from?',
+      expectedValue: 'SYNTHETIC_UNI_V2',
+    },
+  };
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const attachRoute = await startLoopbackFixture(t, url => {
+    if (url.pathname === '/mnjuser/profile') {
+      return {
+        body: `<p>Asha Test</p><p>asha.test@example.invalid</p><p>Resume headline</p>
+          <input id="attachCV" type="file" accept=".pdf" />
+          <div id="toast" style="display:none">Resume has been successfully uploaded</div>
+          <script>document.getElementById('attachCV').addEventListener('change', () => { document.getElementById('toast').style.display = 'block'; });</script>`,
+      };
+    }
+    if (url.pathname === '/_mark_applied') {
+      const p = url.searchParams.get('path');
+      if (p) appliedJobs.add(p);
+      return { body: 'ok' };
+    }
+    const spec = jobSpecs[url.pathname];
+    if (spec) {
+      const isApplied = appliedJobs.has(url.pathname);
+      return {
+        body: `<h1>Senior SDET</h1>
+          ${isApplied ? '<span id="already-applied" class="styles_already-applied__4KDhw already-applied">Applied</span>' : '<button id="apply">Apply</button>'}
+          <script>
+            document.getElementById('apply')?.addEventListener('click', () => {
+              const box = document.createElement('div');
+              box.className = 'chatbot_Drawer chatbot_right';
+              box.innerHTML = '<ul class="list"><li class="botItem"><div class="botMsg"><span>' + ${JSON.stringify(spec.question)} + '</span></div></li></ul>'
+                + '<div id="userInput" class="textArea" contenteditable="true"></div>'
+                + '<div id="sendWrap" class="send disabled"><div id="saveMsg" class="sendMsg" tabindex="0">Save</div></div>';
+              document.body.appendChild(box);
+              const inp = document.getElementById('userInput');
+              const sendWrap = document.getElementById('sendWrap');
+              inp.addEventListener('input', () => {
+                if (inp.innerText.trim().length > 0) sendWrap.classList.remove('disabled');
+              });
+              document.getElementById('saveMsg').addEventListener('click', async () => {
+                if (!sendWrap.classList.contains('disabled') && inp.innerText.trim() === ${JSON.stringify(spec.expectedValue)}) {
+                  await fetch('/_mark_applied?path=' + encodeURIComponent(location.pathname)).catch(() => null);
+                  history.pushState({}, '', '/myapply/saveApply?strJobsarr=[' + ${JSON.stringify(spec.id)} + ']');
+                  document.body.innerHTML = '<div class="job-title-text">Applied to <span class="job-title">"Senior SDET"</span></div>';
+                }
+              });
+            });
+          </script>`,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+  await attachRoute(ctx, ['naukri.com', 'www.naukri.com']);
+
+  const env = makeFixtureEnv(t, {
+    playwright_batch: {
+      id: 'batch-loopback-1',
+      limits: { cutshort: 1, hirist: 1, naukri: 5, instahyre: 1 },
+      deferred: [],
+    },
+  });
+  const ledgerInit = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  ledgerInit.candidate_facts = { college: 'SYNTHETIC_UNI_V1' };
+  writeFileSync(env.ledgerPath, JSON.stringify(ledgerInit, null, 2));
+
+  // Job #1: live OpenRouter inference populates ledger.openrouter_fact_map_cache
+  const res1 = await runNaukri({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: env.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-cache-one-231126006851',
+      expectedTitle: 'Senior SDET',
+      resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+      openRouterKey: 'sk-or-synthetic-test',
+      openRouterFetcher,
+    },
+  });
+  assert.equal(res1.status, 'submitted');
+  assert.equal(openRouterBodies.length, 1);
+  const evidence1 = JSON.parse(readFileSync(res1.evidencePath, 'utf8'));
+  assert.equal(evidence1.chatbot_trace[0].answerSource, 'openrouter_fact_map');
+
+  const ledgerAfter1 = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  assert.equal(ledgerAfter1.openrouter_fact_map_cache?.length, 1);
+  assert.equal(ledgerAfter1.openrouter_fact_map_cache[0].fact_id, 'college');
+
+  // Job #2: update candidate_facts.college to SYNTHETIC_UNI_V2 and ask paraphrased question -> 0 extra LLM calls
+  ledgerAfter1.candidate_facts.college = 'SYNTHETIC_UNI_V2';
+  writeFileSync(env.ledgerPath, JSON.stringify(ledgerAfter1, null, 2));
+
+  const res2 = await runNaukri({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: env.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-cache-two-231126006852',
+      expectedTitle: 'Senior SDET',
+      resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+      openRouterKey: 'sk-or-synthetic-test',
+      openRouterFetcher,
+    },
+  });
+  assert.equal(res2.status, 'submitted');
+  assert.equal(openRouterBodies.length, 1);
+  const evidence2 = JSON.parse(readFileSync(res2.evidencePath, 'utf8'));
+  assert.equal(evidence2.chatbot_trace[0].answerSource, 'openrouter_fact_map_cached');
+  assert.ok(evidence2.chatbot_trace[0].cachedMappingId);
+
+  const ledgerAfter2 = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  assert.ok(ledgerAfter2.openrouter_fact_map_cache[0].aliases?.includes('What university did you graduate from?'));
+
+  // Job #3: offline (no openRouterKey) still submits via openrouter_fact_map_cached
+  const res3 = await runNaukri({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: env.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-cache-three-231126006853',
+      expectedTitle: 'Senior SDET',
+      resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+      openRouterKey: '',
+      openRouterFetcher: () => { throw new Error('unexpected network call while offline'); },
+    },
+  });
+  assert.equal(res3.status, 'submitted');
+  const evidence3 = JSON.parse(readFileSync(res3.evidencePath, 'utf8'));
+  assert.equal(evidence3.chatbot_trace[0].answerSource, 'openrouter_fact_map_cached');
+});

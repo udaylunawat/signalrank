@@ -59,6 +59,35 @@ function createSyntheticPilotDir() {
         updated_at: '2026-12-03T10:00:00.000Z',
       },
     ],
+    openrouter_fact_map_cache: [
+      {
+        id: 'or-map-1',
+        question_sample: 'What is your current fixed annual salary (LPA)?',
+        normalized_question: 'what is your current fixed annual salary lpa',
+        aliases: ['Total fixed CTC in LPA', 'Current fixed salary'],
+        site: 'naukri',
+        purpose: 'facts',
+        control_type: 'text',
+        fact_id: 'fixed_ctc_lpa',
+        pinned: false,
+        hit_count: 3,
+        updated_at: '2026-12-03T10:15:00.000Z',
+      },
+      {
+        id: 'or-map-2',
+        question_sample: 'What is your favorite weekend hobby?',
+        normalized_question: 'what is your favorite weekend hobby',
+        aliases: [],
+        site: 'cutshort',
+        purpose: 'facts',
+        control_type: 'radio',
+        options_signature: 'opt:no|yes',
+        fact_id: null,
+        pinned: false,
+        hit_count: 2,
+        updated_at: '2026-12-03T10:16:00.000Z',
+      },
+    ],
     playwright_batch: {
       id: 'batch-synthetic-1',
       limits: { hirist: 1, naukri: 1, cutshort: 1, instahyre: 0 },
@@ -460,11 +489,92 @@ test('dashboard API handles rate-telemetry, control queue, profile export/import
   }
 });
 
+test('OpenRouter cache API routes expose stats, update/pin, delete, and clear unpinned', async () => {
+  const { dir, ledgerPath } = createSyntheticPilotDir();
+  const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
+  try {
+    const stateRes = await fetch(`${srv.url}/api/state`);
+    assert.equal(stateRes.status, 200);
+    const state = await stateRes.json();
+    assert.equal(state.openrouter_fact_map_cache.length, 2);
+    assert.deepEqual(state.openrouter_cache_stats, {
+      total: 2,
+      positive: 1,
+      negative: 1,
+      pinned: 0,
+      total_hits_saved: 5,
+    });
+
+    const putRes = await fetch(`${srv.url}/api/openrouter-cache/or-map-1`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ factId: 'expected_ctc_lpa', pinned: true }),
+    });
+    assert.equal(putRes.status, 200);
+    const putData = await putRes.json();
+    assert.equal(putData.ok, true);
+    assert.equal(putData.entry.fact_id, 'expected_ctc_lpa');
+    assert.equal(putData.entry.pinned, true);
+
+    // Verify PUT omitting `pinned` auto-pins and preserves `options_signature`
+    const putRadioRes = await fetch(`${srv.url}/api/openrouter-cache/or-map-2`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ factId: 'willing_to_relocate' }),
+    });
+    assert.equal(putRadioRes.status, 200);
+    const putRadioData = await putRadioRes.json();
+    assert.equal(putRadioData.ok, true);
+    assert.equal(putRadioData.entry.fact_id, 'willing_to_relocate');
+    assert.equal(putRadioData.entry.pinned, true);
+    assert.equal(putRadioData.entry.options_signature, 'opt:no|yes');
+
+    // Unpin or-map-2 so Clear Unpinned drops it while keeping pinned or-map-1
+    const unpinRes = await fetch(`${srv.url}/api/openrouter-cache/or-map-2`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ factId: null, pinned: false }),
+    });
+    assert.equal(unpinRes.status, 200);
+    const unpinData = await unpinRes.json();
+    assert.equal(unpinData.entry.pinned, false);
+    assert.equal(unpinData.entry.options_signature, 'opt:no|yes');
+
+    const clearRes = await fetch(`${srv.url}/api/openrouter-cache/clear`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preservePinned: true }),
+    });
+    assert.equal(clearRes.status, 200);
+    const clearData = await clearRes.json();
+    assert.equal(clearData.ok, true);
+
+    const afterClear = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.equal(afterClear.openrouter_fact_map_cache.length, 1);
+    assert.equal(afterClear.openrouter_fact_map_cache[0].id, 'or-map-1');
+    assert.equal(afterClear.openrouter_cache_stats.pinned, 1);
+
+    const delRes = await fetch(`${srv.url}/api/openrouter-cache/or-map-1`, {
+      method: 'DELETE',
+    });
+    assert.equal(delRes.status, 200);
+    const delData = await delRes.json();
+    assert.equal(delData.ok, true);
+
+    const afterDel = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.equal(afterDel.openrouter_fact_map_cache.length, 0);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('headless Playwright browser test renders all 4 tabs, edits prefs & Q&A, resolves CAPTCHA, and captures 1440x900 screenshots', async () => {
   const { dir, ledgerPath } = createSyntheticPilotDir();
   const screenshotDir = process.env.DASHBOARD_SCREENSHOT_DIR || dir;
   const screenshot1 = join(screenshotDir, 'dashboard-overview-v2.png');
   const screenshot2 = join(screenshotDir, 'dashboard-preferences-v2.png');
+  const screenshot3 = join(screenshotDir, 'dashboard-qa-cache.png');
   const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
   let browser = null;
   try {
@@ -537,7 +647,7 @@ test('headless Playwright browser test renders all 4 tabs, edits prefs & Q&A, re
     await page.screenshot({ path: screenshot2, fullPage: false });
     assert.ok(existsSync(screenshot2));
 
-    // Switch to Saved Q&A Bank and add a Q&A item via UI
+    // Switch to Saved Q&A Bank, add a Q&A item, and verify Learned OpenRouter Fact Mappings
     await page.click('button.nav-btn[data-view="qa"]');
     await page.fill('#qaQuestionInput', 'Preferred shift timing?');
     await page.fill('#qaAnswerInput', 'Day shift');
@@ -546,6 +656,31 @@ test('headless Playwright browser test renders all 4 tabs, edits prefs & Q&A, re
     await page.waitForFunction(() =>
       document.getElementById('qaTableBody')?.textContent?.includes('Preferred shift timing?'),
     );
+
+    await page.waitForSelector('#openrouterCacheCard');
+    await page.waitForFunction(() =>
+      document.getElementById('openrouterCacheTableBody')?.textContent?.includes('Live: 19'),
+    );
+    const cacheTextBefore = await page.textContent('#openrouterCacheTableBody');
+    assert.ok(cacheTextBefore.includes('Live: 19'));
+    assert.ok(cacheTextBefore.includes('Unmapped (negative cache)'));
+    assert.ok(cacheTextBefore.includes('+2 aliases'));
+
+    // Toggle Pin on or-map-1, verify Pinned pill, and capture Screenshot 3
+    await page.click('tr[data-cache-id="or-map-1"] .openrouter-pin-btn');
+    await page.waitForFunction(() =>
+      document.querySelector('tr[data-cache-id="or-map-1"]')?.textContent?.includes('Pinned'),
+    );
+    await page.locator('#openrouterCacheCard').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: screenshot3, fullPage: false });
+    assert.ok(existsSync(screenshot3));
+
+    // Click Clear Unpinned and verify pinned entry remains while unpinned entry is removed
+    await page.click('#clearUnpinnedCacheBtn');
+    await page.waitForFunction(() =>
+      !document.querySelector('tr[data-cache-id="or-map-2"]'),
+    );
+    assert.ok(await page.isVisible('tr[data-cache-id="or-map-1"]'));
 
     const updatedLedger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
     assert.equal(updatedLedger.candidate_facts.fixed_ctc_lpa, 19);

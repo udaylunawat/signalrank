@@ -258,6 +258,21 @@ export async function resolveControlWithLadder(scope, {
   }
   const cacheKey = `${site}:${controlName}`;
   const cachedTier = winningTierCache.get(cacheKey);
+  // Fast-probe Tier 0 immediately when a fallback tier was previously cached so
+  // healthy pages never stay stuck on a drifted fallback or log false selector drift.
+  if (Number.isInteger(cachedTier) && cachedTier > 0 && tiers[0]) {
+    const primaryLoc = tiers[0].locator(scope);
+    const primaryCount = await primaryLoc.count().catch(() => 0);
+    if (primaryCount >= 1) {
+      if (unique && primaryCount > 1) {
+        throw Error(`Ambiguous ${site} ${controlName} control (found ${primaryCount})`);
+      }
+      if (await primaryLoc.first().isVisible().catch(() => false)) {
+        winningTierCache.set(cacheKey, 0);
+        return { locator: primaryLoc.first(), tierIndex: 0, tierName: tiers[0].name };
+      }
+    }
+  }
   const orderedIndices = [];
   if (Number.isInteger(cachedTier) && cachedTier >= 0 && cachedTier < tiers.length) {
     orderedIndices.push(cachedTier);

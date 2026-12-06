@@ -4,9 +4,11 @@ import {
 } from '../form_answers.mjs';
 import { classifyObservedPage } from '../naukri.mjs';
 import {
-  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSavedFormAnswerUse,
-  recordSharedProfileResumeUpload, updatePilotAttempt, upsertSavedFormAnswer,
+  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordOpenRouterMappingHit,
+  recordSavedFormAnswerUse, recordSharedProfileResumeUpload, updatePilotAttempt,
+  upsertOpenRouterMapping, upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
+import { computeFactKeysHash } from '../openrouter_cache.mjs';
 import {
   attachSafeTrackerTrimming,
   getCachedIdentity,
@@ -236,7 +238,8 @@ async function inspectDrawerControls(drawer) {
 
 async function resolveWithOpenRouterIfConfigured(questionText, controlType, options, facts, openRouterCfg) {
   const key = openRouterCfg?.key;
-  if (!key || !facts || typeof facts !== 'object') return null;
+  const cacheEntries = Array.isArray(openRouterCfg?.cacheEntries) ? openRouterCfg.cacheEntries : [];
+  if ((!key && cacheEntries.length === 0) || !facts || typeof facts !== 'object') return null;
   try {
     const { mapUnfamiliar } = await import('../generic_autofill.mjs');
     const schemaFacts = {};
@@ -253,12 +256,63 @@ async function resolveWithOpenRouterIfConfigured(questionText, controlType, opti
       type: controlType === 'radio' ? 'radio' : 'text',
       options: options?.length ? options : undefined,
     };
+    const ledgerPath = openRouterCfg?.ledgerPath;
     const mapped = await mapUnfamiliar([fakeField], schemaFacts, {
       key,
       fetcher: openRouterCfg.fetcher,
       modelId: openRouterCfg.modelId,
+      cacheEntries,
+      site: 'naukri',
+      onCacheStore: (field, storeInfo) => {
+        if (!ledgerPath) return;
+        try {
+          const entry = upsertOpenRouterMapping(ledgerPath, {
+            question: questionText,
+            controlType: fakeField.type,
+            options: fakeField.options ?? [],
+            factId: storeInfo.factId,
+            factKeysHash: storeInfo.factKeysHash,
+            site: 'naukri',
+            purpose: 'facts',
+            modelId: storeInfo.modelId,
+          });
+          if (entry && Array.isArray(openRouterCfg.cacheEntries)) {
+            const idx = openRouterCfg.cacheEntries.findIndex(item => item?.id === entry.id);
+            if (idx >= 0) openRouterCfg.cacheEntries[idx] = entry;
+            else openRouterCfg.cacheEntries.push(entry);
+          }
+        } catch {
+          // Non-fatal: do not block application if caching fails.
+        }
+      },
     });
     const factId = mapped?.status === 'passed' ? mapped.mapping?.q0 : null;
+    if (mapped?.status === 'passed' && mapped.cache_hits > 0 && mapped.inference_requests === 0) {
+      const hitDetail = Array.isArray(mapped.cache_hit_details) ? mapped.cache_hit_details[0] : null;
+      if (ledgerPath && hitDetail?.id) {
+        try {
+          const updated = recordOpenRouterMappingHit(ledgerPath, hitDetail.id, {
+            alias: hitDetail.matchType === 'fuzzy' ? questionText : null,
+          });
+          if (updated && Array.isArray(openRouterCfg.cacheEntries)) {
+            const idx = openRouterCfg.cacheEntries.findIndex(item => item?.id === updated.id);
+            if (idx >= 0) openRouterCfg.cacheEntries[idx] = updated;
+          }
+        } catch {
+          // Non-fatal: do not block application if cache hit telemetry fails.
+        }
+      }
+      if (factId && Object.hasOwn(schemaFacts, factId)) {
+        return {
+          value: String(schemaFacts[factId]),
+          source: 'openrouter_fact_map_cached',
+          factId,
+          cachedMappingId: hitDetail?.id ?? null,
+          matchType: hitDetail?.matchType ?? 'exact',
+        };
+      }
+      return null;
+    }
     if (factId && Object.hasOwn(schemaFacts, factId)) {
       return { value: String(schemaFacts[factId]), source: 'openrouter_fact_map', factId };
     }
@@ -371,7 +425,9 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
         stepLog.savedAnswerId = savedHit.id;
         if (handoverCtx.ledgerPath && savedHit.id) {
           try {
-            recordSavedFormAnswerUse(handoverCtx.ledgerPath, savedHit.id);
+            recordSavedFormAnswerUse(handoverCtx.ledgerPath, savedHit.id, {
+              alias: savedHit.matchType === 'fuzzy' ? questionText : null,
+            });
           } catch {
             // Non-fatal: do not abort application if usage metric update fails.
           }
@@ -389,9 +445,13 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
       }
     }
 
-    if (!selectedValues && handoverCtx.openRouter?.key) {
+    if (!selectedValues && (handoverCtx.openRouter?.key || (Array.isArray(handoverCtx.openRouterCache) && handoverCtx.openRouterCache.length > 0))) {
       const orHit = await resolveWithOpenRouterIfConfigured(
-        questionText, controlType, optionLabels, facts, handoverCtx.openRouter,
+        questionText, controlType, optionLabels, facts, {
+          ...(handoverCtx.openRouter ?? {}),
+          cacheEntries: handoverCtx.openRouterCache,
+          ledgerPath: handoverCtx.ledgerPath,
+        },
       );
       if (orHit?.value) {
         const rawFact = orHit.factId ? facts?.[orHit.factId] : null;
@@ -399,6 +459,7 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
           ? rawFact.map(v => normalize(v)).filter(Boolean)
           : [orHit.value];
         selectedValues = { values: vals, source: orHit.source };
+        if (orHit.cachedMappingId) stepLog.cachedMappingId = orHit.cachedMappingId;
       }
     }
 
@@ -889,6 +950,7 @@ export async function run({
           jobUrl: job.url,
           ledgerPath,
           savedAnswers: Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers : [],
+          openRouterCache: Array.isArray(ledger.openrouter_fact_map_cache) ? [...ledger.openrouter_fact_map_cache] : [],
           requestHandover,
           openRouter: {
             key: command.openRouterKey ?? process.env.OPENROUTER_API_KEY,
