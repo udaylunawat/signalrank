@@ -5,9 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   findSavedFormAnswer,
+  hasPastInterviewDate,
   matchesJobFilters,
   normalizeQuestionKey,
   normalizeSavedAnswerValues,
+  parseExperienceRangeFromText,
+  parseSalaryLpaFromText,
   resolveExtendedDeterministicFact,
   resolveExtendedOptionSelection,
 } from '../autoapply/form_answers.mjs';
@@ -456,4 +459,32 @@ test('relevant years of experience resolves distinctly from total and skill-spec
   assert.equal(resolveExtendedDeterministicFact('Years of relevant work experience?', facts), '6');
   // Skill-specific relevant experience defers to skill_experience_years matcher
   assert.equal(resolveExtendedDeterministicFact('How many years of relevant experience do you have in Playwright?', facts), null);
+});
+
+test('suitability engine parses salary/experience/past-dates and enforces >=30 LPA + role fit', () => {
+  assert.deepEqual(parseSalaryLpaFromText('₹20L - ₹25L / yr · 8 - 10 years'), { salary_lpa: 20, max_salary_lpa: 25 });
+  assert.deepEqual(parseSalaryLpaFromText('18 - 32 LPA'), { salary_lpa: 18, max_salary_lpa: 32 });
+  assert.deepEqual(parseSalaryLpaFromText('8-18 Lacs P.A.'), { salary_lpa: 8, max_salary_lpa: 18 });
+  assert.deepEqual(parseSalaryLpaFromText('₹30,00,000 - ₹45,00,000'), { salary_lpa: 30, max_salary_lpa: 45 });
+  assert.deepEqual(parseExperienceRangeFromText('5 - 10 years'), { min_exp_years: 5, max_exp_years: 10 });
+  assert.equal(hasPastInterviewDate('Virtual interview on 28th Nov 2026', Date.parse('2026-12-06T00:00:00Z')), true);
+  assert.equal(hasPastInterviewDate('Virtual interview on 20th Dec 2026', Date.parse('2026-12-06T00:00:00Z')), false);
+
+  const strict = {
+    min_salary_lpa: 30,
+    allow_undisclosed_salary: true,
+    excluded_companies: ['CurrentEmployerCorp'],
+    required_title_keywords: ['sdet', 'qa', 'quality', 'test', 'automation'],
+    exclude_contract: true,
+    min_job_max_exp_years: 7,
+    preferred_locations: ['Pune', 'Mumbai', 'Bengaluru', 'Bangalore', 'Remote'],
+    enforce_location_filter: true,
+    skip_past_interview_dates: true,
+  };
+  assert.equal(matchesJobFilters({ title: 'Staff QA Engineer', location: 'Remote', bodySnippet: '9 - 15 yrs · Best in industry' }, strict).allowed, true);
+  assert.match(matchesJobFilters({ title: 'SDET', location: 'Pune', bodySnippet: '₹20L - ₹25L / yr · 8 - 10 years' }, strict).reason, /below_min_salary_lpa/);
+  assert.match(matchesJobFilters({ title: 'SDET (Contract)', location: 'Bengaluru', bodySnippet: '8 - 10 years' }, strict).reason, /excluded_contract/);
+  assert.match(matchesJobFilters({ title: 'SDET', location: 'Bengaluru', bodySnippet: '3 - 5 years' }, strict).reason, /underleveled_exp_band/);
+  assert.match(matchesJobFilters({ title: 'SDET', location: 'Chennai', bodySnippet: '8 - 10 years' }, strict).reason, /location_not_preferred/);
+  assert.match(matchesJobFilters({ title: 'Senior QA Engineer', company: 'CurrentEmployerCorp', location: 'Pune', bodySnippet: '8 - 10 years' }, strict).reason, /excluded_company/);
 });

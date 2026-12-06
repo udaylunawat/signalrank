@@ -19,6 +19,8 @@ import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import {
   buildCollegeMatcher,
   formatNoticeEndDate,
+  matchExperienceYearsToBucket,
+  matchJoiningDaysToBucket,
   run as runCutshort,
 } from '../autoapply/pilot_adapters/cutshort.mjs';
 import { run as runHirist } from '../autoapply/pilot_adapters/hirist.mjs';
@@ -1941,4 +1943,72 @@ test('naukri OpenRouter semantic cache persists mappings, resolves live updated 
   assert.equal(res3.status, 'submitted');
   const evidence3 = JSON.parse(readFileSync(res3.evidencePath, 'utf8'));
   assert.equal(evidence3.chatbot_trace[0].answerSource, 'openrouter_fact_map_cached');
+});
+
+test('resolveDeterministicFact prioritizes specific skills over generic QA/testing and fails closed on unknown skills', async () => {
+  const facts = {
+    experience_years: 9,
+    skill_experience_years: {
+      automation: 9,
+      qa: 9,
+      testing: 9,
+      selenium: 6,
+      java: 6,
+      api: 6,
+      python: 4,
+      playwright: 4,
+    },
+  };
+  assert.equal(await resolveDeterministicFact('How many years of experience do you have in Python Testing?', facts), '4');
+  assert.equal(await resolveDeterministicFact('How may years in API Automation Testing', facts), '6');
+  assert.equal(await resolveDeterministicFact('How many years of experience do you have in Selenium Testing/Automation testing', facts), '6');
+  assert.equal(await resolveDeterministicFact('How many years of experience do you have in Core Java?', facts), '6');
+  assert.equal(await resolveDeterministicFact('How many years of experience do you have in Playwright?', facts), '4');
+  assert.equal(await resolveDeterministicFact('How many years of experience do you have in Automation Testing?', facts), '9');
+  assert.equal(await resolveDeterministicFact('How many years of experience do you have in SDET?', facts), '9');
+  assert.equal(await resolveDeterministicFact('What is your total years of experience?', facts), '9');
+  // Unknown specific skill paired with "Testing" must fail closed (return null -> handover/Q&A) rather than guessing 9!
+  assert.equal(await resolveDeterministicFact('How many years of experience do you have in ETL Testing?', facts), null);
+  assert.equal(await resolveDeterministicFact('How many years of experience do you have in SAP Automation?', facts), null);
+  assert.equal(await resolveDeterministicFact('Could you please confirm your total years of professional experience?', facts), '9');
+});
+
+test('resolveOptionSelection never matches "No" inside "Noida" and maps skill years to radio buckets', () => {
+  const facts = {
+    willing_to_relocate: 'Yes',
+    relocation_cities: ['Pune', 'Noida', 'Bengaluru'],
+    skill_experience_years: { python: 4, selenium: 6, automation: 9, 'agentic ai': 2 },
+  };
+  assert.deepEqual(
+    resolveOptionSelection(
+      'Are you currently residing in Pune, Maharashtra or willing to relocate to Pune, Maharashtra?',
+      ['Yes, residing in Pune', 'Yes, willing to relocate', 'No'],
+      facts,
+    ),
+    ['Yes, residing in Pune'],
+  );
+  assert.deepEqual(
+    resolveOptionSelection(
+      'How many years of experience do you have in "Python Testing" ?',
+      ['No experience', '<3 years', '3-5 years', '5-7 years', '7-9 years', '>9 years'],
+      facts,
+    ),
+    ['3-5 years'],
+  );
+  assert.equal(
+    matchExperienceYearsToBucket(6, ['Not much', '6 months - 1 year', '1-2 years', '2-3 years', '3-5 years', '5+ years']),
+    '5+ years',
+  );
+  assert.equal(
+    matchExperienceYearsToBucket(2, ['Not much', '6 months - 1 year', '1-2 years', '2-3 years', '3-5 years', '5+ years']),
+    '2-3 years',
+  );
+  assert.equal(
+    matchJoiningDaysToBucket(47, ['Immediately', 'Within 15 days', 'Within 15-30 days']),
+    null,
+  );
+  assert.equal(
+    matchJoiningDaysToBucket(47, ['Immediately', 'Within 15-30 days', 'Within 30-60 days']),
+    'Within 30-60 days',
+  );
 });

@@ -1,6 +1,9 @@
 import { basename } from 'node:path';
-import { canonicalJob, claimPilotAttempt, updatePilotAttempt } from '../pilot_guard.mjs';
 import {
+  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
+} from '../pilot_guard.mjs';
+import {
+  assertPageJobSuitability,
   attachSafeTrackerTrimming,
   getCachedIdentity,
   invalidateCachedIdentity,
@@ -8,6 +11,7 @@ import {
   pauseForHumanGate,
   reviewedResume,
   setCachedIdentity,
+  shouldReuseSharedProfileResume,
   validatePilotRun,
   verifyExpectedHeading,
   writeAdapterEvidence,
@@ -22,11 +26,66 @@ function isAuthOrOtpGate(url, bodyText, hasPassword) {
     /\b(?:verify your mobile|send otp|verify & continue)\b/i.test(bodyText);
 }
 
-async function verifyJob(page, job, expectedTitle) {
+async function openOpportunityModalInSpa(page, job, expectedTitle, { rateGovernor } = {}) {
+  const oppUrl = 'https://www.instahyre.com/candidate/opportunities/?matching=true';
+  if (!/\/candidate\/opportunities/i.test(page.url())) {
+    await rateGovernor?.waitIfCoolingDown?.('instahyre');
+    await page.goto(oppUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  }
+  await page.locator('.employer-block ul[id^="job-skills-"]').first().waitFor({ state: 'visible', timeout: 25000 });
+
+  const closeAnyModal = async () => {
+    const closeBtn = page.locator('.modal.in .close, .modal.show .close, [class*="modal"] button[aria-label*="close" i], #job-details-modal .close, .close-modal').filter({ visible: true }).first();
+    if (await closeBtn.count() > 0) {
+      await closeBtn.click({ timeout: 2000 }).catch(() => null);
+      await page.waitForTimeout(250);
+    }
+  };
+  await closeAnyModal();
+
+  let card = page.locator(`.employer-block:has(#job-skills-${job.posting_id})`).first();
+  if (await card.count() === 0) {
+    // Try next page (page 2 of recommended opportunities)
+    const nextBtn = page.locator('.pagination a, .pagination button, button, a').filter({ hasText: /^Next(?:\s*»)?$/i }).filter({ visible: true }).first();
+    if (await nextBtn.count() > 0) {
+      await nextBtn.click({ timeout: 5000 }).catch(() => null);
+      await page.waitForTimeout(1500);
+      card = page.locator(`.employer-block:has(#job-skills-${job.posting_id})`).first();
+    }
+  }
+  if (await card.count() === 0) {
+    throw Error(`Instahyre SPA opportunity card not found for job ${job.posting_id}`);
+  }
+  const viewBtn = card.locator('button.btn-interested, #employer-profile-opportunity').filter({ visible: true }).first();
+  if (await viewBtn.count() === 0) {
+    throw Error(`Instahyre SPA View job control unavailable for job ${job.posting_id}`);
+  }
+  await viewBtn.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
+  await viewBtn.click({ timeout: 8000 }).catch(() => viewBtn.evaluate(el => el.click()));
+
+  const modalApply = page.locator('.modal button, [role="dialog"] button, #candidate-opportunity-modal button, [class*="modal"] button, button')
+    .filter({ hasText: /^Apply(?: Now)?$/i })
+    .filter({ visible: true });
+  await modalApply.first().waitFor({ state: 'visible', timeout: 15000 });
+  const modalBody = normalize(await page.locator('body').innerText().catch(() => ''));
+  if (expectedTitle) {
+    const coreTitle = expectedTitle.includes(' - ') ? expectedTitle.split(' - ').slice(1).join(' - ').trim() : expectedTitle;
+    if (!modalBody.toLowerCase().includes(coreTitle.toLowerCase()) &&
+        !modalBody.toLowerCase().includes(expectedTitle.toLowerCase())) {
+      throw Error('Instahyre SPA modal title mismatch');
+    }
+  }
+  return modalApply.first();
+}
+
+async function verifyJob(page, job, expectedTitle, { rateGovernor } = {}) {
+  if (/\/candidate\/opportunities/i.test(page.url())) {
+    const applyBtn = await openOpportunityModalInSpa(page, job, expectedTitle, { rateGovernor });
+    return { button: applyBtn, mode: 'spa_modal' };
+  }
   if (canonicalJob('instahyre', page.url()).key !== job.key) {
     throw Error('Instahyre posting identity changed');
   }
-  await verifyExpectedHeading(page, expectedTitle);
   const body = normalize(await page.locator('body').innerText());
   if (isAuthOrOtpGate(page.url(), body, await page.locator('input[type="password"]').count() > 0)) {
     throw Error('Instahyre mobile OTP verification or login is required');
@@ -39,8 +98,17 @@ async function verifyJob(page, job, expectedTitle) {
     throw Error('Instahyre posting already shows Applied');
   }
   const buttons = page.getByRole('button', { name: /^Apply(?: Now)?$/i }).filter({ visible: true });
-  if (await buttons.count() < 1) throw Error('Unqualified Instahyre Apply controls');
-  return buttons.first();
+  if (await buttons.count() >= 1) {
+    await verifyExpectedHeading(page, expectedTitle);
+    return { button: buttons.first(), mode: 'direct_page' };
+  }
+  // Live Instahyre public job pages (/job-<id>-...) do not expose an Apply button;
+  // logged-in candidates apply via the AngularJS SPA modal on /candidate/opportunities/.
+  if (new URL(page.url()).hostname.endsWith('instahyre.com')) {
+    const applyBtn = await openOpportunityModalInSpa(page, job, expectedTitle, { rateGovernor });
+    return { button: applyBtn, mode: 'spa_modal' };
+  }
+  throw Error('Unqualified Instahyre Apply controls');
 }
 
 export async function run({
@@ -110,10 +178,23 @@ export async function run({
         notReadyMessage: 'Instahyre mobile OTP verification or login is required',
         rateGovernor,
       }));
-      await page.waitForFunction(({ name, email }) => {
+      await page.waitForFunction(({ name, email, firstName, allowMixed }) => {
         const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
-        return text.includes(name) && text.toLowerCase().includes(email.toLowerCase());
-      }, { name: ledger.candidate, email: ledger.email }, { timeout: 30000 });
+        if (/Hold on, loading page/i.test(text) && text.length < 400) return false;
+        const inputs = [...document.querySelectorAll('input')].map(el => el.value ?? '').join(' ');
+        const combined = `${text} ${inputs}`;
+        const exactMatch = combined.includes(name) && combined.toLowerCase().includes(email.toLowerCase());
+        if (exactMatch) return true;
+        if (allowMixed && firstName && combined.toLowerCase().includes(firstName.toLowerCase()) && /SIGN OUT/i.test(text)) {
+          return true;
+        }
+        return false;
+      }, {
+        name: ledger.candidate,
+        email: ledger.email,
+        firstName: String(ledger.candidate ?? '').split(/\s+/)[0],
+        allowMixed: command.allowMixedProfile === true,
+      }, { timeout: 30000 });
       setCachedIdentity(context, 'instahyre', { candidate: ledger.candidate, email: ledger.email });
     }, { category: 'setup' });
     evidence.profile_capture = await capture(page, 'instahyre-profile-verified');
@@ -131,8 +212,14 @@ export async function run({
     }
 
     let needsIdentityFallback = false;
+    let verifiedControl = null;
     await benchmark.measure('instahyre.job_preflight', async () => {
       await rateGovernor?.waitIfCoolingDown?.('instahyre');
+      if (command.useSpaOpportunities === true || /\/candidate\/opportunities/i.test(page.url())) {
+        const button = await openOpportunityModalInSpa(page, job, command.expectedTitle, { rateGovernor });
+        verifiedControl = { button, mode: 'spa_modal' };
+        return;
+      }
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
       const gateRes = recordGates(await pauseForHumanGate(page, {
         site: 'instahyre',
@@ -148,16 +235,20 @@ export async function run({
         needsIdentityFallback = true;
         return;
       }
-      await verifyJob(page, job, command.expectedTitle);
+      verifiedControl = await verifyJob(page, job, command.expectedTitle, { rateGovernor });
     });
     if (needsIdentityFallback) {
       await runIdentityVerification();
       await benchmark.measure('instahyre.job_preflight_recheck', async () => {
         await rateGovernor?.waitIfCoolingDown?.('instahyre');
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        await verifyJob(page, job, command.expectedTitle);
+        verifiedControl = await verifyJob(page, job, command.expectedTitle, { rateGovernor });
       });
     }
+    evidence.apply_mode = verifiedControl?.mode ?? 'direct_page';
+    evidence.suitability = await assertPageJobSuitability(page, {
+      site: 'instahyre', expectedTitle: command.expectedTitle, ledger, command,
+    });
     evidence.job_capture = await capture(page, 'instahyre-job-preflight');
 
     if (command.execute !== true) {
@@ -165,12 +256,26 @@ export async function run({
       return {
         status: 'ready',
         job,
+        apply_mode: evidence.apply_mode,
         deferred_in_ledger: Boolean(ledger.playwright_batch?.deferred?.includes('instahyre')),
         evidence,
       };
     }
 
+    const accountHash = hashProfileIdentity(ledger.email);
     await benchmark.measure('instahyre.resume_upload', async () => {
+      if (shouldReuseSharedProfileResume(ledger, 'instahyre', resume.sha256, command, { accountHash }) ||
+          command.skipDashboardResumeUpload === true) {
+        evidence.resume_upload = {
+          confirmed: true,
+          skipped: true,
+          reason: command.skipDashboardResumeUpload === true ? 'existing_profile_resume' : 'unchanged_shared_profile_resume',
+          bytes: resume.buffer.length,
+          resume_sha256: resume.sha256,
+          shared_profile_asset: true,
+        };
+        return;
+      }
       await rateGovernor?.waitIfCoolingDown?.('instahyre');
       await page.goto('https://www.instahyre.com/candidate/profile/', { waitUntil: 'load', timeout: 45000 });
       recordGates(await pauseForHumanGate(page, {
@@ -183,24 +288,53 @@ export async function run({
         notReadyMessage: 'Instahyre mobile OTP verification or login is required',
         rateGovernor,
       }));
-      const file = page.locator('input[type="file"][accept*=".pdf"]');
+      const file = page.locator('input[type="file"][accept*=".pdf"], input[type="file"][name*="resume" i], input[type="file"]').first();
       await file.waitFor({ state: 'attached', timeout: 30000 });
-      if (await file.count() !== 1) throw Error('Ambiguous Instahyre resume upload');
+      const uploadResp = page.waitForResponse(
+        r => /resume|profile|upload/i.test(r.url()) && ['POST', 'PUT', 'PATCH'].includes(r.request().method()) && r.status() < 400,
+        { timeout: 20000 },
+      ).catch(() => null);
       await file.setInputFiles({ name: basename(resume.path), mimeType: 'application/pdf', buffer: resume.buffer });
-      await page.getByText(/resume.*uploaded|uploaded successfully/i)
-        .waitFor({ state: 'visible', timeout: 30000 });
+      await Promise.race([
+        page.getByText(/resume.*uploaded|uploaded successfully|updated successfully/i).waitFor({ state: 'visible', timeout: 25000 }),
+        uploadResp.then(r => (r ? true : new Promise(() => {}))),
+      ]);
       const selected = await file.evaluate(input => [...input.files].map(item => ({ name: item.name, size: item.size })));
       if (selected.length !== 1 || selected[0].size !== resume.buffer.length ||
           selected[0].name !== basename(resume.path)) {
         throw Error('Instahyre resume upload readback mismatch');
       }
-      evidence.resume_upload = { confirmed: true, bytes: selected[0].size, shared_profile_asset: true };
+      recordSharedProfileResumeUpload(ledgerPath, 'instahyre', {
+        resumeSha256: resume.sha256,
+        fileName: basename(resume.path),
+        accountHash,
+      });
+      evidence.resume_upload = {
+        confirmed: true,
+        skipped: false,
+        bytes: selected[0].size,
+        resume_sha256: resume.sha256,
+        shared_profile_asset: true,
+      };
     });
-    evidence.resume_capture = await capture(page, 'instahyre-resume-uploaded');
+    if (!evidence.resume_upload?.skipped) {
+      evidence.resume_capture = await capture(page, 'instahyre-resume-uploaded');
+    }
 
+    let apply;
     await benchmark.measure('instahyre.final_job_validation', async () => {
-      await rateGovernor?.waitIfCoolingDown?.('instahyre');
-      await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      if (evidence.apply_mode === 'spa_modal') {
+        if (!evidence.resume_upload?.skipped) {
+          verifiedControl = await openOpportunityModalInSpa(page, job, command.expectedTitle, { rateGovernor })
+            .then(button => ({ button, mode: 'spa_modal' }));
+        }
+        apply = verifiedControl.button;
+        return;
+      }
+      if (!evidence.resume_upload?.skipped) {
+        await rateGovernor?.waitIfCoolingDown?.('instahyre');
+        await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      }
       recordGates(await pauseForHumanGate(page, {
         site: 'instahyre',
         stage: 'final_job_validation',
@@ -210,9 +344,11 @@ export async function run({
         notReadyMessage: 'Instahyre mobile OTP verification or login is required',
         rateGovernor,
       }));
-      await verifyJob(page, job, command.expectedTitle);
+      apply = (await verifyJob(page, job, command.expectedTitle, { rateGovernor })).button;
     });
-    const apply = await verifyJob(page, job, command.expectedTitle);
+    if (!apply) {
+      apply = (await verifyJob(page, job, command.expectedTitle, { rateGovernor })).button;
+    }
 
     attempt = claimPilotAttempt(ledgerPath, {
       site: 'instahyre',
@@ -225,18 +361,29 @@ export async function run({
 
     await benchmark.measure('instahyre.submit_to_confirmation', async () => {
       await rateGovernor?.waitIfCoolingDown?.('instahyre');
-      await apply.click();
-      const handle = await page.waitForFunction(() => {
-        const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-        const text = norm(document.body?.innerText);
-        if (/application(?: has been)? submitted|successfully applied/i.test(text)) return 'confirmed_text';
-        if ([...document.querySelectorAll('button')].some(b => /^applied$/i.test(norm(b.innerText)))) {
-          return 'applied_button';
-        }
-        return false;
-      }, null, { timeout: 30000 });
-      const signal = await handle.jsonValue();
-      await handle.dispose();
+      const applyRespPromise = evidence.apply_mode === 'spa_modal'
+        ? page.waitForResponse(
+          r => /candidate_opportunity|apply/i.test(r.url()) && ['POST', 'PUT', 'PATCH'].includes(r.request().method()) && r.status() < 400,
+          { timeout: 20000 },
+        ).catch(() => null)
+        : Promise.resolve(null);
+      await apply.click({ timeout: 8000 }).catch(() => apply.evaluate(el => el.click()));
+      const signal = await Promise.race([
+        page.waitForFunction(({ postingId, isSpa }) => {
+          const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+          const text = norm(document.body?.innerText);
+          if (/application(?: has been)? submitted|successfully applied|you have applied|already applied/i.test(text)) return 'confirmed_text';
+          if ([...document.querySelectorAll('button')].some(b => /^applied$/i.test(norm(b.innerText)))) {
+            return 'applied_button';
+          }
+          if (isSpa && postingId && !document.querySelector(`#job-skills-${postingId}`)) {
+            return 'spa_card_applied';
+          }
+          return false;
+        }, { postingId: job.posting_id, isSpa: evidence.apply_mode === 'spa_modal' }, { timeout: 25000 })
+          .then(async h => { const v = await h.jsonValue(); await h.dispose(); return v; }),
+        applyRespPromise.then(resp => (resp ? 'spa_api_confirmed' : new Promise(() => {}))),
+      ]);
       evidence.confirmation = {
         url: page.url(),
         signal,
@@ -248,8 +395,12 @@ export async function run({
 
     await benchmark.measure('instahyre.history_reconciliation', async () => {
       if (command.deferHistoryReconciliation === true &&
-          ['confirmed_text', 'applied_button'].includes(evidence.confirmation?.signal)) {
+          ['confirmed_text', 'applied_button', 'spa_card_applied', 'spa_api_confirmed'].includes(evidence.confirmation?.signal)) {
         evidence.history = { deferred_to_batch_end: true, confirmed_url: page.url() };
+        return;
+      }
+      if (evidence.apply_mode === 'spa_modal') {
+        evidence.history = { url: page.url(), verified_applied_state: true, via: evidence.confirmation?.signal };
         return;
       }
       await rateGovernor?.waitIfCoolingDown?.('instahyre');

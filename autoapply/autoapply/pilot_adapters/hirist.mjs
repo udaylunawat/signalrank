@@ -5,6 +5,7 @@ import {
   canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
 } from '../pilot_guard.mjs';
 import {
+  assertPageJobSuitability,
   attachSafeTrackerTrimming,
   getCachedIdentity,
   invalidateCachedIdentity,
@@ -193,6 +194,9 @@ export async function run({
         await verifyJob(page, job, command.expectedTitle, { ledgerPath });
       });
     }
+    evidence.suitability = await assertPageJobSuitability(page, {
+      site: 'hirist', expectedTitle: command.expectedTitle, ledger, command,
+    });
     evidence.job_capture = await capture(page, 'hirist-job-preflight');
     if (command.execute !== true) {
       if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
@@ -281,12 +285,27 @@ export async function run({
     evidence.attempt_id = attempt.id;
     await benchmark.measure('hirist.submit_to_confirmation', async () => {
       await rateGovernor?.waitIfCoolingDown?.('hirist');
+      await apply.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
+      const clickApply = async () => {
+        try {
+          await apply.click({ timeout: 5000 });
+        } catch {
+          try {
+            await apply.click({ force: true, timeout: 4000 });
+          } catch {
+            await apply.evaluate(el => {
+              el.scrollIntoView({ block: 'center', inline: 'center' });
+              el.click();
+            });
+          }
+        }
+      };
       await Promise.all([
         page.waitForURL(url => ['hirist.com', 'www.hirist.com'].includes(url.hostname) &&
           ((url.pathname === '/job/applied' && url.searchParams.get('jobId') === job.posting_id) ||
            new RegExp(`^/job/${job.posting_id}/screening/?$`, 'i').test(url.pathname)),
         { timeout: 30000 }),
-        apply.click(),
+        clickApply(),
       ]);
       if (/\/screening\/?$/i.test(new URL(page.url()).pathname)) {
         throw Error('Hirist job redirected to recruiter screening questionnaire; explicit screening answers required');

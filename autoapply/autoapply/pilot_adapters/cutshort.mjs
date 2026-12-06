@@ -1,8 +1,14 @@
 import { basename } from 'node:path';
 import {
-  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
-} from '../pilot_guard.mjs';
+  findSavedFormAnswer, resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
+} from '../form_answers.mjs';
 import {
+  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSavedFormAnswerUse,
+  recordSharedProfileResumeUpload, updatePilotAttempt, upsertSavedFormAnswer,
+} from '../pilot_guard.mjs';
+import { matchSkillYears, resolveDeterministicFact, resolveOptionSelection } from './naukri.mjs';
+import {
+  assertPageJobSuitability,
   attachSafeTrackerTrimming,
   getCachedIdentity,
   invalidateCachedIdentity,
@@ -40,7 +46,14 @@ async function clickWithOverlayGuard(page, locator, { timeout = 8000 } = {}) {
   } catch {
     await dismissTransientOverlays(page);
     await scrollCenter(locator);
-    await locator.click({ force: true, timeout: Math.min(timeout, 5000) });
+    try {
+      await locator.click({ force: true, timeout: Math.min(timeout, 5000) });
+    } catch {
+      await locator.evaluate(el => {
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        el.click();
+      });
+    }
   }
 }
 
@@ -399,7 +412,7 @@ async function inspectStep2MissingFacts(page, cutshortLedger, candidateFacts) {
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const curSal = document.querySelector('input[name="currentSalary"]')?.value ?? '';
     const desSal = document.querySelector('input[name="desiredSalary"]')?.value ?? '';
-    const linkedin = document.querySelector('input[name="linkedinProfileLink"]')?.value ?? '';
+    const linkedin = document.querySelector('input[name="linkedinProfileLink"], input[name="linkedin"]')?.value ?? '';
     const noticeDateEl = document.querySelector('input[placeholder="dd-mm-yyyy"]');
     const noticeDateVisible = Boolean(noticeDateEl && (noticeDateEl.offsetParent !== null || noticeDateEl.getBoundingClientRect().height > 0));
     const noticeDateEmpty = noticeDateVisible && !(noticeDateEl.value ?? '').trim();
@@ -532,8 +545,9 @@ async function completeStep2IfPresent(page, cutshortLedger, candidateFacts, resu
     }
   }
   if (cutshortLedger?.linkedin_url) {
-    const li = page.locator('input[name="linkedinProfileLink"]');
+    const li = page.locator('input[name="linkedinProfileLink"], input[name="linkedin"]').first();
     if (await li.count() && !(await li.inputValue()).trim()) {
+      await scrollCenter(li);
       await li.fill(String(cutshortLedger.linkedin_url));
     }
   }
@@ -666,6 +680,285 @@ async function completeStep2IfPresent(page, cutshortLedger, candidateFacts, resu
   return { completed: !stillSurvey, missing: [], modalResumeUpload };
 }
 
+export function matchExperienceYearsToBucket(years, optionLabels = []) {
+  const num = Number(years);
+  if (!Number.isFinite(num) || num < 0 || !Array.isArray(optionLabels) || optionLabels.length === 0) {
+    return null;
+  }
+  const parsed = optionLabels.map(raw => {
+    const label = normalize(raw);
+    const low = label.toLowerCase();
+    if (/not much|none|no experience|fresher|0\s*years?/i.test(low)) {
+      return { label, min: 0, max: 0.49 };
+    }
+    if (/6\s*months?\s*[-–to]+\s*1\s*year|<\s*1\s*year|less than 1/i.test(low)) {
+      return { label, min: 0.5, max: 1 };
+    }
+    const plus = /(\d+(?:\.\d+)?)\s*\+\s*years?|more than\s*(\d+(?:\.\d+)?)\s*years?|>\s*(\d+(?:\.\d+)?)/i.exec(low);
+    if (plus) {
+      const m = Number(plus[1] ?? plus[2] ?? plus[3]);
+      return { label, min: m, max: Infinity };
+    }
+    const range = /(\d+(?:\.\d+)?)\s*[-–to]+\s*(\d+(?:\.\d+)?)\s*years?/i.exec(low);
+    if (range) {
+      return { label, min: Number(range[1]), max: Number(range[2]) };
+    }
+    return null;
+  }).filter(Boolean);
+
+  if (parsed.length === 0) return null;
+  // Prefer upper-matching bucket on exact boundary (e.g. 2y -> "2-3 years" before "1-2 years")
+  const exact = parsed.filter(b => num >= b.min && num <= b.max);
+  if (exact.length > 0) {
+    exact.sort((a, b) => b.min - a.min);
+    return exact[0].label;
+  }
+  const highest = parsed.reduce((acc, b) => (b.min > acc.min ? b : acc), parsed[0]);
+  if (num >= highest.min && highest.max === Infinity) return highest.label;
+  return null;
+}
+
+export function computeRemainingNoticeDays(facts = {}, nowMs = Date.now()) {
+  if (typeof facts.notice_end_date === 'string' && facts.notice_end_date.trim()) {
+    const m = /^(\d{2})-(\d{2})-(\d{4})$/.exec(facts.notice_end_date.trim());
+    if (m) {
+      const targetMs = Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
+      const diff = Math.ceil((targetMs - nowMs) / 86400000);
+      if (Number.isFinite(diff) && diff >= 0 && diff <= 180) return diff;
+    }
+  }
+  if (facts.notice_days != null && Number.isFinite(Number(facts.notice_days))) {
+    return Number(facts.notice_days);
+  }
+  return null;
+}
+
+export function matchJoiningDaysToBucket(days, optionLabels = []) {
+  const num = Number(days);
+  if (!Number.isFinite(num) || num < 0 || !Array.isArray(optionLabels) || optionLabels.length === 0) {
+    return null;
+  }
+  const parsed = optionLabels.map(raw => {
+    const label = normalize(raw);
+    const low = label.toLowerCase();
+    if (/immediat/i.test(low)) return { label, min: 0, max: 7 };
+    const dayRange = /(\d+)\s*[-–to]+\s*(\d+)\s*days?/i.exec(low);
+    if (dayRange) return { label, min: Number(dayRange[1]), max: Number(dayRange[2]) };
+    const withinDays = /(?:within|less than|<=?)\s*(\d+)\s*days?/i.exec(low);
+    if (withinDays) return { label, min: 0, max: Number(withinDays[1]) };
+    const monthRange = /(\d+)\s*[-–to]+\s*(\d+)\s*months?/i.exec(low);
+    if (monthRange) return { label, min: Number(monthRange[1]) * 30, max: Number(monthRange[2]) * 30 };
+    const singleMonth = /(\d+)\s*months?/i.exec(low);
+    if (singleMonth) {
+      const m = Number(singleMonth[1]);
+      return { label, min: Math.max(0, (m - 1) * 30), max: m * 30 };
+    }
+    const plusDays = /(\d+)\s*\+\s*days?|more than\s*(\d+)\s*days?/i.exec(low);
+    if (plusDays) return { label, min: Number(plusDays[1] ?? plusDays[2]), max: Infinity };
+    return null;
+  }).filter(Boolean);
+
+  if (parsed.length === 0) return null;
+  const match = parsed.find(b => num >= b.min && num <= b.max);
+  return match ? match.label : null;
+}
+
+export async function completeCutshortPostApplyQuestionnaire(page, ledger, ledgerPath, evidence, {
+  requestHandover = null,
+  command = {},
+} = {}) {
+  const facts = {
+    ...(ledger?.candidate_facts ?? {}),
+    ...(ledger?.sites?.cutshort?.notice_end_date && !ledger?.candidate_facts?.notice_end_date
+      ? { notice_end_date: ledger.sites.cutshort.notice_end_date }
+      : {}),
+  };
+  const convLink = page.locator('a[href*="/profile/conversations/candidate"], a[href*="/profile/candidate-conversations"]')
+    .filter({ hasText: /View conversation/i })
+    .filter({ visible: true })
+    .first();
+  let threadUrl = null;
+  if (await convLink.count() > 0) {
+    const href = await convLink.getAttribute('href').catch(() => null);
+    if (href) {
+      threadUrl = new URL(href, 'https://cutshort.io').toString();
+      await page.goto(threadUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => null);
+      await page.waitForTimeout(1200);
+    }
+  } else if (!/candidate-conversations|conversations\/candidate/i.test(page.url())) {
+    return { present: false, reason: 'no_conversation_link' };
+  } else {
+    threadUrl = page.url();
+  }
+
+  const form = page.locator('#message_response_type_screening ~ div form, form:has(ol[role="list"] li[role="listitem"])').first();
+  await form.waitFor({ state: 'visible', timeout: 4000 }).catch(() => null);
+  if (await form.count() === 0 || !await form.isVisible().catch(() => false)) {
+    return { present: false, thread_url: threadUrl };
+  }
+
+  const items = form.locator('ol[role="list"] > li[role="listitem"]');
+  const itemCount = await items.count();
+  const report = {
+    present: true,
+    thread_url: page.url(),
+    questions_total: itemCount,
+    answers: [],
+    skipped_audio: [],
+    unanswered: [],
+    submitted: false,
+  };
+  const savedAnswers = Array.isArray(ledger?.saved_form_answers) ? ledger.saved_form_answers : [];
+
+  for (let i = 0; i < itemCount; i++) {
+    const li = items.nth(i);
+    const question = normalize(await li.locator('legend, label').first().innerText().catch(() => ''));
+    if (!question) continue;
+
+    const hasRecordBtn = await li.locator('button').filter({ hasText: /^Record$/i }).count().then(c => c > 0).catch(() => false);
+    const optionLoc = li.locator('fieldset [tabindex="0"]');
+    const optionCount = await optionLoc.count();
+    const textInput = li.locator('input[type="text"], input[type="number"], textarea').filter({ visible: true }).first();
+    const hasTextInput = await textInput.count() > 0;
+
+    if (hasRecordBtn && optionCount === 0 && !hasTextInput) {
+      report.skipped_audio.push(question);
+      continue;
+    }
+
+    if (optionCount > 0) {
+      const optionLabels = (await optionLoc.allInnerTexts().catch(() => [])).map(normalize).filter(Boolean);
+      let chosen = null;
+      let source = null;
+
+      const savedHit = findSavedFormAnswer(savedAnswers, question, {
+        site: 'cutshort', controlType: 'radio', optionLabels,
+      });
+      if (savedHit?.values?.[0]) {
+        chosen = savedHit.values[0];
+        source = savedHit.source || 'saved_qa';
+        if (ledgerPath && savedHit.id) {
+          try { recordSavedFormAnswerUse(ledgerPath, savedHit.id, { alias: savedHit.matchType === 'fuzzy' ? question : null }); } catch {}
+        }
+      }
+
+      if (!chosen) {
+        const skillHit = matchSkillYears(question, facts);
+        if (skillHit?.years != null) {
+          const bucket = matchExperienceYearsToBucket(skillHit.years, optionLabels);
+          if (bucket) {
+            chosen = bucket;
+            source = `deterministic_skill_bucket:${skillHit.skill}`;
+          }
+        }
+      }
+
+      if (!chosen && /\b(?:how soon|join|notice|expect you to join)\b/i.test(question)) {
+        const remDays = computeRemainingNoticeDays(facts);
+        if (remDays != null) {
+          const bucket = matchJoiningDaysToBucket(remDays, optionLabels);
+          if (bucket) {
+            chosen = bucket;
+            source = `deterministic_joining_bucket:${remDays}d`;
+          }
+        }
+      }
+
+      if (!chosen) {
+        const detOpts = resolveOptionSelection(question, optionLabels, facts)
+          ?? resolveExtendedOptionSelection(question, optionLabels, facts);
+        if (detOpts?.length) {
+          chosen = detOpts[0];
+          source = 'deterministic_option';
+        }
+      }
+
+      if (!chosen && command.handoverPostApply === true && typeof requestHandover === 'function') {
+        const reply = await requestHandover({
+          kind: 'form_question',
+          site: 'cutshort',
+          posting_id: evidence?.posting_id,
+          jobUrl: evidence?.job_url,
+          questionText: question,
+          controlType: 'radio',
+          options: optionLabels,
+        });
+        if (reply && !reply.abort && typeof reply.answer === 'string' && reply.answer.trim()) {
+          const matchedOpt = optionLabels.find(o => o.toLowerCase() === reply.answer.trim().toLowerCase());
+          if (matchedOpt) {
+            chosen = matchedOpt;
+            source = 'handover';
+            if (reply.saveToBank !== false && ledgerPath) {
+              try {
+                upsertSavedFormAnswer(ledgerPath, {
+                  question, answer: matchedOpt, site: 'cutshort', controlType: 'radio', source: 'handover',
+                });
+              } catch {}
+            }
+          }
+        }
+      }
+
+      if (chosen) {
+        const targetIdx = optionLabels.findIndex(o => o.toLowerCase() === chosen.toLowerCase());
+        if (targetIdx >= 0) {
+          const optEl = optionLoc.nth(targetIdx);
+          await scrollCenter(optEl);
+          await optEl.click({ timeout: 5000 }).catch(() => optEl.evaluate(el => el.click()));
+          report.answers.push({ question, answer: optionLabels[targetIdx], source, type: 'choice' });
+        } else {
+          report.unanswered.push({ question, options: optionLabels, reason: 'option_not_found' });
+        }
+      } else {
+        report.unanswered.push({ question, options: optionLabels, reason: 'no_verified_match' });
+      }
+      continue;
+    }
+
+    if (hasTextInput) {
+      let value = null;
+      let source = null;
+      const savedHit = findSavedFormAnswer(savedAnswers, question, { site: 'cutshort', controlType: 'text' });
+      if (savedHit?.values?.[0]) {
+        value = savedHit.values[0];
+        source = savedHit.source || 'saved_qa';
+        if (ledgerPath && savedHit.id) {
+          try { recordSavedFormAnswerUse(ledgerPath, savedHit.id, { alias: savedHit.matchType === 'fuzzy' ? question : null }); } catch {}
+        }
+      }
+      if (!value) {
+        const det = await resolveDeterministicFact(question, facts) ?? resolveExtendedDeterministicFact(question, facts);
+        if (det) {
+          value = det;
+          source = 'deterministic';
+        }
+      }
+      if (value) {
+        await scrollCenter(textInput);
+        await textInput.fill(String(value));
+        report.answers.push({ question, answer: String(value), source, type: 'text' });
+      } else {
+        report.unanswered.push({ question, type: 'text', reason: 'no_verified_match' });
+      }
+    }
+  }
+
+  if (report.answers.length > 0 && report.unanswered.length === 0) {
+    const submitBtn = form.getByRole('button', { name: /^Submit$/i }).filter({ visible: true }).first();
+    if (await submitBtn.count() > 0) {
+      await clickWithOverlayGuard(page, submitBtn).catch(() => submitBtn.evaluate(el => el.click()));
+      await page.waitForTimeout(1500);
+      const stillHasSubmit = await submitBtn.isVisible().catch(() => false);
+      const errorFlags = await form.locator('.input-error-flag').filter({ visible: true }).allInnerTexts().catch(() => []);
+      report.submitted = !stillHasSubmit || errorFlags.length === 0;
+      if (errorFlags.length > 0) {
+        report.validation_errors = errorFlags.map(normalize).filter(Boolean);
+      }
+    }
+  }
+  return report;
+}
+
 export async function run({
   context,
   page: reusedPage = null,
@@ -770,6 +1063,9 @@ export async function run({
         await verifyJob(page, job, command.expectedTitle, { ledgerPath });
       });
     }
+    evidence.suitability = await assertPageJobSuitability(page, {
+      site: 'cutshort', expectedTitle: command.expectedTitle, ledger, command,
+    });
     evidence.job_capture = await capture(page, 'cutshort-job-preflight');
 
     const pendingOnboarding = Array.isArray(ledger.sites?.cutshort?.pending)
@@ -1006,6 +1302,25 @@ export async function run({
       rateGovernor?.recordSuccess?.('cutshort');
     });
     evidence.confirmation_capture = await capture(page, 'cutshort-submitted-confirmation');
+
+    if (command.fillPostApplyQuestionnaire !== false) {
+      await benchmark.measure('cutshort.post_apply_questionnaire', async () => {
+        try {
+          evidence.post_apply_questionnaire = await completeCutshortPostApplyQuestionnaire(
+            page, ledger, ledgerPath, evidence, { requestHandover, command },
+          );
+          if (evidence.post_apply_questionnaire?.present) {
+            evidence.questionnaire_capture = await capture(page, 'cutshort-post-apply-questionnaire-done').catch(() => null);
+          }
+        } catch (qErr) {
+          evidence.post_apply_questionnaire = {
+            present: true,
+            submitted: false,
+            error_message: String(qErr?.message ?? '').slice(0, 180),
+          };
+        }
+      });
+    }
 
     await benchmark.measure('cutshort.history_reconciliation', async () => {
       if (command.deferHistoryReconciliation === true &&

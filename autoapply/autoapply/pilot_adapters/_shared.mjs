@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import {
+  matchesJobFilters, parseExperienceRangeFromText, parseSalaryLpaFromText,
+} from '../form_answers.mjs';
 import { canonicalJob, isAttemptKeyBlocked, isSharedProfileResumeCurrent, recordReconciliation } from '../pilot_guard.mjs';
 
 export const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -244,6 +247,27 @@ export function invalidateCachedIdentity(context, site) {
 
 const winningTierCache = new Map();
 
+async function pickPreferredVisibleLocator(loc, count) {
+  if (count <= 1) return loc.first();
+  const candidates = await loc.evaluateAll(els => els.map((el, index) => {
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    const opacity = parseFloat(st.opacity || '1');
+    const inFlow = r.width > 0 && r.height > 0 && opacity > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+    const inViewportY = r.bottom > 0 && r.top >= 0;
+    const inContent = Boolean(el.closest('section, main, article'));
+    return { index, inFlow, inViewportY, inContent };
+  })).catch(() => null);
+  if (!Array.isArray(candidates) || candidates.length === 0) return loc.first();
+  const best =
+    candidates.find(c => c.inFlow && c.inViewportY && c.inContent)
+    ?? candidates.find(c => c.inFlow && c.inViewportY)
+    ?? candidates.find(c => c.inFlow && c.inContent)
+    ?? candidates.find(c => c.inFlow)
+    ?? candidates[0];
+  return loc.nth(best.index);
+}
+
 export async function resolveControlWithLadder(scope, {
   site,
   controlName,
@@ -267,9 +291,10 @@ export async function resolveControlWithLadder(scope, {
       if (unique && primaryCount > 1) {
         throw Error(`Ambiguous ${site} ${controlName} control (found ${primaryCount})`);
       }
-      if (await primaryLoc.first().isVisible().catch(() => false)) {
+      const chosen = await pickPreferredVisibleLocator(primaryLoc, primaryCount);
+      if (await chosen.isVisible().catch(() => false)) {
         winningTierCache.set(cacheKey, 0);
-        return { locator: primaryLoc.first(), tierIndex: 0, tierName: tiers[0].name };
+        return { locator: chosen, tierIndex: 0, tierName: tiers[0].name };
       }
     }
   }
@@ -294,7 +319,8 @@ export async function resolveControlWithLadder(scope, {
     if (unique && count > 1) {
       throw Error(`Ambiguous ${site} ${controlName} control (found ${count})`);
     }
-    const visible = await loc.first().isVisible().catch(() => false);
+    const chosen = await pickPreferredVisibleLocator(loc, count);
+    const visible = await chosen.isVisible().catch(() => false);
     if (!visible) continue;
 
     winningTierCache.set(cacheKey, tierIndex);
@@ -312,7 +338,7 @@ export async function resolveControlWithLadder(scope, {
         // Telemetry must never break an application attempt.
       }
     }
-    return { locator: loc.first(), tierIndex, tierName: tier.name };
+    return { locator: chosen, tierIndex, tierName: tier.name };
   }
 
   throw Error(`Unqualified ${site} ${controlName} control`);
@@ -387,6 +413,93 @@ export async function attachSafeTrackerTrimming(page) {
 }
 
 // --- Read-Only Auto-Reconciler ---
+
+export async function assertPageJobSuitability(page, {
+  site,
+  expectedTitle = '',
+  ledger,
+  command = {},
+} = {}) {
+  if (command?.ignoreJobFilters === true) return { allowed: true, reason: null, extracted: null };
+  const rawFilters = ledger?.job_filters || ledger?.candidate_facts?.job_filters || null;
+  if (!rawFilters || typeof rawFilters !== 'object' || Object.keys(rawFilters).length === 0) {
+    return { allowed: true, reason: null, extracted: null };
+  }
+
+  let remainingNoticeDays = null;
+  const noticeEnd = ledger?.candidate_facts?.notice_end_date ?? ledger?.sites?.cutshort?.notice_end_date;
+  if (typeof noticeEnd === 'string' && /^(\d{2})-(\d{2})-(\d{4})$/.test(noticeEnd.trim())) {
+    const [, dd, mm, yyyy] = /^(\d{2})-(\d{2})-(\d{4})$/.exec(noticeEnd.trim());
+    const diff = Math.ceil((Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd)) - Date.now()) / 86400000);
+    if (Number.isFinite(diff) && diff >= 0 && diff <= 180) remainingNoticeDays = diff;
+  } else if (Number.isFinite(Number(ledger?.candidate_facts?.notice_days))) {
+    remainingNoticeDays = Number(ledger.candidate_facts.notice_days);
+  }
+
+  const filters = {
+    ...rawFilters,
+    ...(remainingNoticeDays !== null ? { candidate_remaining_notice_days: remainingNoticeDays } : {}),
+  };
+
+  const extracted = await page.evaluate(({ titleHint, siteName }) => {
+    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+    const modal = document.querySelector('.modal.in, .modal.show, [role="dialog"], #job-details-modal');
+    const root = modal && modal.getBoundingClientRect().height > 100 ? modal : document.body;
+    const h1 = root?.querySelector('h1, h2');
+    const fullText = norm(root?.innerText ?? '');
+    const title = norm(h1?.innerText) || titleHint || '';
+
+    let headerWindow = fullText.slice(0, 1400);
+    const searchTitle = titleHint || title;
+    if (searchTitle) {
+      const idx = fullText.toLowerCase().indexOf(searchTitle.toLowerCase());
+      if (idx >= 0) {
+        headerWindow = fullText.slice(Math.max(0, idx - 120), idx + 1100);
+      }
+    }
+    const simIdx = headerWindow.search(/\bsimilar jobs\b|\bjobs you might be interested\b|\bpeople also viewed\b/i);
+    if (simIdx > 80) headerWindow = headerWindow.slice(0, simIdx);
+
+    const companyEl = root?.querySelector(
+      '.styles_jd-header-comp-name__MvqAI a, [class*="comp-name" i] a, [class*="company-name" i], .company-name, [data-testid*="company" i]',
+    );
+    const company = norm(companyEl?.innerText) || '';
+
+    const locEls = [...(root?.querySelectorAll(
+      '.styles_jhc__location__W_pVs, .chip-location, [class*="location" i], [data-testid*="location" i]',
+    ) ?? [])].slice(0, 4).map(el => norm(el.innerText)).filter(t => t && t.length < 120);
+    const location = locEls.join(', ');
+
+    return {
+      site: siteName,
+      title,
+      company,
+      location,
+      headerWindow,
+    };
+  }, { titleHint: expectedTitle, siteName: site }).catch(() => ({
+    site, title: expectedTitle, company: '', location: '', headerWindow: '',
+  }));
+
+  const salary = parseSalaryLpaFromText(extracted.headerWindow);
+  const exp = parseExperienceRangeFromText(`${extracted.title} ${extracted.headerWindow}`);
+  const jobPayload = {
+    title: expectedTitle || extracted.title,
+    company: extracted.company,
+    location: extracted.location,
+    salary_lpa: salary.salary_lpa,
+    max_salary_lpa: salary.max_salary_lpa,
+    min_exp_years: exp.min_exp_years,
+    max_exp_years: exp.max_exp_years,
+    bodySnippet: extracted.headerWindow,
+  };
+
+  const verdict = matchesJobFilters(jobPayload, filters);
+  if (!verdict.allowed) {
+    throw Error(`Job skipped by suitability filter (${verdict.reason})`);
+  }
+  return { allowed: true, reason: null, extracted: jobPayload };
+}
 
 export async function autoReconcileUnconfirmedAttempt({
   context,

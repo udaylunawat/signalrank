@@ -313,6 +313,63 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
   return null;
 }
 
+export function parseSalaryLpaFromText(text) {
+  const raw = String(text ?? '');
+  if (!raw) return { salary_lpa: null, max_salary_lpa: null };
+  // Format 1: "25 - 38 LPA", "8-18 Lacs P.A.", "₹20L - ₹25L / yr", "₹1L - ₹15L/yr", "30 Lakhs"
+  const lpaMatch = /(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:l\b|lpa|lacs?|lakhs?)?\s*(?:[-–to]+\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*)?(?:l(?:\s*\/\s*yr)?\b|lpa\b|lacs?(?:\s*p\.?a\.?)?|lakhs?(?:\s*p\.?a\.?)?)/i.exec(raw);
+  if (lpaMatch) {
+    const low = Number(lpaMatch[1]);
+    const high = lpaMatch[2] != null ? Number(lpaMatch[2]) : low;
+    // Guard against matching stray numbers like "8-10 years" without an L/LPA/Lacs suffix
+    if (/(?:l\s*\/\s*yr|lpa|lacs?|lakhs?|₹\s*\d+(?:\.\d+)?\s*l\b)/i.test(lpaMatch[0]) &&
+        Number.isFinite(low) && Number.isFinite(high) && low >= 1 && high <= 300) {
+      return { salary_lpa: low, max_salary_lpa: Math.max(low, high) };
+    }
+  }
+  // Format 2: "₹25,00,000 - ₹35,00,000" (annual INR)
+  const inrMatch = /(?:₹|rs\.?|inr)\s*(\d{1,2},\d{2},\d{3})(?:\s*[-–to]+\s*(?:₹|rs\.?|inr)?\s*(\d{1,2},\d{2},\d{3}))?/i.exec(raw);
+  if (inrMatch) {
+    const low = Number(inrMatch[1].replace(/,/g, '')) / 100000;
+    const high = inrMatch[2] ? Number(inrMatch[2].replace(/,/g, '')) / 100000 : low;
+    if (Number.isFinite(low) && Number.isFinite(high) && low >= 1 && high <= 300) {
+      return { salary_lpa: Number(low.toFixed(1)), max_salary_lpa: Number(Math.max(low, high).toFixed(1)) };
+    }
+  }
+  return { salary_lpa: null, max_salary_lpa: null };
+}
+
+export function parseExperienceRangeFromText(text) {
+  const raw = String(text ?? '');
+  if (!raw) return { min_exp_years: null, max_exp_years: null };
+  const range = /\b(\d{1,2})\s*(?:-|–|to)\s*(\d{1,2})\s*(?:years?|yrs?)\b/i.exec(raw);
+  if (range) {
+    const low = Number(range[1]);
+    const high = Number(range[2]);
+    if (Number.isFinite(low) && Number.isFinite(high) && low <= high && high <= 35) {
+      return { min_exp_years: low, max_exp_years: high };
+    }
+  }
+  const plus = /\b(\d{1,2})\s*\+\s*(?:years?|yrs?)\b/i.exec(raw);
+  if (plus) {
+    const low = Number(plus[1]);
+    if (Number.isFinite(low) && low <= 30) {
+      return { min_exp_years: low, max_exp_years: null };
+    }
+  }
+  return { min_exp_years: null, max_exp_years: null };
+}
+
+export function hasPastInterviewDate(text, nowMs = Date.now()) {
+  const raw = String(text ?? '');
+  if (!raw || !/\b(?:interview|walk[-\s]?in|drive|hiring event)\b/i.test(raw)) return false;
+  const m = /\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(20\d{2})\b/i.exec(raw);
+  if (!m) return false;
+  const parsed = Date.parse(`${m[1]} ${m[2]} ${m[3]}`);
+  if (!Number.isFinite(parsed)) return false;
+  return parsed < (nowMs - 86400000);
+}
+
 export function matchesJobFilters(job, filters = {}) {
   if (!job || typeof job !== 'object') {
     return { allowed: false, reason: 'Invalid job payload' };
@@ -322,15 +379,31 @@ export function matchesJobFilters(job, filters = {}) {
   }
 
   const company = normalizeSpaces(job.company).toLowerCase();
-  const title = normalizeSpaces(job.title).toLowerCase();
+  const title = normalizeSpaces(job.title ?? job.expectedTitle).toLowerCase();
+  const bodySnippet = normalizeSpaces(job.bodySnippet ?? job.description).toLowerCase();
+  const locationText = normalizeSpaces(Array.isArray(job.locations) ? job.locations.join(', ') : job.location).toLowerCase();
 
   if (Array.isArray(filters.excluded_companies)) {
     for (const rawExcluded of filters.excluded_companies) {
       const excluded = normalizeSpaces(rawExcluded).toLowerCase();
       if (!excluded) continue;
-      if ((company && company.includes(excluded)) || (title && title.includes(excluded))) {
+      const escaped = excluded.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const boundary = new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i');
+      if ((company && boundary.test(company)) || (title && boundary.test(title))) {
         return { allowed: false, reason: `excluded_company:${rawExcluded}` };
       }
+    }
+  }
+
+  if (Array.isArray(filters.required_title_keywords) && filters.required_title_keywords.length > 0 && title) {
+    const matchedRequired = filters.required_title_keywords.some(rawKw => {
+      const kw = normalizeSpaces(rawKw).toLowerCase();
+      if (!kw) return false;
+      const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(title);
+    });
+    if (!matchedRequired) {
+      return { allowed: false, reason: `missing_required_title_keyword:${title.slice(0, 60)}` };
     }
   }
 
@@ -344,14 +417,70 @@ export function matchesJobFilters(job, filters = {}) {
     }
   }
 
+  if (filters.exclude_contract === true) {
+    const contractRe = /\b(?:contract(?:ual)?|c2h|contract[- ]to[- ]hire|freelance|intern(?:ship)?|part[- ]time|trainee|apprentice)\b/i;
+    if (contractRe.test(title) || (job.employment_type && contractRe.test(String(job.employment_type)))) {
+      return { allowed: false, reason: 'excluded_contract_or_intern_role' };
+    }
+  }
+
+  // Salary floor check (use structured fields first, then parse fallback)
+  let salaryLow = typeof job.salary_lpa === 'number' && Number.isFinite(job.salary_lpa) ? job.salary_lpa : null;
+  let salaryHigh = typeof job.max_salary_lpa === 'number' && Number.isFinite(job.max_salary_lpa) ? job.max_salary_lpa : null;
+  if (salaryLow === null && salaryHigh === null && bodySnippet) {
+    const parsed = parseSalaryLpaFromText(bodySnippet);
+    salaryLow = parsed.salary_lpa;
+    salaryHigh = parsed.max_salary_lpa;
+  }
   if (Number.isFinite(filters.min_salary_lpa) && filters.min_salary_lpa > 0) {
-    const candidateSalary =
-      typeof job.max_salary_lpa === 'number' && Number.isFinite(job.max_salary_lpa)
-        ? job.max_salary_lpa
-        : (typeof job.salary_lpa === 'number' && Number.isFinite(job.salary_lpa) ? job.salary_lpa : null);
+    const candidateSalary = salaryHigh !== null ? salaryHigh : salaryLow;
     if (candidateSalary !== null && candidateSalary < filters.min_salary_lpa) {
       return { allowed: false, reason: `below_min_salary_lpa:${candidateSalary}<${filters.min_salary_lpa}` };
     }
+    if (candidateSalary === null && filters.allow_undisclosed_salary === false) {
+      return { allowed: false, reason: 'undisclosed_salary_rejected' };
+    }
+  }
+
+  // Experience band suitability check
+  let minExp = typeof job.min_exp_years === 'number' && Number.isFinite(job.min_exp_years) ? job.min_exp_years : null;
+  let maxExp = typeof job.max_exp_years === 'number' && Number.isFinite(job.max_exp_years) ? job.max_exp_years : null;
+  if (minExp === null && maxExp === null) {
+    const parsed = parseExperienceRangeFromText(`${title} ${bodySnippet}`);
+    minExp = parsed.min_exp_years;
+    maxExp = parsed.max_exp_years;
+  }
+  if (Number.isFinite(filters.min_job_max_exp_years) && maxExp !== null && maxExp < filters.min_job_max_exp_years) {
+    return { allowed: false, reason: `underleveled_exp_band:${minExp ?? 0}-${maxExp}<${filters.min_job_max_exp_years}` };
+  }
+  if (Number.isFinite(filters.max_job_min_exp_years) && minExp !== null && minExp > filters.max_job_min_exp_years) {
+    return { allowed: false, reason: `overleveled_exp_band:${minExp}>${filters.max_job_min_exp_years}` };
+  }
+
+  // Location / remote suitability check
+  if (filters.enforce_location_filter === true && Array.isArray(filters.preferred_locations) && filters.preferred_locations.length > 0 && locationText) {
+    const locAllowed = filters.preferred_locations.some(rawLoc => {
+      const loc = normalizeSpaces(rawLoc).toLowerCase();
+      return loc && locationText.includes(loc);
+    });
+    if (!locAllowed) {
+      return { allowed: false, reason: `location_not_preferred:${locationText.slice(0, 60)}` };
+    }
+  }
+
+  // Immediate-joiner-only mismatch check
+  if (Number.isFinite(filters.skip_immediate_only_if_notice_gt_days) &&
+      Number.isFinite(filters.candidate_remaining_notice_days) &&
+      filters.candidate_remaining_notice_days > filters.skip_immediate_only_if_notice_gt_days) {
+    const immediateOnlyRe = /\b(?:immediate\s+joiners?\s+only|only\s+immediate\s+joiners?|0\s*[-–]\s*15\s*days?\s*(?:only|notice)|max\s*15\s*days?\s*notice)\b/i;
+    if (immediateOnlyRe.test(title) || immediateOnlyRe.test(bodySnippet)) {
+      return { allowed: false, reason: `immediate_joiner_only_mismatch:${filters.candidate_remaining_notice_days}d` };
+    }
+  }
+
+  // Past-dated walk-in / virtual interview drive check
+  if (filters.skip_past_interview_dates === true && hasPastInterviewDate(`${title} ${bodySnippet}`)) {
+    return { allowed: false, reason: 'past_dated_interview_drive' };
   }
 
   return { allowed: true, reason: null };

@@ -26,10 +26,10 @@ export const discoveryConfigs = {
 };
 
 const adapters = {
-  hirist: () => import('./pilot_adapters/hirist.mjs'),
-  cutshort: () => import('./pilot_adapters/cutshort.mjs'),
-  naukri: () => import('./pilot_adapters/naukri.mjs'),
-  instahyre: () => import('./pilot_adapters/instahyre.mjs'),
+  hirist: () => import(`./pilot_adapters/hirist.mjs?t=${Date.now()}`),
+  cutshort: () => import(`./pilot_adapters/cutshort.mjs?t=${Date.now()}`),
+  naukri: () => import(`./pilot_adapters/naukri.mjs?t=${Date.now()}`),
+  instahyre: () => import(`./pilot_adapters/instahyre.mjs?t=${Date.now()}`),
 };
 
 function slugify(value) {
@@ -109,8 +109,11 @@ export async function discoverPortalJobs({
   try {
     const feed = buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger });
     await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await page.locator(config.linkSelector).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
-    const extractedCards = await page.evaluate(({ linkSelector }) => {
+    const waitSel = site === 'instahyre'
+      ? `${config.linkSelector}, .employer-block ul[id^="job-skills-"]`
+      : config.linkSelector;
+    await page.locator(waitSel).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
+    const extractedCards = await page.evaluate(({ linkSelector, siteName }) => {
       const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
       const cardSelector = 'article, [data-job-id], [class*="job-card" i], [class*="jobCard" i], [class*="job-tuple" i], [class*="jobTuple" i], [class*="tuple" i], [class*="card" i], [class*="listing" i], li';
       const titleSelector = 'h1, h2, h3, h4, [class*="title" i], [data-testid*="title" i], [data-qa*="title" i]';
@@ -119,17 +122,68 @@ export async function discoverPortalJobs({
       const badgeSelector = 'button, [role="button"], [class*="badge" i], [class*="status" i], [class*="applied" i]';
 
       const parseSalary = text => {
-        const m = /(\d+(?:\.\d+)?)\s*(?:-\s*(\d+(?:\.\d+)?)\s*)?(?:lpa|lac|lakhs?)/i.exec(String(text ?? ''));
-        if (!m) return { salary_lpa: null, max_salary_lpa: null };
+        const raw = String(text ?? '');
+        const m = /(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:l\b|lpa|lacs?|lakhs?)?\s*(?:[-–to]+\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*)?(?:l(?:\s*\/\s*yr)?\b|lpa\b|lacs?(?:\s*p\.?a\.?)?|lakhs?(?:\s*p\.?a\.?)?)/i.exec(raw);
+        if (!m || !/(?:l\s*\/\s*yr|lpa|lacs?|lakhs?|₹\s*\d+(?:\.\d+)?\s*l\b)/i.test(m[0])) {
+          return { salary_lpa: null, max_salary_lpa: null };
+        }
         const low = Number(m[1]);
         const high = m[2] != null ? Number(m[2]) : low;
+        if (!Number.isFinite(low) || !Number.isFinite(high) || low < 1 || high > 300) {
+          return { salary_lpa: null, max_salary_lpa: null };
+        }
         return {
-          salary_lpa: Number.isFinite(low) ? low : null,
-          max_salary_lpa: Number.isFinite(high) ? high : null,
+          salary_lpa: low,
+          max_salary_lpa: Math.max(low, high),
         };
       };
 
-      return [...document.querySelectorAll(linkSelector)].map(anchor => {
+      const parseExp = text => {
+        const r = /\b(\d{1,2})\s*(?:-|–|to)\s*(\d{1,2})\s*(?:years?|yrs?)\b/i.exec(String(text ?? ''));
+        if (!r) return { min_exp_years: null, max_exp_years: null };
+        const lo = Number(r[1]);
+        const hi = Number(r[2]);
+        return Number.isFinite(lo) && Number.isFinite(hi) && lo <= hi
+          ? { min_exp_years: lo, max_exp_years: hi }
+          : { min_exp_years: null, max_exp_years: null };
+      };
+
+      const anchors = [...document.querySelectorAll(linkSelector)];
+      if (anchors.length === 0 && siteName === 'instahyre') {
+        return [...document.querySelectorAll('.employer-block')].map(block => {
+          const skillsUl = block.querySelector('ul[id^="job-skills-"]');
+          const idMatch = skillsUl?.id?.match(/^job-skills-(\d+)$/);
+          if (!idMatch) return null;
+          const jobId = idMatch[1];
+          const nameEl = block.querySelector('.employer-job-name h2, .employer-job-name');
+          const rawName = norm(nameEl?.getAttribute?.('title') || nameEl?.innerText || '');
+          const parts = rawName.split(/\s+-\s+/);
+          const company = parts.length > 1 ? parts[0].trim() : null;
+          const title = rawName || `Instahyre Job ${jobId}`;
+          const loc = norm(block.querySelector('.chip-location')?.innerText || '');
+          const blockText = norm(block.innerText);
+          const { salary_lpa, max_salary_lpa } = parseSalary(blockText);
+          const { min_exp_years, max_exp_years } = parseExp(blockText);
+          const applied = /\bapplied\b/i.test(norm(block.querySelector('.action-links')?.innerText || ''));
+          return {
+            rawHref: `/job-${jobId}`,
+            title,
+            company,
+            location: loc || null,
+            salary_lpa,
+            max_salary_lpa,
+            min_exp_years,
+            max_exp_years,
+            bodySnippet: blockText.slice(0, 600),
+            alreadyApplied: applied,
+            externalRedirect: false,
+            nativeApply: true,
+            hasStructuredCard: true,
+          };
+        }).filter(Boolean);
+      }
+
+      return anchors.map(anchor => {
         const rawHref = anchor.href || anchor.getAttribute('href') || '';
         let card = anchor.closest(cardSelector);
         if (card && (card === document.body || card === document.documentElement)) card = null;
@@ -142,9 +196,14 @@ export async function discoverPortalJobs({
         const companyEl = card ? card.querySelector(companySelector) : null;
         const company = norm(companyEl?.innerText) || null;
 
+        const locEl = card ? card.querySelector('[class*="loc" i], [data-testid*="location" i]') : null;
+        const location = norm(locEl?.innerText) || null;
+
         const salaryEl = card ? card.querySelector(salarySelector) : null;
-        const salarySource = norm(salaryEl?.innerText || card?.innerText || '');
+        const cardTextFull = norm(card?.innerText || '');
+        const salarySource = norm(salaryEl?.innerText || cardTextFull);
         const { salary_lpa, max_salary_lpa } = parseSalary(salarySource);
+        const { min_exp_years, max_exp_years } = parseExp(cardTextFull);
 
         let alreadyApplied = false;
         let externalRedirect = false;
@@ -187,21 +246,29 @@ export async function discoverPortalJobs({
           rawHref,
           title,
           company,
+          location,
           salary_lpa,
           max_salary_lpa,
+          min_exp_years,
+          max_exp_years,
+          bodySnippet: cardTextFull.slice(0, 600),
           alreadyApplied,
           externalRedirect,
           nativeApply,
           hasStructuredCard,
         };
       }).filter(item => item.rawHref);
-    }, { linkSelector: config.linkSelector });
+    }, { linkSelector: config.linkSelector, siteName: site });
 
     const candidates = [];
     let skippedSeen = 0;
     let skippedApplied = 0;
     let skippedFiltered = 0;
     const scanCap = Math.max(limit * 4, 20);
+    const companyCounts = new Map();
+    const maxPerCompany = Number.isInteger(jobFilters.max_per_company_per_batch) && jobFilters.max_per_company_per_batch > 0
+      ? jobFilters.max_per_company_per_batch
+      : null;
     for (const card of extractedCards) {
       let job;
       try {
@@ -228,8 +295,12 @@ export async function discoverPortalJobs({
         ...job,
         title: card.title,
         company: card.company,
+        location: card.location,
         salary_lpa: card.salary_lpa,
         max_salary_lpa: card.max_salary_lpa,
+        min_exp_years: card.min_exp_years,
+        max_exp_years: card.max_exp_years,
+        bodySnippet: card.bodySnippet,
         nativeApply: card.nativeApply,
         externalRedirect: card.externalRedirect,
         hasStructuredCard: card.hasStructuredCard,
@@ -238,6 +309,15 @@ export async function discoverPortalJobs({
       if (!filterCheck.allowed) {
         skippedFiltered += 1;
         continue;
+      }
+      if (maxPerCompany && candidate.company) {
+        const coKey = normalize(candidate.company).toLowerCase();
+        const used = companyCounts.get(coKey) ?? 0;
+        if (used >= maxPerCompany) {
+          skippedFiltered += 1;
+          continue;
+        }
+        companyCounts.set(coKey, used + 1);
       }
 
       candidates.push(candidate);
@@ -347,12 +427,15 @@ export async function runAutonomousBatch({
     ? command.sites
     : ['hirist', 'cutshort', 'naukri'];
 
-  const hasExplicitTargets = Array.isArray(command.targets) && command.targets.length > 0;
+  const rawTargets = typeof command.targetsFile === 'string' && command.targetsFile.trim()
+    ? JSON.parse(readFileSync(command.targetsFile, 'utf8'))
+    : command.targets;
+  const hasExplicitTargets = Array.isArray(rawTargets) && rawTargets.length > 0;
   const targetsBySite = new Map();
   const siteBudgets = new Map();
 
   if (hasExplicitTargets) {
-    for (const target of command.targets.slice(0, limit)) {
+    for (const target of rawTargets.slice(0, limit)) {
       if (!targetsBySite.has(target.site)) targetsBySite.set(target.site, []);
       targetsBySite.get(target.site).push(target);
     }
@@ -456,6 +539,9 @@ export async function runAutonomousBatch({
           forceProfileCheck: command.forceProfileCheck,
           trimTrackers: command.trimTrackers,
           deferHistoryReconciliation,
+          ...(command.useSpaOpportunities !== undefined ? { useSpaOpportunities: command.useSpaOpportunities } : {}),
+          ...(command.fillPostApplyQuestionnaire !== undefined ? { fillPostApplyQuestionnaire: command.fillPostApplyQuestionnaire } : {}),
+          ...(command.handoverPostApply !== undefined ? { handoverPostApply: command.handoverPostApply } : {}),
           ...(command.openRouterKey !== undefined ? { openRouterKey: command.openRouterKey } : {}),
           ...(command.openRouterFetcher !== undefined ? { openRouterFetcher: command.openRouterFetcher } : {}),
           ...(command.openRouterModelId !== undefined ? { openRouterModelId: command.openRouterModelId } : {}),

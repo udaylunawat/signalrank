@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import {
-  findSavedFormAnswer, resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
+  findSavedFormAnswer, hasPastInterviewDate, resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
 import { classifyObservedPage } from '../naukri.mjs';
 import {
@@ -10,6 +10,7 @@ import {
 } from '../pilot_guard.mjs';
 import { computeFactKeysHash } from '../openrouter_cache.mjs';
 import {
+  assertPageJobSuitability,
   attachSafeTrackerTrimming,
   getCachedIdentity,
   invalidateCachedIdentity,
@@ -57,13 +58,57 @@ function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function matchSkillYears(questionText, facts = {}) {
+const GENERIC_QA_SKILLS = new Set([
+  'automation', 'qa', 'quality assurance', 'testing', 'test', 'sdet',
+  'software testing', 'automation testing', 'qa testing', 'manual testing',
+]);
+const GENERIC_PHRASE_MODIFIERS = new Set([
+  'automation', 'qa', 'quality', 'assurance', 'testing', 'test', 'sdet',
+  'software', 'manual', 'engineer', 'engineering', 'role', 'roles', 'field',
+  'domain', 'it', 'and', 'or', 'of', 'the', 'a', 'an', 'in', 'with', 'on',
+  'years', 'year', 'yrs', 'yr', 'months', 'month', 'total', 'overall',
+  'relevant', 'work', 'professional', 'experience', 'exp', 'this',
+]);
+
+function extractSkillPhrase(q) {
+  const cleaned = String(q ?? '').replace(/["'“”‘’]/g, '');
+  const m = cleaned.match(
+    /\b(?:years?\s*(?:of\s*)?(?:relevant\s*)?experience\s*(?:do\s*you\s*have\s*)?(?:in|with|on)|(?:how\s+much\s+)?experience\s*(?:do\s*you\s*have\s*)?(?:in|with|on)|years?\s+(?:in|with|on))\s+([a-z0-9.,+#/\s-]{2,60})[?.,]?/i,
+  );
+  return m ? m[1].trim() : null;
+}
+
+function isPurelyGenericQaPhrase(phrase) {
+  const tokens = String(phrase ?? '')
+    .toLowerCase()
+    .split(/[^a-z0-9.+#-]+/)
+    .filter(Boolean);
+  return tokens.length > 0 && tokens.every(t => GENERIC_PHRASE_MODIFIERS.has(t));
+}
+
+export function matchSkillYears(questionText, facts = {}) {
   const q = normalize(questionText).toLowerCase();
   if (!q || !facts.skill_experience_years) return null;
-  const skillMatch = q.match(/\b(?:years?\s*(?:of\s*)?(?:relevant\s*)?experience\s*(?:do\s*you\s*have\s*)?(?:in|with|on)|experience\s*(?:in|with|on))\s+([a-z0-9.+#/\s-]{2,40})[?.,]?/i);
-  const phrase = skillMatch ? skillMatch[1].trim() : q;
-  const skills = Object.entries(facts.skill_experience_years).sort((a, b) => b[0].length - a[0].length);
-  for (const [skill, years] of skills) {
+  const extracted = extractSkillPhrase(q);
+  const phrase = extracted ?? q;
+  const entries = Object.entries(facts.skill_experience_years)
+    .filter(([, years]) => years != null && String(years).trim() !== '');
+  const specificSkills = entries
+    .filter(([k]) => !GENERIC_QA_SKILLS.has(k.toLowerCase().trim()))
+    .sort((a, b) => b[0].length - a[0].length);
+  const genericSkills = entries
+    .filter(([k]) => GENERIC_QA_SKILLS.has(k.toLowerCase().trim()))
+    .sort((a, b) => b[0].length - a[0].length);
+
+  for (const [skill, years] of specificSkills) {
+    if (new RegExp(`(?<![a-z0-9])${escapeRegex(skill)}(?![a-z0-9])`, 'i').test(phrase)) {
+      return { skill, years: String(years) };
+    }
+  }
+  if (extracted && !isPurelyGenericQaPhrase(extracted)) {
+    return null;
+  }
+  for (const [skill, years] of genericSkills) {
     if (new RegExp(`(?<![a-z0-9])${escapeRegex(skill)}(?![a-z0-9])`, 'i').test(phrase)) {
       return { skill, years: String(years) };
     }
@@ -103,8 +148,13 @@ export async function resolveDeterministicFact(questionText, facts = {}) {
   if (skillHit && /\byears?|exp/i.test(q)) {
     return skillHit.years;
   }
-  if (/\b(?:total|overall|years?\s*of)\s*(?:work\s*|relevant\s*)?experience\b/i.test(q) && facts.experience_years != null) {
-    return String(facts.experience_years);
+  const extractedSkill = extractSkillPhrase(q);
+  if (extractedSkill && !isPurelyGenericQaPhrase(extractedSkill)) {
+    return null;
+  }
+  const expYears = facts.experience_years ?? facts.total_experience_years;
+  if (/\b(?:total|overall|years?\s*of)\s*(?:years?\s*of\s*)?(?:professional\s*|work\s*|relevant\s*|it\s*)?experience\b/i.test(q) && expYears != null) {
+    return String(expYears);
   }
   if (/\b(?:current\s*(?:city|location)|where\s*are\s*you\s*(?:located|based))\b/i.test(q) && facts.city) {
     return String(facts.city);
@@ -154,15 +204,52 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
     return null;
   }
 
+  // Skill experience range buckets (e.g. "<3 years", "3-5 years", "5-7 years", ">9 years")
+  const skillMatch = matchSkillYears(q, facts);
+  if (skillMatch?.years != null) {
+    const num = Number(skillMatch.years);
+    if (Number.isFinite(num)) {
+      const parsedBuckets = normalizedOptions.map(label => {
+        const low = label.toLowerCase();
+        if (/no experience|not much|none|fresher/i.test(low)) return { label, min: 0, max: 0.49 };
+        const lt = /^(?:<|less than|below|under)\s*(\d+(?:\.\d+)?)\s*years?/i.exec(low);
+        if (lt) return { label, min: 0, max: Number(lt[1]) - 0.01 };
+        const gt = /^(?:>|more than|above|over)\s*(\d+(?:\.\d+)?)\s*years?|(\d+(?:\.\d+)?)\s*\+\s*years?/i.exec(low);
+        if (gt) return { label, min: Number(gt[1] ?? gt[2]), max: Infinity };
+        const rng = /(\d+(?:\.\d+)?)\s*[-–to]+\s*(\d+(?:\.\d+)?)\s*years?/i.exec(low);
+        if (rng) return { label, min: Number(rng[1]), max: Number(rng[2]) };
+        return null;
+      }).filter(Boolean);
+      const exact = parsedBuckets.filter(b => num >= b.min && num <= b.max);
+      if (exact.length > 0) {
+        exact.sort((a, b) => b.min - a.min);
+        return [exact[0].label];
+      }
+    }
+  }
+
   // Relocation / work location checkboxes or radios
   if (/\b(?:relocat(?:e|ion|ing)?|locations?|cit(?:y|ies)|work from|preferred location)\b/i.test(q) &&
       Array.isArray(facts.relocation_cities) && facts.relocation_cities.length) {
     const allowed = facts.relocation_cities.flatMap(expandCityVariants);
     const matched = normalizedOptions.filter(opt => {
       const low = opt.toLowerCase();
-      return allowed.some(city => low === city || low.includes(city) || city.includes(low));
+      if (/^(?:yes|no|maybe|none|n\/a)$/i.test(low)) return false;
+      return allowed.some(city => (
+        low === city ||
+        new RegExp(`(?<![a-z])${escapeRegex(city)}(?![a-z])`, 'i').test(low) ||
+        (low.length >= 4 && city.includes(low))
+      ));
     });
     if (matched.length > 0) return matched;
+    // Handle multi-variant Yes/No relocation prompts (e.g. "Yes, currently residing", "Yes, willing to relocate", "No")
+    const yesPref = normalizedOptions.find(o => /^yes\b/i.test(o));
+    if (yesPref && facts.willing_to_relocate === 'Yes') {
+      const mentionsAllowedCity = allowed.some(city => new RegExp(`(?<![a-z])${escapeRegex(city)}(?![a-z])`, 'i').test(q));
+      if (mentionsAllowedCity || !/\bin\s+[a-z]+/i.test(q)) {
+        return [yesPref];
+      }
+    }
   }
 
   // Notice period options
@@ -186,17 +273,27 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
   return null;
 }
 
+const GREETING_ONLY_RE = /thank you for showing interest|kindly answer all(?: the recruiter'?s questions)?/i;
+
 async function readLatestBotQuestion(drawer) {
   const botMsgs = drawer.locator('.botMsg, .botItem .msg');
   const count = await botMsgs.count();
   if (count > 0) {
+    let sawGreeting = false;
     for (let i = count - 1; i >= 0; i--) {
       const msg = normalize(await botMsgs.nth(i).innerText().catch(() => ''));
-      if (!msg || /thank you for showing interest|kindly answer all/i.test(msg)) continue;
+      if (!msg) continue;
+      if (GREETING_ONLY_RE.test(msg)) {
+        sawGreeting = true;
+        continue;
+      }
       return msg;
     }
+    if (sawGreeting) return '';
   }
-  return normalize(await drawer.innerText().catch(() => ''));
+  const fallback = normalize(await drawer.innerText().catch(() => ''));
+  if (GREETING_ONLY_RE.test(fallback) && fallback.length < 240) return '';
+  return fallback;
 }
 
 async function inspectDrawerControls(drawer) {
@@ -322,7 +419,7 @@ async function resolveWithOpenRouterIfConfigured(questionText, controlType, opti
   return null;
 }
 
-async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, timeout = 2500 } = {}) {
+async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, timeout = 5000 } = {}) {
   await page.waitForFunction(({ prevCount, prevSig }) => {
     if (/\/myapply\/saveApply/i.test(location.pathname)) return true;
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -340,11 +437,14 @@ async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, 
     if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(drawerText)) {
       return true;
     }
-    const botMsgs = drawer.querySelectorAll('.botMsg, .botItem .msg');
-    if (botMsgs.length !== prevCount) return true;
-    const latestMsg = botMsgs.length > 0 ? norm(botMsgs[botMsgs.length - 1].innerText) : '';
+    // Count only non-empty text bot messages so typing-indicator bubbles ("••••") do not trigger premature reads.
+    const nonEmptyMsgs = [...drawer.querySelectorAll('.botMsg, .botItem .msg')]
+      .map(el => norm(el.innerText))
+      .filter(text => text.length > 1 && !/^[.•·\s]+$/.test(text));
+    if (nonEmptyMsgs.length > prevCount) return true;
+    const latestMsg = nonEmptyMsgs.length > 0 ? nonEmptyMsgs[nonEmptyMsgs.length - 1] : '';
     return Boolean(prevSig && latestMsg && !prevSig.startsWith(`${latestMsg}::`));
-  }, { prevCount: prevBotMsgCount, prevSig: prevSignature }, { timeout, polling: 40 }).catch(() => null);
+  }, { prevCount: prevBotMsgCount, prevSig: prevSignature }, { timeout, polling: 60 }).catch(() => null);
 }
 
 export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
@@ -407,6 +507,12 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
       continue;
     }
 
+    if (!questionText) {
+      stepLog.note = 'greeting_only_wait';
+      await page.waitForTimeout(500);
+      continue;
+    }
+
     const signature = `${questionText}::${controlType}::${optionLabels.join('|')}`;
     if (questionText && signature === previousSignature) {
       stepLog.note = 'prompt_repeated';
@@ -432,6 +538,15 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
             // Non-fatal: do not abort application if usage metric update fails.
           }
         }
+      }
+    }
+
+    if (!selectedValues && hasPastInterviewDate(questionText)) {
+      const noOpt = optionLabels.find(o => /^no$/i.test(o));
+      if (noOpt) {
+        selectedValues = { values: [noOpt], source: 'deterministic_past_date' };
+      } else if (controlType === 'text') {
+        selectedValues = { values: ['No'], source: 'deterministic_past_date' };
       }
     }
 
@@ -476,11 +591,12 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
         options: optionLabels,
       });
       if (reply && !reply.abort) {
+        const rawSingle = reply.value ?? reply.answer;
         const vals = Array.isArray(reply.values) ? reply.values.map(v => normalize(v)).filter(Boolean)
-          : (reply.value != null && String(reply.value).trim() ? [normalize(reply.value)] : []);
+          : (rawSingle != null && String(rawSingle).trim() ? [normalize(rawSingle)] : []);
         if (vals.length > 0) {
           selectedValues = { values: vals, source: reply.source || 'handover' };
-          if (handoverCtx.ledgerPath && reply.saveAnswer !== false && questionText) {
+          if (handoverCtx.ledgerPath && reply.saveAnswer !== false && reply.saveToBank !== false && questionText) {
             try {
               const saved = upsertSavedFormAnswer(handoverCtx.ledgerPath, {
                 question: questionText,
@@ -588,7 +704,10 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
       }
     }
 
-    const prevBotMsgCount = await drawer.locator('.botMsg, .botItem .msg').count();
+    const prevBotMsgCount = await drawer.locator('.botMsg, .botItem .msg').evaluateAll(els =>
+      els.map(el => String(el.innerText ?? '').replace(/\s+/g, ' ').trim())
+        .filter(text => text.length > 1 && !/^[.•·\s]+$/.test(text)).length
+    ).catch(() => 0);
     const submitBtn = drawer.locator('button:visible, [role="button"]:visible, .sendMsg:visible')
       .filter({ hasText: /^(?:save|submit|next|send|continue)$/i }).first();
     if (await submitBtn.count() === 0) {
@@ -612,7 +731,7 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
     previousSignature = signature;
     await submitBtn.click();
     stepLog.clicked = true;
-    await waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature: previousSignature, timeout: 2500 });
+    await waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature: previousSignature, timeout: 5000 });
   }
   return 'unverified_questionnaire';
 }
@@ -679,6 +798,14 @@ export async function run({
   if (command.trimTrackers === true) {
     await attachSafeTrackerTrimming(page);
   }
+  const onDialog = dialog => {
+    if (dialog.type() === 'beforeunload') {
+      dialog.accept().catch(() => null);
+    } else {
+      dialog.dismiss().catch(() => null);
+    }
+  };
+  page.on('dialog', onDialog);
   let attempt;
   let profileMatchesLedger = false;
   let observedProfile = null;
@@ -736,12 +863,13 @@ export async function run({
         mixed_profile_test_authorized: mixedAuthorized,
         observed_email_domain: observedProfile?.observed_email?.split('@')[1] ?? null,
       };
-      if (profileMatchesLedger) {
+      if (profileMatchesLedger || (mixedAuthorized && command.allowMixedProfile === true)) {
         setCachedIdentity(context, 'naukri', {
           candidate: ledger.candidate,
           email: ledger.email,
           siteStatus: ledger.sites?.naukri?.status ?? null,
           profileMatchesLedger,
+          mixedAuthorized,
           observedProfile,
         });
       }
@@ -755,7 +883,8 @@ export async function run({
       ? getCachedIdentity(context, 'naukri')
       : null;
     const cachedIdentity = rawCached &&
-      rawCached.profileMatchesLedger === true &&
+      (rawCached.profileMatchesLedger === true ||
+        (rawCached.mixedAuthorized === true && command.allowMixedProfile === true)) &&
       rawCached.candidate === ledger.candidate &&
       rawCached.email === ledger.email &&
       rawCached.siteStatus === (ledger.sites?.naukri?.status ?? null)
@@ -800,6 +929,9 @@ export async function run({
         evidence.classification = classification;
       });
     }
+    evidence.suitability = await assertPageJobSuitability(page, {
+      site: 'naukri', expectedTitle: command.expectedTitle, ledger, command,
+    });
     evidence.job_capture = await capture(page, 'naukri-job-preflight');
 
     if (command.execute !== true) {
@@ -1005,8 +1137,13 @@ export async function run({
       const evidencePath = writeAdapterEvidence(ledgerPath, 'naukri', attempt, evidence);
       updatePilotAttempt(ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });
     }
+    const closeBtn = page.locator('[class*="chatbot"] .crossIcon, [class*="chatbot"] [class*="close"], [class*="chatbot_Drawer"] button[aria-label*="close" i]').first();
+    if (await closeBtn.isVisible().catch(() => false)) {
+      await closeBtn.click({ timeout: 1500 }).catch(() => null);
+    }
     throw error;
   } finally {
+    page.off('dialog', onDialog);
     unsubscribeRate?.();
     if (ownPage) await page.close().catch(() => null);
   }
