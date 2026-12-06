@@ -24,6 +24,14 @@ export const DEFAULT_ALLOWED_HOSTS = [
   'instahyre.com',
   'www.instahyre.com',
 ];
+export const ATS_ALLOWED_HOSTS = [
+  'hiring.cafe',
+  'www.hiring.cafe',
+  'boards.greenhouse.io',
+  'job-boards.greenhouse.io',
+  'jobs.lever.co',
+  'jobs.ashbyhq.com',
+];
 
 function readFlagValue(argv, index, flagName) {
   const arg = argv[index];
@@ -65,6 +73,7 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
   let cliCaptureMode = '';
   let cliPaceProfile = '';
   let cliTrimTrackers = false;
+  let cliEnableAts = false;
   let attachExisting = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -73,6 +82,8 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
       attachExisting = true;
     } else if (arg === '--trim-trackers') {
       cliTrimTrackers = true;
+    } else if (arg === '--enable-ats') {
+      cliEnableAts = true;
     } else if (arg === '--pilot-dir' || arg.startsWith('--pilot-dir=')) {
       const { value, consumed } = readFlagValue(argv, i, '--pilot-dir');
       cliPilotDir = value;
@@ -149,10 +160,16 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
   const capturesDir = resolve(pilotDir, 'playwright-pages');
   const profileDir = rawProfileDir ? resolve(rawProfileDir) : null;
 
+  const enableAts = cliEnableAts || /^(?:1|true)$/i.test(String(env.AUTOAPPLY_ENABLE_ATS ?? '').trim());
   const hosts = rawAllowedHosts
     .split(',')
     .map((host) => host.trim())
     .filter(Boolean);
+  if (enableAts) {
+    for (const h of ATS_ALLOWED_HOSTS) {
+      if (!hosts.includes(h)) hosts.push(h);
+    }
+  }
   if (hosts.length === 0) {
     throw new Error('At least one host must be specified in --allowed-hosts.');
   }
@@ -167,6 +184,7 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
     captureMode,
     paceProfile,
     trimTrackers,
+    enableAts,
     attachExisting,
     allowedHosts: new Set(hosts),
   };
@@ -669,7 +687,7 @@ export async function runPilot(config) {
           announce({ benchmark_path: file });
         }
       } else if (command.op === 'run') {
-        if (!['cutshort', 'hirist', 'naukri', 'instahyre'].includes(command.site)) {
+        if (!['cutshort', 'hirist', 'naukri', 'instahyre', 'greenhouse', 'lever', 'ashby'].includes(command.site)) {
           throw Error('Site not authorized');
         }
         const adapter = await import(`../autoapply/pilot_adapters/${command.site}.mjs?t=${Date.now()}`);

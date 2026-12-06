@@ -11,6 +11,7 @@ import {
   exportPreferencesSnapshot,
   importPreferencesSnapshot,
   recordReconciliation,
+  updateAssistedAtsQueueStatus,
   updateCandidatePreferences,
   upsertOpenRouterMapping,
   upsertSavedFormAnswer,
@@ -172,6 +173,11 @@ export function createHandoverStore() {
       questionText: payload.questionText || payload.question || '',
       controlType: payload.controlType || 'text',
       options: Array.isArray(payload.options) ? payload.options : [],
+      ...(payload.expectedTitle ? { expectedTitle: payload.expectedTitle } : {}),
+      ...(payload.resumeFileName ? { resumeFileName: payload.resumeFileName } : {}),
+      ...(payload.resumeSha256 ? { resumeSha256: payload.resumeSha256 } : {}),
+      ...(Array.isArray(payload.filledFields) ? { filledFields: payload.filledFields } : {}),
+      ...(Array.isArray(payload.skippedOptional) ? { skippedOptional: payload.skippedOptional } : {}),
       created_at: payload.created_at || new Date().toISOString(),
     };
     pending.set(token, handover);
@@ -307,6 +313,7 @@ function buildStatePayload({
     job_filters: ledger.job_filters ?? {},
     rate_profile: ledger.rate_profile ?? 'balanced',
     pending_controls: [...controlQueue],
+    assisted_ats_queue: Array.isArray(ledger.assisted_ats_queue) ? ledger.assisted_ats_queue : [],
     summary: safeBuildSummary(pilotDir),
     pending_handovers: handoverStore.listPending(),
   };
@@ -563,6 +570,20 @@ export async function startDashboardServer({
         const batch = advancePilotBatch(resolvedLedgerPath, body);
         broadcast('state_changed', { reason: 'batch_advanced', batch_id: batch.id });
         sendJson(res, 200, { ok: true, batch });
+        return;
+      }
+
+      const assistedAtsMatch = /^\/api\/assisted-ats\/([^/]+)\/status$/.exec(pathname);
+      if (method === 'POST' && assistedAtsMatch) {
+        const key = decodeURIComponent(assistedAtsMatch[1]);
+        const body = await readJsonBody(req);
+        const item = updateAssistedAtsQueueStatus(resolvedLedgerPath, key, body?.status);
+        if (!item) {
+          sendJson(res, 404, { error: `Unknown assisted ATS queue item: ${key}` });
+          return;
+        }
+        broadcast('state_changed', { reason: 'assisted_ats_updated', key, status: item.status });
+        sendJson(res, 200, { ok: true, item });
         return;
       }
 

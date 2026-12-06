@@ -17,12 +17,29 @@ const hosts = {
   hirist: ['hirist.com', 'www.hirist.com'],
   instahyre: ['instahyre.com', 'www.instahyre.com'],
   naukri: ['naukri.com', 'www.naukri.com'],
+  hiringcafe: ['hiring.cafe', 'www.hiring.cafe'],
+  greenhouse: ['boards.greenhouse.io', 'job-boards.greenhouse.io'],
+  lever: ['jobs.lever.co'],
+  ashby: ['jobs.ashbyhq.com'],
 };
 const paths = {
   cutshort: /^\/job\/[A-Za-z0-9][A-Za-z0-9-]*-([A-Za-z0-9]+)\/?$/,
   hirist: /^\/j\/[A-Za-z0-9][A-Za-z0-9-]*-(\d+)\/?$/,
   instahyre: /^\/job-(\d+)(?:-[A-Za-z0-9-]+)?\/?$/,
   naukri: /^\/job-listings-[A-Za-z0-9][A-Za-z0-9-]*-(\d{12})\/?$/,
+  hiringcafe: /^\/(?:job|viewjob)\/([A-Za-z0-9_-]+)\/?$/,
+  greenhouse: /^\/([A-Za-z0-9_-]+)\/jobs\/(\d+)(?:\/.*)?$/,
+  lever: /^\/([A-Za-z0-9_.-]+)\/([0-9a-f-]{8,})(?:\/apply)?\/?$/i,
+  ashby: /^\/([A-Za-z0-9_.-]+)\/([0-9a-f-]{8,})(?:\/application)?\/?$/i,
+};
+const CANONICAL_ORIGINS = {
+  cutshort: 'https://cutshort.io',
+  hirist: 'https://www.hirist.com',
+  instahyre: 'https://www.instahyre.com',
+  naukri: 'https://www.naukri.com',
+  hiringcafe: 'https://hiring.cafe',
+  lever: 'https://jobs.lever.co',
+  ashby: 'https://jobs.ashbyhq.com',
 };
 const statuses = new Set(['submit_intent', 'submitted', 'unconfirmed']);
 const reconciliationStatuses = new Set(['not_applied_observed', 'submitted_observed', 'closed_observed']);
@@ -39,10 +56,12 @@ export function canonicalJob(site, rawUrl) {
       url.port) throw Error('Unsupported job destination');
   const match = paths[site].exec(url.pathname);
   if (!match) throw Error('Unsupported job posting path');
-  const posting_id = match[1];
+  const posting_id = match[2] ? `${match[1]}:${match[2]}` : match[1];
+  const origin = site === 'greenhouse' ? `https://${url.hostname}` : CANONICAL_ORIGINS[site];
+  const cleanPath = url.pathname.replace(/\/$/, '');
   return {
     site, posting_id, key: `${site}:${posting_id}`,
-    url: `https://${site === 'cutshort' ? 'cutshort.io' : `www.${site}.com`}${url.pathname.replace(/\/$/, '')}`,
+    url: `${origin}${cleanPath}`,
   };
 }
 
@@ -287,7 +306,7 @@ export function recordReconciliation(ledgerPath, {
   if (typeof attemptId !== 'string' || !attemptId.trim()) {
     throw Error('Attempt ID required');
   }
-  const keyMatch = typeof key === 'string' ? /^([a-z]+):([A-Za-z0-9_-]+)$/.exec(key) : null;
+  const keyMatch = typeof key === 'string' ? /^([a-z]+):([A-Za-z0-9_.:-]+)$/.exec(key) : null;
   if (!keyMatch || !Object.hasOwn(hosts, keyMatch[1])) {
     throw Error('Invalid attempt key format; expected <site>:<id>');
   }
@@ -365,7 +384,10 @@ const FACT_TO_CUTSHORT_MAP = [
   ['college', 'college'],
   ['linkedin_url', 'linkedin_url'],
 ];
-const ALLOWED_QA_SITES = new Set(['all', 'naukri', 'hirist', 'cutshort', 'instahyre']);
+const ALLOWED_QA_SITES = new Set([
+  'all', 'naukri', 'hirist', 'cutshort', 'instahyre',
+  'hiringcafe', 'greenhouse', 'lever', 'ashby',
+]);
 const ALLOWED_QA_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'chip']);
 const ALLOWED_OPENROUTER_PURPOSES = new Set(['facts', 'requirements']);
 const ALLOWED_OPENROUTER_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'select', 'chip']);
@@ -1243,5 +1265,64 @@ export function importPreferencesSnapshot(ledgerPath, snapshot, { now = new Date
       imported_answers: importedAnswers,
       imported_openrouter_mappings: importedOpenRouterMappings,
     };
+  });
+}
+
+const ASSISTED_ATS_STATUSES = new Set(['manual_apply_recommended', 'applied_manual', 'dismissed']);
+
+export function upsertAssistedAtsQueueItems(ledgerPath, items = [], { now = new Date().toISOString() } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  return mutate(ledgerPath, ledger => {
+    if (!Array.isArray(ledger.assisted_ats_queue)) ledger.assisted_ats_queue = [];
+    const addedOrUpdated = [];
+    for (const raw of items) {
+      if (!raw || typeof raw !== 'object' || !raw.apply_url) continue;
+      const key = String(raw.key || raw.apply_url).trim();
+      const existing = ledger.assisted_ats_queue.find(entry => entry.key === key || entry.apply_url === raw.apply_url);
+      if (existing) {
+        existing.title = raw.title || existing.title;
+        existing.company = raw.company || existing.company;
+        existing.ats = raw.ats || existing.ats;
+        existing.location = raw.location || existing.location;
+        existing.salary_lpa = raw.salary_lpa ?? existing.salary_lpa ?? null;
+        existing.max_salary_lpa = raw.max_salary_lpa ?? existing.max_salary_lpa ?? null;
+        existing.updated_at = now;
+        addedOrUpdated.push(existing);
+      } else {
+        const entry = {
+          key,
+          source: raw.source || 'hiringcafe',
+          source_job_id: raw.source_job_id ?? null,
+          ats: raw.ats || 'custom',
+          title: raw.title || '',
+          company: raw.company || '',
+          location: raw.location || '',
+          apply_url: raw.apply_url,
+          salary_lpa: raw.salary_lpa ?? null,
+          max_salary_lpa: raw.max_salary_lpa ?? null,
+          reason: raw.reason || 'tier2_account_wall_or_custom_ats',
+          status: ASSISTED_ATS_STATUSES.has(raw.status) ? raw.status : 'manual_apply_recommended',
+          created_at: now,
+          updated_at: now,
+        };
+        ledger.assisted_ats_queue.push(entry);
+        addedOrUpdated.push(entry);
+      }
+    }
+    return addedOrUpdated;
+  });
+}
+
+export function updateAssistedAtsQueueStatus(ledgerPath, key, status, { now = new Date().toISOString() } = {}) {
+  if (!ASSISTED_ATS_STATUSES.has(status)) {
+    throw Error(`Unsupported assisted ATS queue status: ${status}`);
+  }
+  return mutate(ledgerPath, ledger => {
+    if (!Array.isArray(ledger.assisted_ats_queue)) return null;
+    const item = ledger.assisted_ats_queue.find(entry => entry.key === key);
+    if (!item) return null;
+    item.status = status;
+    item.updated_at = now;
+    return item;
   });
 }

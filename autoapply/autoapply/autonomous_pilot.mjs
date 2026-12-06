@@ -3,6 +3,7 @@ import { classifyObservedPage } from './naukri.mjs';
 import { canonicalJob, isAttemptKeyBlocked } from './pilot_guard.mjs';
 import { PilotBenchmark } from './pilot_benchmark.mjs';
 import { attachSafeTrackerTrimming, normalize } from './pilot_adapters/_shared.mjs';
+import { buildHiringCafeSearchUrl, discoverHiringCafeJobs } from './pilot_adapters/hiringcafe.mjs';
 import { matchesJobFilters } from './form_answers.mjs';
 import { PortalRateGovernor } from './rate_governor.mjs';
 
@@ -23,6 +24,10 @@ export const discoveryConfigs = {
     feedUrl: 'https://www.instahyre.com/candidate/opportunities/',
     linkSelector: 'a[href*="/job-"]',
   },
+  hiringcafe: {
+    feedUrl: 'https://hiring.cafe/',
+    linkSelector: 'a[href*="/job/"], a[href*="/viewjob/"]',
+  },
 };
 
 const adapters = {
@@ -30,6 +35,9 @@ const adapters = {
   cutshort: () => import(`./pilot_adapters/cutshort.mjs?t=${Date.now()}`),
   naukri: () => import(`./pilot_adapters/naukri.mjs?t=${Date.now()}`),
   instahyre: () => import(`./pilot_adapters/instahyre.mjs?t=${Date.now()}`),
+  greenhouse: () => import(`./pilot_adapters/greenhouse.mjs?t=${Date.now()}`),
+  lever: () => import(`./pilot_adapters/lever.mjs?t=${Date.now()}`),
+  ashby: () => import(`./pilot_adapters/ashby.mjs?t=${Date.now()}`),
 };
 
 function slugify(value) {
@@ -63,6 +71,18 @@ export function buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger
     return ledger?.discovery?.naukri?.feed_url || config.feedUrl;
   }
 
+  if (site === 'hiringcafe') {
+    const hcCfg = ledger?.discovery?.hiringcafe ?? {};
+    return buildHiringCafeSearchUrl({
+      searchState: hcCfg.search_state ?? null,
+      query: query ?? hcCfg.query ?? ledger?.candidate_facts?.target_role ?? '',
+      locations: location ? [location] : (hcCfg.locations ?? null),
+      workplaceTypes: hcCfg.workplace_types ?? null,
+      seniorityLevels: hcCfg.seniority_levels ?? null,
+      excludedCompanies: ledger?.job_filters?.excluded_companies ?? null,
+    });
+  }
+
   return ledger?.discovery?.[site]?.feed_url || config.feedUrl;
 }
 
@@ -87,16 +107,38 @@ export async function discoverPortalJobs({
   page: existingPage = null,
   site,
   searchUrl,
+  searchState,
   query,
   location,
+  locations,
+  workplaceTypes,
+  seniorityLevels,
   ledgerPath,
   limit = 3,
   nativeOnly = true,
+  tier1Only = true,
+  persistAssistedQueue = true,
   verifyCardTitles = false,
   fastDiscovery = false,
 } = {}) {
   const config = discoveryConfigs[site];
   if (!config) throw Error(`Unsupported discovery site: ${site}`);
+  if (site === 'hiringcafe') {
+    return discoverHiringCafeJobs({
+      context,
+      page: existingPage,
+      searchUrl,
+      searchState,
+      query,
+      locations: locations ?? (location ? [location] : null),
+      workplaceTypes,
+      seniorityLevels,
+      ledgerPath,
+      limit,
+      tier1Only,
+      persistAssistedQueue,
+    });
+  }
   if (!Number.isInteger(limit) || limit < 1 || limit > 25) {
     throw Error('Discovery limit must be between 1 and 25');
   }
@@ -456,6 +498,7 @@ export async function runAutonomousBatch({
   const deferHistoryReconciliation = command.fastReconcile !== false;
 
   const discoveryReports = [];
+  const assistedAtsQueue = [];
   const results = [];
   const portalStatuses = {};
   const laneBenchmarks = [];
@@ -463,6 +506,47 @@ export async function runAutonomousBatch({
   let readyCount = 0;
   let blockedCount = 0;
   let discoveredCount = 0;
+
+  // If HiringCafe is requested without explicit targets, discover its Tier-1 ATS jobs upfront
+  // and fan them out into per-ATS lanes (greenhouse / lever / ashby) so each ATS gets its own rate limiter.
+  if (!hasExplicitTargets && siteBudgets.has('hiringcafe')) {
+    const hcBudget = siteBudgets.get('hiringcafe');
+    siteBudgets.delete('hiringcafe');
+    const hcPage = await context.newPage();
+    try {
+      if (command.trimTrackers === true) await attachSafeTrackerTrimming(hcPage);
+      const hcReport = await benchmark.measure('discover.hiringcafe', () => discoverHiringCafeJobs({
+        context,
+        page: hcPage,
+        searchUrl: command.searchUrls?.hiringcafe,
+        searchState: command.hiringCafeSearchState,
+        ledgerPath,
+        limit: hcBudget,
+        tier1Only: true,
+        persistAssistedQueue: true,
+      }), { category: 'setup' });
+      discoveryReports.push(hcReport);
+      discoveredCount += hcReport.jobs.length;
+      if (Array.isArray(hcReport.assisted_queue)) {
+        assistedAtsQueue.push(...hcReport.assisted_queue);
+      }
+      for (const job of hcReport.jobs) {
+        if (!targetsBySite.has(job.site)) targetsBySite.set(job.site, []);
+        targetsBySite.get(job.site).push({
+          site: job.site,
+          jobUrl: job.url,
+          expectedTitle: job.expectedTitle,
+          source: 'hiringcafe',
+          source_key: job.source_key ?? null,
+        });
+      }
+    } finally {
+      await hcPage.close().catch(() => null);
+    }
+  }
+
+  const effectiveActiveSites = [...new Set([...targetsBySite.keys(), ...siteBudgets.keys()])];
+  const effectiveParallel = command.parallelPortals !== false && effectiveActiveSites.length > 1;
 
   async function runPortalLane(site) {
     const laneBenchmark = isParallel ? new PilotBenchmark() : benchmark;
@@ -478,7 +562,7 @@ export async function runAutonomousBatch({
       }
 
       let siteQueue = [];
-      if (hasExplicitTargets) {
+      if (targetsBySite.has(site)) {
         siteQueue = targetsBySite.get(site) ?? [];
       } else {
         const siteLimit = siteBudgets.get(site) ?? 1;
@@ -494,7 +578,7 @@ export async function runAutonomousBatch({
         }), { category: 'setup' });
         discoveryReports.push(report);
         discoveredCount += report.jobs.length;
-        siteQueue = report.jobs.map(job => ({ site, jobUrl: job.url, expectedTitle: job.expectedTitle }));
+        siteQueue = report.jobs.map(job => ({ site: job.site ?? site, jobUrl: job.url, expectedTitle: job.expectedTitle }));
       }
 
       for (const item of siteQueue) {
@@ -542,6 +626,7 @@ export async function runAutonomousBatch({
           ...(command.useSpaOpportunities !== undefined ? { useSpaOpportunities: command.useSpaOpportunities } : {}),
           ...(command.fillPostApplyQuestionnaire !== undefined ? { fillPostApplyQuestionnaire: command.fillPostApplyQuestionnaire } : {}),
           ...(command.handoverPostApply !== undefined ? { handoverPostApply: command.handoverPostApply } : {}),
+          ...(command.atsMode !== undefined ? { atsMode: command.atsMode } : {}),
           ...(command.openRouterKey !== undefined ? { openRouterKey: command.openRouterKey } : {}),
           ...(command.openRouterFetcher !== undefined ? { openRouterFetcher: command.openRouterFetcher } : {}),
           ...(command.openRouterModelId !== undefined ? { openRouterModelId: command.openRouterModelId } : {}),
@@ -620,10 +705,10 @@ export async function runAutonomousBatch({
     };
   }
 
-  if (isParallel) {
-    await Promise.allSettled(activeSites.map(site => runPortalLane(site)));
+  if (effectiveParallel) {
+    await Promise.allSettled(effectiveActiveSites.map(site => runPortalLane(site)));
   } else {
-    for (const site of activeSites) {
+    for (const site of effectiveActiveSites) {
       await runPortalLane(site);
     }
   }
@@ -647,7 +732,7 @@ export async function runAutonomousBatch({
   return {
     status: execute ? (submittedCount > 0 ? 'batch_executed' : 'batch_blocked') : 'batch_preflight_complete',
     execute,
-    parallel_portals: isParallel,
+    parallel_portals: effectiveParallel,
     jobs_discovered: hasExplicitTargets ? targetsBySite.size && [...targetsBySite.values()].reduce((s, a) => s + a.length, 0) : discoveredCount,
     jobs_processed: results.length,
     jobs_submitted: submittedCount,
@@ -656,6 +741,7 @@ export async function runAutonomousBatch({
     portal_statuses: portalStatuses,
     rate_telemetry: typeof rateGovernor.snapshot === 'function' ? rateGovernor.snapshot() : {},
     discovery: discoveryReports,
+    assisted_ats_queue: assistedAtsQueue,
     results,
     timing_summary: {
       scope: results.length === 3 ? 'observed_3_job_batch' : 'partial_batch',

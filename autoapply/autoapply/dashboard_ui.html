@@ -706,6 +706,26 @@
           </div>
         </div>
 
+        <div class="card" id="assistedAtsCard" style="display:none; margin-bottom:24px;">
+          <div class="card-title">
+            <span>Assisted ATS Queue (Workday / Custom — No Auto Account Creation)</span>
+            <span class="pill pill-primary" id="assistedAtsCountPill">0 queued</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Role &amp; Company</th>
+                  <th>ATS</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="assistedAtsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="two-col">
           <div class="card">
             <div class="card-title">Rotate Batch</div>
@@ -812,6 +832,37 @@
               <div class="field">
                 <label for="prefLinkedin">LinkedIn URL</label>
                 <input type="text" id="prefLinkedin" />
+              </div>
+              <div class="field">
+                <label for="prefFirstName">First Name (ATS)</label>
+                <input type="text" id="prefFirstName" placeholder="Optional override" />
+              </div>
+              <div class="field">
+                <label for="prefLastName">Last Name (ATS)</label>
+                <input type="text" id="prefLastName" placeholder="Optional override" />
+              </div>
+              <div class="field">
+                <label for="prefCurrentCompany">Current Company (ATS)</label>
+                <input type="text" id="prefCurrentCompany" />
+              </div>
+              <div class="field">
+                <label for="prefWorkAuth">Work Authorization (ATS)</label>
+                <input type="text" id="prefWorkAuth" placeholder="e.g. Authorized to work in India" />
+              </div>
+              <div class="field">
+                <label for="prefRequiresSponsorship">Requires Visa Sponsorship (ATS)</label>
+                <select id="prefRequiresSponsorship">
+                  <option value="">Select...</option>
+                  <option value="No">No</option>
+                  <option value="Yes">Yes</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="prefEeoDecline">Optional EEO Self-ID Policy</label>
+                <select id="prefEeoDecline">
+                  <option value="false">Leave optional EEO blank (Recommended)</option>
+                  <option value="true">Auto-select Decline to self-identify</option>
+                </select>
               </div>
             </div>
           </div>
@@ -1022,6 +1073,10 @@
                 <option value="cutshort">cutshort</option>
                 <option value="hirist">hirist</option>
                 <option value="instahyre">instahyre</option>
+                <option value="hiringcafe">hiringcafe</option>
+                <option value="greenhouse">greenhouse</option>
+                <option value="lever">lever</option>
+                <option value="ashby">ashby</option>
               </select>
             </div>
             <div class="field full" style="display:flex; flex-direction:row; justify-content:flex-end;">
@@ -1039,6 +1094,10 @@
               <option value="cutshort">cutshort</option>
               <option value="hirist">hirist</option>
               <option value="instahyre">instahyre</option>
+              <option value="hiringcafe">hiringcafe</option>
+              <option value="greenhouse">greenhouse</option>
+              <option value="lever">lever</option>
+              <option value="ashby">ashby</option>
             </select>
           </div>
           <div class="table-wrap">
@@ -1468,6 +1527,89 @@
           driftCard.style.display = 'none';
         }
 
+        // Assisted ATS Queue (Tier-2 Workday / Custom)
+        const assistedList = Array.isArray(d.assisted_ats_queue) ? d.assisted_ats_queue : [];
+        const assistedCard = el('assistedAtsCard');
+        const assistedBody = el('assistedAtsTableBody');
+        assistedBody.replaceChildren();
+        const activeAssisted = assistedList.filter((item) => item && item.status !== 'dismissed');
+        if (assistedList.length > 0) {
+          assistedCard.style.display = 'block';
+          el('assistedAtsCountPill').textContent = `${activeAssisted.length} queued`;
+          for (const item of [...assistedList].reverse().slice(0, 20)) {
+            const tr = document.createElement('tr');
+            const tdRole = document.createElement('td');
+            const titleDiv = document.createElement('div');
+            titleDiv.style.fontWeight = '600';
+            titleDiv.textContent = item.title || item.key || 'External Posting';
+            const metaDiv = document.createElement('div');
+            metaDiv.style.fontSize = '12px';
+            metaDiv.style.color = 'var(--text-subtle)';
+            metaDiv.textContent = [item.company, item.location].filter(Boolean).join(' · ') || item.reason || '';
+            tdRole.append(titleDiv, metaDiv);
+
+            const tdAts = document.createElement('td');
+            const atsPill = document.createElement('span');
+            atsPill.className = 'pill pill-muted';
+            atsPill.textContent = item.ats || 'custom';
+            tdAts.appendChild(atsPill);
+
+            const tdStatus = document.createElement('td');
+            const stPill = document.createElement('span');
+            stPill.className = `pill ${item.status === 'applied_manual' ? 'pill-success' : item.status === 'dismissed' ? 'pill-muted' : 'pill-warning'}`;
+            stPill.textContent = item.status || 'manual_apply_recommended';
+            tdStatus.appendChild(stPill);
+
+            const tdAct = document.createElement('td');
+            const grp = document.createElement('div');
+            grp.className = 'action-btn-group';
+            if (item.apply_url) {
+              const link = document.createElement('a');
+              link.href = item.apply_url;
+              link.target = '_blank';
+              link.rel = 'noopener noreferrer';
+              link.className = 'btn btn-sm';
+              link.textContent = 'Open Link';
+              grp.appendChild(link);
+            }
+            if (item.status !== 'applied_manual') {
+              const markBtn = document.createElement('button');
+              markBtn.type = 'button';
+              markBtn.className = 'btn btn-primary btn-sm';
+              markBtn.textContent = 'Mark Applied';
+              markBtn.addEventListener('click', async () => {
+                await api(`/api/assisted-ats/${encodeURIComponent(item.key)}/status`, {
+                  method: 'POST',
+                  body: JSON.stringify({ status: 'applied_manual' }),
+                });
+                showToast('Marked applied manually');
+                await loadState();
+              });
+              grp.appendChild(markBtn);
+            }
+            if (item.status !== 'dismissed') {
+              const disBtn = document.createElement('button');
+              disBtn.type = 'button';
+              disBtn.className = 'btn btn-sm';
+              disBtn.textContent = 'Dismiss';
+              disBtn.addEventListener('click', async () => {
+                await api(`/api/assisted-ats/${encodeURIComponent(item.key)}/status`, {
+                  method: 'POST',
+                  body: JSON.stringify({ status: 'dismissed' }),
+                });
+                showToast('Assisted ATS item dismissed');
+                await loadState();
+              });
+              grp.appendChild(disBtn);
+            }
+            tdAct.appendChild(grp);
+            tr.append(tdRole, tdAts, tdStatus, tdAct);
+            assistedBody.appendChild(tr);
+          }
+        } else {
+          assistedCard.style.display = 'none';
+        }
+
         // Attempts table
         const attempts = [...(d.attempts || [])].reverse();
         el('attemptsCountPill').textContent = `${attempts.length} attempts`;
@@ -1558,8 +1700,9 @@
 
         for (const h of pending) {
           const isQuestion = h.kind === 'form_question';
+          const isDraftReview = h.kind === 'review_before_submit';
           const card = document.createElement('div');
-          card.className = `handover-card ${isQuestion ? '' : 'gate'}`;
+          card.className = `handover-card ${isQuestion || isDraftReview ? '' : 'gate'}`;
           card.dataset.token = h.token;
 
           const head = document.createElement('div');
@@ -1597,7 +1740,81 @@
             card.appendChild(urlP);
           }
 
-          if (!isQuestion) {
+          if (isDraftReview) {
+            const titleDiv = document.createElement('div');
+            titleDiv.style.fontWeight = '600';
+            titleDiv.style.fontSize = '15px';
+            titleDiv.style.marginBottom = '6px';
+            titleDiv.textContent = `Draft Review Before Submit${h.expectedTitle ? ` — ${h.expectedTitle}` : ''}`;
+            card.appendChild(titleDiv);
+
+            if (h.resumeFileName) {
+              const resDiv = document.createElement('div');
+              resDiv.className = 'mono';
+              resDiv.style.marginBottom = '10px';
+              resDiv.style.color = 'var(--text-muted)';
+              resDiv.textContent = `Resume: ${h.resumeFileName}${h.resumeSha256 ? ` (SHA ${h.resumeSha256.slice(0, 10)}…)` : ''}`;
+              card.appendChild(resDiv);
+            }
+
+            if (Array.isArray(h.filledFields) && h.filledFields.length > 0) {
+              const wrap = document.createElement('div');
+              wrap.className = 'table-wrap';
+              wrap.style.marginBottom = '12px';
+              const tbl = document.createElement('table');
+              const thead = document.createElement('thead');
+              thead.innerHTML = '<tr><th>Field</th><th>Value</th><th>Source</th></tr>';
+              const tb = document.createElement('tbody');
+              for (const f of h.filledFields) {
+                const tr = document.createElement('tr');
+                const tdL = document.createElement('td');
+                tdL.textContent = f.label || '';
+                const tdV = document.createElement('td');
+                tdV.textContent = f.value_preview ?? '';
+                const tdS = document.createElement('td');
+                tdS.className = 'mono';
+                tdS.textContent = f.source || '';
+                tr.append(tdL, tdV, tdS);
+                tb.appendChild(tr);
+              }
+              tbl.append(thead, tb);
+              wrap.appendChild(tbl);
+              card.appendChild(wrap);
+            }
+
+            const actions = document.createElement('div');
+            actions.style.display = 'flex';
+            actions.style.gap = '10px';
+
+            const approveBtn = document.createElement('button');
+            approveBtn.type = 'button';
+            approveBtn.className = 'btn btn-primary';
+            approveBtn.textContent = 'Approve & Submit';
+            approveBtn.addEventListener('click', async () => {
+              await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                method: 'POST',
+                body: JSON.stringify({ action: 'approve', source: 'dashboard_ui' }),
+              });
+              showToast('Draft approved for submission');
+              await loadState();
+            });
+
+            const abortBtn = document.createElement('button');
+            abortBtn.type = 'button';
+            abortBtn.className = 'btn btn-danger';
+            abortBtn.textContent = 'Abort Safely';
+            abortBtn.addEventListener('click', async () => {
+              await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                method: 'POST',
+                body: JSON.stringify({ action: 'abort', reason: 'draft_rejected_by_user', source: 'dashboard_ui' }),
+              });
+              showToast('Draft submission aborted');
+              await loadState();
+            });
+
+            actions.append(approveBtn, abortBtn);
+            card.appendChild(actions);
+          } else if (!isQuestion) {
             const instr = document.createElement('p');
             instr.style.margin = '0 0 14px';
             instr.textContent = h.instructions || h.reason || 'Complete this manually in Chrome, then click Resume.';
@@ -1756,6 +1973,12 @@
         el('prefEmail').value = d.email || '';
         el('prefCollege').value = f.college || '';
         el('prefLinkedin').value = f.linkedin_url || '';
+        el('prefFirstName').value = f.first_name || '';
+        el('prefLastName').value = f.last_name || '';
+        el('prefCurrentCompany').value = f.current_company || '';
+        el('prefWorkAuth').value = f.work_authorization || '';
+        el('prefRequiresSponsorship').value = boolSelectValue(f.requires_sponsorship);
+        el('prefEeoDecline').value = f.eeo_default_decline === true ? 'true' : 'false';
 
         el('prefCurrentCtc').value = f.current_ctc_lpa ?? '';
         el('prefFixedCtc').value = f.fixed_ctc_lpa ?? '';
@@ -1857,7 +2080,7 @@
             tdA.appendChild(aIn);
 
             const sSel = document.createElement('select');
-            for (const optVal of ['all', 'naukri', 'cutshort', 'hirist', 'instahyre']) {
+            for (const optVal of ['all', 'naukri', 'cutshort', 'hirist', 'instahyre', 'hiringcafe', 'greenhouse', 'lever', 'ashby']) {
               const opt = document.createElement('option');
               opt.value = optVal;
               opt.textContent = optVal;
@@ -2170,6 +2393,12 @@
           candidateFacts: {
             college: el('prefCollege').value.trim(),
             linkedin_url: el('prefLinkedin').value.trim(),
+            first_name: el('prefFirstName').value.trim(),
+            last_name: el('prefLastName').value.trim(),
+            current_company: el('prefCurrentCompany').value.trim(),
+            work_authorization: el('prefWorkAuth').value.trim(),
+            requires_sponsorship: el('prefRequiresSponsorship').value,
+            eeo_default_decline: el('prefEeoDecline').value === 'true',
             current_ctc_lpa: el('prefCurrentCtc').value.trim(),
             fixed_ctc_lpa: el('prefFixedCtc').value.trim(),
             variable_ctc_lpa: el('prefVariableCtc').value.trim(),
