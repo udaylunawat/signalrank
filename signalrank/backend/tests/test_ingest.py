@@ -156,7 +156,6 @@ def test_jobspy_sources_fail_independently(monkeypatch):
     assert len(rows) == 1
     assert [(report.source, report.status) for report in reports] == [
         ("indeed", "success"),
-        ("linkedin", "error"),
     ]
 
 
@@ -187,7 +186,7 @@ def test_jobspy_retries_and_spaces_indeed_queries(monkeypatch):
         ],
         sleep_fn=delays.append,
     )
-    assert len(rows) == 4
+    assert len(rows) == 2
     assert all(report.status == "success" for report in reports)
     assert ingest.JOBSPY_RETRY_BACKOFF in delays
     assert ingest.JOBSPY_INTER_QUERY_DELAY in delays
@@ -210,7 +209,6 @@ def test_jobspy_timeout_is_reported_without_blocking_refresh(monkeypatch):
     assert rows == []
     assert [(report.source, report.status) for report in reports] == [
         ("indeed", "error"),
-        ("linkedin", "error"),
     ]
     assert all("exceeded" in (report.error_summary or "") for report in reports)
 
@@ -249,11 +247,10 @@ def test_jobspy_parallel_lanes_run_concurrently_with_politeness_delays(monkeypat
         ],
         sleep_fn=delays.append,
     )
-    assert len(rows) == 4
-    assert len(reports) == 4
-    assert peak == 2
+    assert len(rows) == 2
+    assert len(reports) == 2
+    assert peak == 1
     assert ingest.JOBSPY_INTER_QUERY_DELAY in delays
-    assert ingest.JOBSPY_LINKEDIN_INTER_QUERY_DELAY in delays
 
 
 async def test_refresh_job_catalog_query_cache_chunked_upserts_and_preembed(monkeypatch):

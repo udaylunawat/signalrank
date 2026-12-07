@@ -535,7 +535,7 @@ def scrape_jobspy_jobs(
     refresh_timeout_seconds: float = JOBSPY_REFRESH_TIMEOUT_SECONDS,
     site_plans: dict[str, list[SearchRequest]] | None = None,
 ) -> tuple[list[dict], list[SourceReport]]:
-    sites = ("indeed", "linkedin")
+    sites = ("indeed",)
     plans_by_site = (
         {site: list(site_plans.get(site, ())) for site in sites}
         if site_plans is not None
@@ -818,7 +818,7 @@ async def refresh_job_catalog(
     if not force_refresh and cache_ttl_seconds > 0:
         fresh_cache = await _load_fresh_query_cache(
             db,
-            {"remotive", "himalayas", "jobicy", "indeed", "linkedin"},
+            {"remotive", "himalayas", "jobicy", "indeed"},
             cache_ttl_seconds,
         )
 
@@ -853,9 +853,9 @@ async def refresh_job_catalog(
             need_free_fetch = True
 
     # Check JobSpy cache hits per site lane
-    site_plans: dict[str, list[SearchRequest]] = {"indeed": [], "linkedin": []}
+    site_plans: dict[str, list[SearchRequest]] = {"indeed": []}
     for request in plan:
-        for site in ("indeed", "linkedin"):
+        for site in ("indeed",):
             key = _cache_key(site, request.query, request.location)
             hit = fresh_cache.get(key)
             if hit is not None:
@@ -872,7 +872,7 @@ async def refresh_job_catalog(
             else:
                 site_plans[site].append(request)
 
-    need_jobspy_fetch = bool(site_plans["indeed"] or site_plans["linkedin"])
+    need_jobspy_fetch = bool(site_plans["indeed"])
 
     if not need_free_fetch and not need_jobspy_fetch:
         return IngestResult(
