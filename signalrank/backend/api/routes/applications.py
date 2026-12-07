@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.database import get_db
 from api.deps import get_current_user
 from api.models import Application, JobRaw, User
+from api.url_utils import normalize_job_url
 
 router = APIRouter(prefix="/api/applications", tags=["applications"])
 
@@ -56,7 +57,7 @@ async def list_applications(
             "status": a.status,
             "applied_at": str(a.applied_at) if a.applied_at else None,
             "notes": a.notes,
-            "job_url": job.job_url if job else None,
+            "job_url": normalize_job_url(job.job_url) if job else None,
             "source": job.site if job else None,
             "date_posted": str(job.date_posted) if job and job.date_posted else None,
         }

@@ -554,9 +554,14 @@ function JobsPageContent() {
         </div>
       )}
 
-      <section className="mt-5 space-y-3" aria-live="polite" aria-busy={loading}>
+      <section className={`mt-5 ${density === "compact" ? "space-y-1.5" : "space-y-4"}`} aria-live="polite" aria-busy={loading}>
         {loading && Array.from({ length: 5 }).map((_, index) => (
-          <div key={index} className="h-48 animate-pulse rounded-2xl border border-border/70 bg-white/60 dark:bg-card/60" />
+          <div
+            key={index}
+            className={`animate-pulse border border-border/70 bg-white/60 dark:bg-card/60 ${
+              density === "compact" ? "h-12 rounded-xl" : "h-48 rounded-2xl"
+            }`}
+          />
         ))}
         {!loading && visibleJobs.map((job) => (
           <div

@@ -11,20 +11,36 @@ async function tauriInvoke<T>(command: string, args: Record<string, unknown>) {
   return { handled: true as const, value: await invoke<T>(command, args) };
 }
 
-export async function openExternal(url: string) {
-  const parsed = new URL(url);
-  if (!["http:", "https:"].includes(parsed.protocol)) {
-    throw new Error("Only web links can be opened");
+export function normalizeExternalUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || ["nan", "none", "null"].includes(trimmed.toLowerCase())) {
+    return null;
   }
-  if (isDesktopMode() && parsed.protocol !== "https:") {
-    throw new Error("Only secure job links can be opened");
+  try {
+    const parsed = new URL(trimmed);
+    if (!["http:", "https:"].includes(parsed.protocol)) {
+      return null;
+    }
+    if (parsed.protocol === "http:") {
+      parsed.protocol = "https:";
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+export async function openExternal(url: string) {
+  const safeUrl = normalizeExternalUrl(url);
+  if (!safeUrl) {
+    throw new Error("This role does not have a secure link we can open.");
   }
   if (isDesktopMode()) {
-    const result = await tauriInvoke<void>("open_external", { url: parsed.href });
+    const result = await tauriInvoke<void>("open_external", { url: safeUrl });
     if (result.handled) return;
   }
-  const opened = window.open(parsed.href, "_blank", "noopener,noreferrer");
-  if (!opened) throw new Error("Your browser blocked the new tab");
+  window.open(safeUrl, "_blank", "noopener,noreferrer");
 }
 
 export async function saveDownload(blob: Blob, filename: string) {

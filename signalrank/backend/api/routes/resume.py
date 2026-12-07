@@ -32,6 +32,7 @@ router = APIRouter(prefix="/api/resume", tags=["resume"])
 class TailorRequest(BaseModel):
     job_id: str
     template: str = "classic"
+    use_llm: bool = False
 
 
 class EmailRequest(BaseModel):
@@ -71,6 +72,7 @@ async def tailor(
             job_title=job.title,
             job_description=job.description or "",
             llm=llm,
+            use_llm=body.use_llm,
         )
     except ResumeTailorError as error:
         logger.warning("Resume tailoring failed: %s", error)
@@ -81,16 +83,21 @@ async def tailor(
 
     content_dict = {
         "name": content.name,
+        "headline": content.headline,
         "position": content.position,
         "email": content.email,
         "phone": content.phone,
         "homepage": content.homepage,
         "linkedin": content.linkedin,
         "github": content.github,
+        "links": content.links,
         "location": content.location,
         "summary": content.summary,
+        "skill_groups": content.skill_groups,
         "skills": content.skills,
         "experiences": content.experiences,
+        "leadership": content.leadership,
+        "certifications": content.certifications,
         "education": content.education,
         "projects": content.projects,
     }

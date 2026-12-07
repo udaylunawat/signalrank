@@ -14,6 +14,7 @@ from sqlalchemy.orm import load_only
 from api.database import get_db
 from api.deps import get_current_user
 from api.models import JobFeedback, JobRaw, JobResult, Run, User
+from api.url_utils import normalize_job_url
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -87,7 +88,7 @@ def _job_payload(
 ) -> dict[str, Any]:
     payload = {
         "id": job.id,
-        "job_url": job.job_url,
+        "job_url": normalize_job_url(job.job_url),
         "title": job.title,
         "company": job.company,
         "location": job.location,
