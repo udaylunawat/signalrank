@@ -13,10 +13,11 @@ import {
 } from "lucide-react";
 import AppShell from "@/components/app-shell";
 import DesktopProviderSettings from "@/components/desktop-provider-settings";
+import ExtensionSettings from "@/components/extension-settings";
 import { useRunState } from "@/components/run-state-provider";
 import { Button } from "@/components/ui/button";
 import { TagInput } from "@/components/ui/tag-input";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import { isDesktopMode } from "@/lib/desktop";
 import {
   companyTierLabel,
@@ -45,7 +46,8 @@ function serializeSnapshot(snapshot: FormSnapshot) {
 }
 
 export default function SettingsPage() {
-  const { data: session } = useSession();
+  const { data: session, update: updateSession } = useSession();
+  const reconnectedRef = useRef(false);
   const token = (session as { accessToken?: string })?.accessToken ?? "";
   const userEmail = session?.user?.email ?? "";
   const desktopMode = isDesktopMode();
@@ -130,14 +132,33 @@ export default function SettingsPage() {
           }),
         );
       })
-      .catch((loadError) => {
-        if (active) setError(friendlyError(loadError, "preferences").message);
+      .catch(async (loadError) => {
+        if (!active) return;
+        if (
+          loadError instanceof ApiError &&
+          loadError.status === 401 &&
+          desktopMode &&
+          !reconnectedRef.current
+        ) {
+          reconnectedRef.current = true;
+          try {
+            const res = await fetch("/api/desktop-session", { method: "POST" });
+            if (res.ok) {
+              await updateSession();
+              window.location.reload();
+              return;
+            }
+          } catch {
+            // fall through
+          }
+        }
+        setError(friendlyError(loadError, "preferences").message);
       })
       .finally(() => active && setLoading(false));
     return () => {
       active = false;
     };
-  }, [token]);
+  }, [token, desktopMode, updateSession]);
 
   const currentSerialized = useMemo(
     () =>
@@ -313,6 +334,7 @@ export default function SettingsPage() {
         <div className="mt-6 space-y-5 pb-20">
           {/* Desktop AI Provider Settings — outside preferences form (P1-32) */}
           <DesktopProviderSettings token={token} />
+          <ExtensionSettings token={token} />
 
           {/* Prominent Resume Section (P1-3, P1-31) */}
           <section className="surface-panel p-5 sm:p-6">

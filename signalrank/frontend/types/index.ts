@@ -54,6 +54,16 @@ export interface ProfileResponse {
   profile: Profile | null;
 }
 
+export type JobsScope = "matches" | "catalog";
+export type JobsSort = "match" | "top_companies" | "newest" | "company";
+export type JobsDateRange = "24h" | "7d" | "15d" | "30d" | "any";
+export type JobsSearchMode = "fts5" | "hybrid_rrf" | "pg_fts" | "like";
+export type CompanyReputationSource =
+  | "ai_assessed"
+  | "curated_baseline"
+  | "manual_override"
+  | "default";
+
 export interface Job {
   id: string;
   title: string;
@@ -71,16 +81,19 @@ export interface Job {
   location_score: number | null;
   recency_score: number | null;
   company_tier: string | null;
+  company_reputation_source?: CompanyReputationSource | null;
   company_reputation_confidence?: number | null;
   company_reputation_rationale?: string | null;
   explanation?: JobExplanation | null;
-  is_contract: boolean;
+  is_contract: boolean | null;
   feedback?: JobFeedback | null;
 }
 
+export type JobItem = Job;
+
 export interface JobDetail extends Job {
   description: string | null;
-  run_id: string;
+  run_id: string | null;
   completed_at: string | null;
 }
 
@@ -108,17 +121,30 @@ export interface JobsResponse {
   run_id?: string | null;
   completed_at?: string | null;
   strong_count?: number;
+  scope?: JobsScope;
+  matches_total?: number;
+  catalog_total?: number;
+  catalog_filtered_total?: number | null;
+  search_mode?: JobsSearchMode | string | null;
+  tier_counts?: Record<string, number>;
   source_counts?: Record<string, number>;
 }
 
 export interface JobListParams {
   page?: number;
   limit?: number;
+  scope?: JobsScope;
   q?: string;
   min_score?: number;
   source?: string;
-  sort?: "match" | "newest" | "company";
+  location?: string;
+  tiers?: string;
+  date_range?: JobsDateRange;
+  sort?: JobsSort;
 }
+
+export type JobsListParams = JobListParams;
+export type JobsListResponse = JobsResponse;
 
 export type ApplicationStatus =
   | "interested"
@@ -240,4 +266,71 @@ export interface OnboardingResumeResponse {
   questions: OnboardingQuestion[];
   parse_status?: ResumeParseStatus;
   draft?: OnboardingDraft | null;
+}
+
+export interface AutofillFacts {
+  full_name?: string;
+  email?: string;
+  phone?: string;
+  city?: string;
+  country?: string;
+  linkedin_url?: string;
+  github_url?: string;
+  portfolio_url?: string;
+  years_of_experience?: string;
+  current_company?: string;
+  current_title?: string;
+  notice_period_days?: string;
+  current_ctc?: string;
+  expected_ctc?: string;
+  work_authorization?: string;
+}
+
+export interface QaEntry {
+  id: string;
+  question: string;
+  normalized_key: string;
+  answer: string;
+  tags?: string[];
+  updated_at?: string;
+}
+
+export interface ActiveJobContext {
+  job_id: string;
+  title?: string;
+  company?: string;
+  job_url?: string;
+  template?: string;
+  pdf_ready?: boolean;
+  pdf_url?: string;
+  updated_at?: string;
+}
+
+export interface ExtensionBundle {
+  autofill_facts: AutofillFacts;
+  qa_bank: QaEntry[];
+  active_job: ActiveJobContext | null;
+  server_mode?: string;
+  updated_at?: string;
+}
+
+export interface ExtensionStatus {
+  connected: boolean;
+  token_count: number;
+  server_mode?: string;
+  tokens?: Array<{
+    id: string;
+    label?: string;
+    created_at?: string;
+    last_used_at?: string | null;
+  }>;
+}
+
+export interface ExtensionPairCodeResponse {
+  code: string;
+  expires_in: number;
+  expires_at: string;
+  api_base_url: string;
+  pair_payload: string;
+  server_mode: string;
 }

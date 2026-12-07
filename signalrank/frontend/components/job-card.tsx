@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { memo, useId, useMemo, useState, useSyncExternalStore } from "react";
 import type {
+  CompanyReputationSource,
   Job,
   JobDetail,
   JobFeedbackReason,
@@ -32,6 +33,8 @@ import {
   HowMatchingWorksPopover,
   ScoreBadge,
 } from "@/components/ui/score-badge";
+import { useSession } from "next-auth/react";
+import { api } from "@/lib/api";
 import {
   getSafeExternalUrl,
   isDesktopRuntime,
@@ -42,6 +45,7 @@ import {
   companyTierLabel,
   formatRelativeTime,
   getScoreBand,
+  normalizeCompanyTier,
   SCORE_FACTOR_WEIGHTS,
   type FriendlyErrorResult,
   type ScoreBandTone,
@@ -144,11 +148,83 @@ function formatRoleTrack(lane: string | null | undefined): string | null {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
-function formatEmployerReputation(tier: string | null | undefined): string | null {
-  if (!tier) return null;
-  const normalized = tier.replace(/^tier_/i, "").trim().toUpperCase();
-  if (!normalized || normalized === "DEFAULT") return null;
-  return companyTierLabel(normalized);
+const COMPANY_TIER_BADGE_CLASSES = {
+  S: "border-amber-300/80 bg-amber-50 text-amber-900 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-200",
+  A: "border-primary/25 bg-primary/10 text-primary dark:border-indigo-400/35 dark:bg-indigo-500/15 dark:text-indigo-200",
+  B: "border-border bg-secondary text-secondary-foreground",
+  C: "border-border bg-muted/60 text-muted-foreground",
+} as const;
+
+function reputationSourceHint(
+  source: CompanyReputationSource | null | undefined,
+): string | null {
+  if (source === "ai_assessed") return "AI assessed";
+  if (source === "curated_baseline") return "Curated baseline";
+  if (source === "manual_override") return "Manual override";
+  return null;
+}
+
+function CompanyTierBadge({
+  tier,
+  source,
+  compact = false,
+  includeTierC = false,
+  className,
+}: {
+  tier: string | null | undefined;
+  source?: CompanyReputationSource | null;
+  compact?: boolean;
+  includeTierC?: boolean;
+  className?: string;
+}) {
+  const normalized = normalizeCompanyTier(tier);
+  if (!normalized) return null;
+  if (normalized === "C" && !includeTierC) return null;
+  const descriptor = companyTierLabel(normalized);
+  const fullLabel = descriptor
+    ? `Tier ${normalized} · ${descriptor}`
+    : `Tier ${normalized}`;
+  const sourceNote = reputationSourceHint(source);
+  const title = sourceNote ? `${fullLabel} (${sourceNote})` : fullLabel;
+
+  return (
+    <span
+      title={title}
+      className={cn(
+        "inline-flex min-h-5 shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold tracking-[-0.01em] whitespace-nowrap",
+        COMPANY_TIER_BADGE_CLASSES[normalized],
+        className,
+      )}
+    >
+      {compact ? `Tier ${normalized}` : fullLabel}
+    </span>
+  );
+}
+
+function JobScoreDisplay({
+  score,
+  compact = false,
+  className,
+}: {
+  score: number | null | undefined;
+  compact?: boolean;
+  className?: string;
+}) {
+  if (score == null || Number.isNaN(score)) {
+    return (
+      <span
+        aria-label="Catalog role, not yet scored"
+        title="Unscored catalog listing"
+        className={cn(
+          "inline-flex items-center rounded-full border border-border bg-muted/70 px-2.5 py-0.5 text-xs font-medium text-muted-foreground whitespace-nowrap",
+          className,
+        )}
+      >
+        Catalog
+      </span>
+    );
+  }
+  return <ScoreBadge score={score} compact={compact} className={className} />;
 }
 
 function normalizeFactorScore(
@@ -318,6 +394,11 @@ function MarkdownDescription({ text }: { text: string }) {
   );
 }
 
+function formatRoleLabel(title: string, company?: string | null): string {
+  const trimmed = company?.trim();
+  return trimmed ? `${title} at ${trimmed}` : title;
+}
+
 function ViewRoleAction({
   job,
   label = "View role",
@@ -333,9 +414,24 @@ function ViewRoleAction({
   className?: string;
   onError?: (message: string) => void;
 }) {
+  const { data: session } = useSession();
+  const token = (session as { accessToken?: string } | null)?.accessToken ?? "";
   const desktopRuntime = useDesktopRuntimeFlag();
   const safeJobUrl = getSafeExternalUrl(job.job_url);
-  const accessibleLabel = `View role: ${job.title} at ${job.company}`;
+  const roleTarget = formatRoleLabel(job.title, job.company);
+  const accessibleLabel = `View role: ${roleTarget}`;
+
+  function notifyActiveJob() {
+    if (!token || !safeJobUrl) return;
+    void api.extension
+      .setActiveJob(token, {
+        job_id: job.id,
+        title: job.title,
+        company: job.company,
+        job_url: safeJobUrl,
+      })
+      .catch(() => {});
+  }
 
   if (!safeJobUrl) {
     return (
@@ -344,7 +440,7 @@ function ViewRoleAction({
         size={size}
         variant="outline"
         disabled
-        aria-label={`Link unavailable for ${job.title} at ${job.company}`}
+        aria-label={`Link unavailable for ${roleTarget}`}
         className={cn("min-h-8 rounded-xl", className)}
       >
         Link unavailable
@@ -359,7 +455,10 @@ function ViewRoleAction({
         target="_blank"
         rel="noopener noreferrer"
         aria-label={accessibleLabel}
-        onClick={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation();
+          notifyActiveJob();
+        }}
         className={cn(
           buttonVariants({ size, variant }),
           "min-h-8 rounded-xl",
@@ -376,6 +475,7 @@ function ViewRoleAction({
     event.stopPropagation();
     if (!safeJobUrl) return;
     onError?.("");
+    notifyActiveJob();
     try {
       await openExternalUrl(safeJobUrl);
     } catch (err) {
@@ -451,10 +551,9 @@ export function JobDetailPanel({
   const detailJob = detail ?? job;
   const posted = postedLabel(detailJob.date_posted);
   const freshness = formatRelativeTime(detail?.completed_at);
-  const reputationLabel =
-    (detailJob.company_reputation_confidence ?? 0) >= 0.7
-      ? formatEmployerReputation(detailJob.company_tier)
-      : null;
+  const normalizedTier = normalizeCompanyTier(detailJob.company_tier);
+  const isUnscoredCatalog =
+    detailJob.final_score == null || Number.isNaN(detailJob.final_score);
   const roleTrack = formatRoleTrack(detailJob.explanation?.role_fit?.lane);
   const savedLabel = APPLICATION_STATUS_LABELS.interested;
 
@@ -513,8 +612,12 @@ export function JobDetailPanel({
 
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/35 px-3.5 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
-          <ScoreBadge score={detailJob.final_score} />
-          {freshness && (
+          <JobScoreDisplay score={detailJob.final_score} />
+          {isUnscoredCatalog ? (
+            <span className="text-xs text-muted-foreground">
+              Unscored catalog listing
+            </span>
+          ) : freshness ? (
             <span className="text-xs text-muted-foreground">
               Ranked{" "}
               <time
@@ -524,7 +627,7 @@ export function JobDetailPanel({
                 {freshness.relative}
               </time>
             </span>
-          )}
+          ) : null}
         </div>
         <HowMatchingWorksPopover triggerLabel="How matching works" />
       </div>
@@ -543,8 +646,8 @@ export function JobDetailPanel({
             aria-pressed={tracked}
             aria-label={
               tracked
-                ? `${savedLabel}: ${detailJob.title} at ${detailJob.company} (click to remove)`
-                : `Track ${detailJob.title} at ${detailJob.company}`
+                ? `${savedLabel}: ${formatRoleLabel(detailJob.title, detailJob.company)} (click to remove)`
+                : `Track ${formatRoleLabel(detailJob.title, detailJob.company)}`
             }
             disabled={tracking}
             onClick={() => onTrack(job)}
@@ -577,7 +680,7 @@ export function JobDetailPanel({
               size="icon-sm"
               className="size-9 rounded-xl"
               title="Good match"
-              aria-label={`Good match: ${detailJob.title} at ${detailJob.company}`}
+              aria-label={`Good match: ${formatRoleLabel(detailJob.title, detailJob.company)}`}
               aria-pressed={feedback === "relevant"}
               disabled={feedbacking}
               onClick={() => {
@@ -595,8 +698,8 @@ export function JobDetailPanel({
               title={feedback === "not_relevant" ? "Restore role" : "Not a fit"}
               aria-label={
                 feedback === "not_relevant"
-                  ? `Restore ${detailJob.title} at ${detailJob.company}`
-                  : `Not a fit: ${detailJob.title} at ${detailJob.company}`
+                  ? `Restore ${formatRoleLabel(detailJob.title, detailJob.company)}`
+                  : `Not a fit: ${formatRoleLabel(detailJob.title, detailJob.company)}`
               }
               aria-pressed={feedback === "not_relevant"}
               disabled={feedbacking}
@@ -648,12 +751,14 @@ export function JobDetailPanel({
         </fieldset>
       )}
 
-      {(reputationLabel || roleTrack || detailJob.is_contract) && (
-        <div className="flex flex-wrap gap-1.5">
-          {reputationLabel && (
-            <Badge variant="secondary">
-              Employer reputation: {reputationLabel}
-            </Badge>
+      {(normalizedTier || roleTrack || detailJob.is_contract) && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {normalizedTier && (
+            <CompanyTierBadge
+              tier={detailJob.company_tier}
+              source={detailJob.company_reputation_source}
+              includeTierC
+            />
           )}
           {roleTrack && <Badge variant="secondary">Role track: {roleTrack}</Badge>}
           {detailJob.is_contract && <Badge variant="outline">Contract</Badge>}
@@ -709,7 +814,9 @@ export function JobDetailPanel({
           </div>
         ) : (
           <p className="text-sm text-muted-foreground">
-            Detailed sub-scores are not available for this role yet.
+            {isUnscoredCatalog
+              ? "This listing is from the full jobs catalog and has not been scored against your profile yet."
+              : "Detailed sub-scores are not available for this role yet."}
           </p>
         )}
       </section>
@@ -835,10 +942,13 @@ function JobCard({
   const [showFeedbackReasons, setShowFeedbackReasons] = useState(false);
   const [externalError, setExternalError] = useState("");
   const posted = postedLabel(job.date_posted);
-  const reputationLabel =
-    (job.company_reputation_confidence ?? 0) >= 0.7
-      ? formatEmployerReputation(job.company_tier)
-      : null;
+  const normalizedTier = normalizeCompanyTier(job.company_tier);
+  const hasDisplayTier =
+    normalizedTier === "S" ||
+    normalizedTier === "A" ||
+    normalizedTier === "B";
+  const isUnscoredCatalog =
+    job.final_score == null || Number.isNaN(job.final_score);
   const matchedSkills = job.explanation?.matched_skills?.slice(0, 3) ?? [];
   const savedLabel = APPLICATION_STATUS_LABELS.interested;
   const isHiddenByFeedback = feedback === "not_relevant";
@@ -917,25 +1027,41 @@ function JobCard({
       >
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <ScoreBadge score={job.final_score} compact className="shrink-0" />
+            <JobScoreDisplay
+              score={job.final_score}
+              compact
+              className="shrink-0"
+            />
             <div className="min-w-0 flex-1">
-              <h3 id={titleId} className="min-w-0 truncate text-sm font-semibold">
-                {onSelect || onToggleDetails ? (
-                  <button
-                    ref={titleButtonRef}
-                    type="button"
-                    aria-current={selected ? "true" : undefined}
-                    onClick={handleSelect}
-                    className="max-w-full truncate rounded text-left font-semibold tracking-[-0.01em] text-foreground hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                  >
-                    {job.title}
-                  </button>
-                ) : (
-                  <span className="tracking-[-0.01em] text-foreground">
-                    {job.title}
-                  </span>
+              <div className="flex items-center gap-1.5">
+                <h3
+                  id={titleId}
+                  className="min-w-0 truncate text-sm font-semibold"
+                >
+                  {onSelect || onToggleDetails ? (
+                    <button
+                      ref={titleButtonRef}
+                      type="button"
+                      aria-current={selected ? "true" : undefined}
+                      onClick={handleSelect}
+                      className="max-w-full truncate rounded text-left font-semibold tracking-[-0.01em] text-foreground hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                    >
+                      {job.title}
+                    </button>
+                  ) : (
+                    <span className="tracking-[-0.01em] text-foreground">
+                      {job.title}
+                    </span>
+                  )}
+                </h3>
+                {hasDisplayTier && (
+                  <CompanyTierBadge
+                    tier={job.company_tier}
+                    source={job.company_reputation_source}
+                    compact
+                  />
                 )}
-              </h3>
+              </div>
               <p className="truncate text-xs text-muted-foreground">
                 {job.company}
                 {job.location ? ` · ${job.location}` : ""}
@@ -959,8 +1085,8 @@ function JobCard({
                 aria-pressed={tracked}
                 aria-label={
                   tracked
-                    ? `${savedLabel}: ${job.title} at ${job.company}`
-                    : `Track ${job.title} at ${job.company}`
+                    ? `${savedLabel}: ${formatRoleLabel(job.title, job.company)}`
+                    : `Track ${formatRoleLabel(job.title, job.company)}`
                 }
                 disabled={tracking}
                 onClick={() => onTrack(job)}
@@ -982,7 +1108,7 @@ function JobCard({
                   size="icon-sm"
                   className="size-8 rounded-xl"
                   title="Good match"
-                  aria-label={`Good match: ${job.title} at ${job.company}`}
+                  aria-label={`Good match: ${formatRoleLabel(job.title, job.company)}`}
                   aria-pressed={feedback === "relevant"}
                   disabled={feedbacking}
                   onClick={() => {
@@ -1000,8 +1126,8 @@ function JobCard({
                   title={isHiddenByFeedback ? "Restore role" : "Not a fit"}
                   aria-label={
                     isHiddenByFeedback
-                      ? `Restore ${job.title} at ${job.company}`
-                      : `Not a fit: ${job.title} at ${job.company}`
+                      ? `Restore ${formatRoleLabel(job.title, job.company)}`
+                      : `Not a fit: ${formatRoleLabel(job.title, job.company)}`
                   }
                   aria-pressed={isHiddenByFeedback}
                   disabled={feedbacking}
@@ -1072,12 +1198,21 @@ function JobCard({
                   </span>
                 )}
               </h3>
-              <p className="mt-0.5 truncate text-sm text-muted-foreground">
-                {job.company}
-              </p>
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                <p className="truncate text-sm text-muted-foreground">
+                  {job.company}
+                </p>
+                {compact && hasDisplayTier && (
+                  <CompanyTierBadge
+                    tier={job.company_tier}
+                    source={job.company_reputation_source}
+                    compact
+                  />
+                )}
+              </div>
             </div>
 
-            <ScoreBadge score={job.final_score} className="shrink-0" />
+            <JobScoreDisplay score={job.final_score} className="shrink-0" />
           </div>
 
           <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
@@ -1097,18 +1232,19 @@ function JobCard({
           </div>
 
           {!compact &&
-            (reputationLabel ||
+            (hasDisplayTier ||
               job.is_contract ||
               matchedSkills.length > 0 ||
               isHiddenByFeedback) && (
-              <div className="mt-3 flex flex-wrap gap-1.5">
+              <div className="mt-3 flex flex-wrap items-center gap-1.5">
                 {isHiddenByFeedback && (
                   <Badge variant="warning">Hidden by feedback</Badge>
                 )}
-                {reputationLabel && (
-                  <Badge variant="secondary">
-                    Reputation: {reputationLabel}
-                  </Badge>
+                {hasDisplayTier && (
+                  <CompanyTierBadge
+                    tier={job.company_tier}
+                    source={job.company_reputation_source}
+                  />
                 )}
                 {job.is_contract && <Badge variant="outline">Contract</Badge>}
                 {matchedSkills.map((skill) => (
@@ -1130,8 +1266,8 @@ function JobCard({
                 aria-pressed={tracked}
                 aria-label={
                   tracked
-                    ? `${savedLabel}: ${job.title} at ${job.company}`
-                    : `Track ${job.title} at ${job.company}`
+                    ? `${savedLabel}: ${formatRoleLabel(job.title, job.company)}`
+                    : `Track ${formatRoleLabel(job.title, job.company)}`
                 }
                 disabled={tracking}
                 onClick={() => onTrack(job)}
@@ -1162,12 +1298,12 @@ function JobCard({
                 type="button"
                 variant="ghost"
                 size="sm"
-                aria-label={`Inspect match details for ${job.title} at ${job.company}`}
+                aria-label={`Inspect ${isUnscoredCatalog ? "role" : "match"} details for ${formatRoleLabel(job.title, job.company)}`}
                 onClick={() => onSelect(job)}
                 className="min-h-8 rounded-xl text-xs text-muted-foreground hover:text-foreground"
               >
                 <Sparkles className="size-3.5" aria-hidden="true" />
-                Why it fits
+                {isUnscoredCatalog ? "Details" : "Why it fits"}
                 <ChevronRight className="size-3.5" aria-hidden="true" />
               </Button>
             )}
@@ -1178,7 +1314,7 @@ function JobCard({
                 variant="outline"
                 size="sm"
                 aria-expanded={expanded}
-                aria-label={`Why ${job.title} at ${job.company} fits`}
+                aria-label={`Why ${formatRoleLabel(job.title, job.company)} fits`}
                 onClick={() => onToggleDetails(job)}
                 className="min-h-8 rounded-xl"
               >
@@ -1199,7 +1335,7 @@ function JobCard({
                   size="icon-sm"
                   className="size-8 rounded-xl"
                   title="Good match"
-                  aria-label={`Good match: ${job.title} at ${job.company}`}
+                  aria-label={`Good match: ${formatRoleLabel(job.title, job.company)}`}
                   aria-pressed={feedback === "relevant"}
                   disabled={feedbacking}
                   onClick={() => {
@@ -1217,8 +1353,8 @@ function JobCard({
                   title={isHiddenByFeedback ? "Restore role" : "Not a fit"}
                   aria-label={
                     isHiddenByFeedback
-                      ? `Restore ${job.title} at ${job.company}`
-                      : `Not a fit: ${job.title} at ${job.company}`
+                      ? `Restore ${formatRoleLabel(job.title, job.company)}`
+                      : `Not a fit: ${formatRoleLabel(job.title, job.company)}`
                   }
                   aria-pressed={isHiddenByFeedback}
                   disabled={feedbacking}

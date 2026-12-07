@@ -225,7 +225,7 @@ function ApplicationCard({
             onChange={(event) =>
               onUpdateStatus(application, event.target.value as ApplicationStatus)
             }
-            className="focus-ring h-8 w-full min-w-0 rounded-lg border border-input bg-muted/45 px-2.5 text-xs font-medium text-foreground"
+            className="focus-ring min-h-8 w-full min-w-0 rounded-lg border border-input bg-muted/45 px-2.5 py-1.5 text-xs font-medium leading-normal text-foreground"
           >
             {APPLICATION_STATUSES.map((status) => (
               <option key={status} value={status}>
@@ -249,7 +249,7 @@ function ApplicationCard({
         )}
 
         {/* Action row — >=32px hit targets, separated Remove action */}
-        <div className="flex items-center gap-1.5 pt-0.5">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
           <button
             type="button"
             onClick={() => onToggleNote(application)}
@@ -679,6 +679,16 @@ export default function TrackerPage() {
     safeUrl: string,
   ) {
     setError(null);
+    if (token) {
+      void api.extension
+        .setActiveJob(token, {
+          job_id: application.job_id ?? application.id,
+          title: application.title,
+          company: application.company,
+          job_url: safeUrl,
+        })
+        .catch(() => {});
+    }
     try {
       await openExternalUrl(safeUrl);
     } catch (openError) {
@@ -706,6 +716,7 @@ export default function TrackerPage() {
 
   return (
     <AppShell>
+      <div className="pb-24 lg:pb-8">
       {/* Visually hidden live region for status moves, removals, restores, and note saves */}
       <p
         role="status"
@@ -790,7 +801,7 @@ export default function TrackerPage() {
               id="tracker-sort"
               value={sortBy}
               onChange={(event) => setSortBy(event.target.value as TrackerSort)}
-              className="focus-ring h-9 rounded-xl border border-input bg-card px-3 text-xs font-medium text-foreground"
+              className="focus-ring min-h-9 rounded-xl border border-input bg-card px-3 py-1.5 text-xs font-medium leading-normal text-foreground"
             >
               <option value="applied">Applied date</option>
               <option value="posted">Date posted</option>
@@ -1195,6 +1206,7 @@ export default function TrackerPage() {
           )}
         </>
       )}
+      </div>
     </AppShell>
   );
 }

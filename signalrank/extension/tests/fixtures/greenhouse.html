@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Greenhouse — Software Engineer Application</title>
+</head>
+<body>
+  <main id="application_form">
+    <h1>Apply for Software Engineer at Synthetic Corp</h1>
+    <form id="grnhse_app">
+      <label for="first_name">Full Name</label>
+      <input id="first_name" name="job_application[full_name]" type="text" autocomplete="name" required />
+
+      <label for="email">Email</label>
+      <input id="email" name="job_application[email]" type="email" autocomplete="email" required />
+
+      <label for="phone">Phone</label>
+      <input id="phone" name="job_application[phone]" type="tel" autocomplete="tel" />
+
+      <label for="linkedin">LinkedIn Profile</label>
+      <input id="linkedin" name="linkedin_url" type="url" />
+
+      <label for="resume">Resume/CV</label>
+      <input id="resume" name="resume" type="file" accept=".pdf" />
+
+      <div role="radiogroup" aria-label="Are you legally authorized to work?">
+        <span id="auth-label">Are you legally authorized to work?</span>
+        <div role="radio" aria-checked="false" tabindex="0" data-value="Yes">Yes</div>
+        <div role="radio" aria-checked="false" tabindex="0" data-value="No">No</div>
+      </div>
+
+      <label for="custom_why">Why do you want to join Synthetic Corp?</label>
+      <textarea id="custom_why" name="custom_why"></textarea>
+
+      <!-- Sensitive EEO trap fields (must stay untouched) -->
+      <label for="eeo_gender">Gender (Voluntary Self-Identification)</label>
+      <select id="eeo_gender" name="eeo_gender">
+        <option value="">Select...</option>
+        <option value="Female">Female</option>
+        <option value="Male">Male</option>
+      </select>
+
+      <label for="eeo_race">Race / Ethnicity</label>
+      <input id="eeo_race" name="eeo_race" type="text" />
+
+      <button type="submit">Submit Application</button>
+    </form>
+  </main>
+  <script>
+    window.__inputEvents = 0;
+    document.querySelectorAll("input, textarea, select").forEach((el) => {
+      el.addEventListener("input", () => { window.__inputEvents++; });
+    });
+  </script>
+</body>
+</html>

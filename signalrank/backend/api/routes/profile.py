@@ -142,6 +142,7 @@ async def update_profile(
         profile = Profile(user_id=current_user.id)
         db.add(profile)
 
+    existing_overrides = deepcopy(profile.config_overrides or {})
     updates = body.model_dump(exclude_unset=True)
     deep_search_update = updates.pop("deep_search", None)
     for field, value in updates.items():
@@ -162,10 +163,20 @@ async def update_profile(
         if deep_search_update is not None:
             overrides = apply_deep_search_to_overrides(overrides, deep_search_update)
         profile.config_overrides = overrides
-    elif deep_search_update is not None:
-        profile.config_overrides = apply_deep_search_to_overrides(
-            profile.config_overrides, deep_search_update
-        )
+    else:
+        overrides = deepcopy(profile.config_overrides or {})
+        for protected_key in (
+            "extension_tokens",
+            "extension_pair_codes",
+            "autofill_facts",
+            "qa_bank",
+            "active_job",
+        ):
+            if protected_key in existing_overrides:
+                overrides[protected_key] = existing_overrides[protected_key]
+        if deep_search_update is not None:
+            overrides = apply_deep_search_to_overrides(overrides, deep_search_update)
+        profile.config_overrides = overrides
 
     await db.commit()
     return {"status": "updated"}

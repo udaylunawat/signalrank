@@ -4,6 +4,27 @@ SignalRank is a resume- and role-agnostic job discovery, ranking, and match-trac
 
 The active SignalRank application lives in [`signalrank/`](signalrank/). Historical Job Ranker implementations and archived artifacts are preserved on `backup/main-2026-07-15` instead of being carried in the production branch.
 
+## Demo Walkthrough & SignalRank Autofill Chrome Extension
+
+[![Watch the SignalRank & AutoApply 2-minute walkthrough](docs/media/signalrank_explainer_preview.jpg)](docs/media/signalrank_explainer_video.mp4)
+
+Watch the full walkthrough: [docs/media/signalrank_explainer_video.mp4](docs/media/signalrank_explainer_video.mp4) (`2m 20s`, 100% synthetic demo with voiceover, stick-figure guide, and live SignalRank UI covering resume upload, ranked matches, tracking, tailored one-page resumes, and one-click application autofill).
+
+The SignalRank Autofill Copilot (`signalrank/extension/`) is a lightweight Chrome MV3 extension that pairs with either SignalRank Desktop or Web. It fills application fields from your verified facts and saved Q&A bank, attaches your pre-warmed one-page tailored resume, keeps personal/EEO fields and robot checks untouched, and syncs applied jobs back to your tracker without auto-submitting.
+
+### Load Chrome Extension Locally
+
+1. Build the extension bundle:
+
+```bash
+cd signalrank/extension
+npm ci
+npm run build
+```
+
+2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `signalrank/extension/dist/`.
+3. Open SignalRank **Settings -> Chrome Extension** and click **Connect Chrome Extension** (or paste the one-time pairing code into the extension popup).
+
 ## AutoApply 2027 (`autoapply/`)
 
 On this `feat/autoapply-2027` branch, the standalone AutoApply 2027 workspace lives at the repository root in [`autoapply/`](autoapply/). See the step-by-step **[Setup, Signup, Login & Usage Guide (`autoapply/SETUP_GUIDE.md`)](autoapply/SETUP_GUIDE.md)** and [`autoapply/README.md`](autoapply/README.md) to get started.

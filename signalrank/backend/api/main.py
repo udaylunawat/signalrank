@@ -1,19 +1,22 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+import re
 
 from batch.ingest import shutdown_jobspy_pools
 from batch.worker import worker_loop
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from api.config import is_desktop_mode, settings
 from api.database import AsyncSessionLocal, initialize_database
+from api.deps import is_extension_accessible_path
 from api.routes import (
     applications,
     auth,
     desktop,
+    extension,
     feedback,
     jobs,
     onboarding,
@@ -98,9 +101,38 @@ async def enforce_desktop_loopback(request: Request, call_next):
     if origin:
         from urllib.parse import urlparse
 
-        origin_host = (urlparse(origin).hostname or "").lower()
-        if origin_host not in {"127.0.0.1", "::1", "localhost"}:
-            return JSONResponse(status_code=403, content={"detail": "Invalid origin"})
+        if re.fullmatch(
+            r"chrome-extension://[a-z0-9]{16,64}", origin
+        ) and is_extension_accessible_path(request.url.path):
+            pass
+        else:
+            origin_host = (urlparse(origin).hostname or "").lower()
+            if origin_host not in {"127.0.0.1", "::1", "localhost"}:
+                return JSONResponse(status_code=403, content={"detail": "Invalid origin"})
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def extension_cors_middleware(request: Request, call_next):
+    origin = request.headers.get("origin")
+    is_ext_origin = bool(
+        origin and re.fullmatch(r"chrome-extension://[a-z0-9]{16,64}", origin)
+    )
+    if is_ext_origin and is_extension_accessible_path(request.url.path):
+        if request.method == "OPTIONS":
+            return Response(
+                status_code=204,
+                headers={
+                    "Access-Control-Allow-Origin": origin,
+                    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+                    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+                    "Vary": "Origin",
+                },
+            )
+        response = await call_next(request)
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+        return response
     return await call_next(request)
 
 
@@ -113,6 +145,7 @@ app.include_router(feedback.router)
 app.include_router(applications.router)
 app.include_router(onboarding.router)
 app.include_router(resume.router)
+app.include_router(extension.router)
 
 
 @app.get("/health")

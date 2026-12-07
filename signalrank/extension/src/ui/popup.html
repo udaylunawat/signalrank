@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SignalRank Autofill Copilot</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <main class="popup">
+    <header class="header">
+      <div class="brand">
+        <span class="logo">S</span>
+        <div>
+          <h1>SignalRank Copilot</h1>
+          <span id="status-badge" class="badge badge-muted">Checking...</span>
+        </div>
+      </div>
+      <a id="settings-link" class="icon-link" href="http://127.0.0.1:8000/settings" target="_blank" rel="noreferrer" title="Open SignalRank Settings">Settings ↗</a>
+    </header>
+
+    <section id="connected-view" class="section hidden">
+      <div class="meta-row">
+        <span class="meta-label">Server</span>
+        <span id="server-url" class="meta-val"></span>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div id="facts-count" class="stat-num">0</div>
+          <div class="stat-label">Profile Facts</div>
+        </div>
+        <div class="stat-card">
+          <div id="qa-count" class="stat-num">0</div>
+          <div class="stat-label">Saved Q&amp;A</div>
+        </div>
+      </div>
+      <div id="pdf-status" class="pdf-box">No active tailored PDF</div>
+      <div class="actions">
+        <button id="sync-btn" class="btn btn-primary">Sync Now</button>
+        <button id="disconnect-btn" class="btn btn-ghost">Disconnect</button>
+      </div>
+    </section>
+
+    <section id="disconnected-view" class="section hidden">
+      <p class="hint">Pair with your local SignalRank app or paste a pairing code (<code>sr-pair:...</code>).</p>
+      <label class="field">
+        <span>SignalRank URL</span>
+        <input id="api-url-input" type="url" value="http://127.0.0.1:8000" placeholder="http://127.0.0.1:8000" />
+      </label>
+      <label class="field">
+        <span>Pairing Code</span>
+        <input id="pair-code-input" type="text" placeholder="sr-pair:..." autocomplete="off" />
+      </label>
+      <button id="connect-btn" class="btn btn-primary full">Connect</button>
+    </section>
+
+    <p id="feedback" class="feedback hidden"></p>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

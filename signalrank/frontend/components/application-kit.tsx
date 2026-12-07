@@ -339,7 +339,7 @@ export default function ApplicationKit({
                 value={template}
                 disabled={generatingResume}
                 onChange={(event) => setTemplate(event.target.value)}
-                className="mt-1 h-9 w-full rounded-xl border border-input bg-background px-2.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:opacity-50"
+                className="mt-1 min-h-9 w-full rounded-xl border border-input bg-background px-2.5 py-1.5 text-sm leading-normal text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:opacity-50"
               >
                 <option value="classic">Classic</option>
                 <option value="modern">Modern</option>

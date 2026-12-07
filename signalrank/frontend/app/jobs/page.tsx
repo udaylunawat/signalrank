@@ -11,9 +11,15 @@ import {
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useSession } from "next-auth/react";
 import {
+  ArrowRight,
+  Building2,
+  Clock3,
   Download,
   EyeOff,
+  Filter,
+  Globe,
   Keyboard,
+  MapPin,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -44,6 +50,7 @@ import {
   formatElapsed,
   formatRelativeTime,
   friendlyError,
+  normalizeCompanyTier,
   SCORE_BANDS,
   stageLabel,
   type FriendlyErrorResult,
@@ -54,19 +61,141 @@ import type {
   JobDetail,
   JobFeedbackReason,
   JobFeedbackValue,
-  JobListParams,
+  JobsDateRange,
   JobsResponse,
+  JobsScope,
+  JobsSort,
 } from "@/types";
 
 type ScoreFilter = "all" | "excellent" | "strong";
-type SortOption = NonNullable<JobListParams["sort"]>;
+type SortOption = JobsSort;
 type Density = "comfortable" | "compact";
 
-const jobsRunCache = new Map<string, JobsResponse>();
+const jobsPageCache = new Map<string, JobsResponse>();
 const jobDetailCache = new Map<string, JobDetail>();
-const CLIENT_FILTER_MAX_TOTAL = 200;
 const DENSITY_STORAGE_KEY = "signalrank:matches-density";
-const PAGE_LIMIT = 25;
+const PAGE_LIMIT = 50;
+const SEARCH_DEBOUNCE_MS = 250;
+const DEFAULT_LOCATION_CHIPS = ["Remote", "India", "Bengaluru"] as const;
+
+const TIER_FILTER_OPTIONS = [
+  { value: "", label: "All", keys: [] as readonly string[] },
+  {
+    value: "tier_s,tier_a",
+    label: "Top Companies (S & A)",
+    keys: ["tier_s", "tier_a"] as readonly string[],
+  },
+  { value: "tier_s", label: "Tier S", keys: ["tier_s"] as readonly string[] },
+  { value: "tier_a", label: "Tier A", keys: ["tier_a"] as readonly string[] },
+  { value: "tier_b", label: "Tier B", keys: ["tier_b"] as readonly string[] },
+  { value: "tier_c", label: "Tier C", keys: ["tier_c"] as readonly string[] },
+] as const;
+
+const DATE_RANGE_OPTIONS: ReadonlyArray<{
+  value: JobsDateRange;
+  label: string;
+}> = [
+  { value: "any", label: "Any time" },
+  { value: "24h", label: "24h" },
+  { value: "7d", label: "7d" },
+  { value: "15d", label: "15d" },
+  { value: "30d", label: "30d" },
+];
+
+const KNOWN_SOURCE_LABELS: Record<string, string> = {
+  greenhouse: "Greenhouse",
+  ashby: "Ashby",
+  lever: "Lever",
+  smartrecruiters: "SmartRecruiters",
+  amazon: "Amazon",
+  indeed: "Indeed",
+  remotive: "Remotive",
+  himalayas: "Himalayas",
+  jobicy: "Jobicy",
+  linkedin: "LinkedIn",
+  workday: "Workday",
+  glassdoor: "Glassdoor",
+};
+
+function formatSourceLabel(source: string): string {
+  const key = source.trim().toLowerCase();
+  if (KNOWN_SOURCE_LABELS[key]) return KNOWN_SOURCE_LABELS[key];
+  return source
+    .replace(/[_-]+/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function parseScope(value: string | null): JobsScope {
+  return value === "catalog" ? "catalog" : "matches";
+}
+
+function parseDateRange(value: string | null): JobsDateRange {
+  if (
+    value === "24h" ||
+    value === "7d" ||
+    value === "15d" ||
+    value === "30d"
+  ) {
+    return value;
+  }
+  return "any";
+}
+
+function parseSort(value: string | null, scope: JobsScope): SortOption {
+  if (
+    value === "match" ||
+    value === "top_companies" ||
+    value === "newest" ||
+    value === "company"
+  ) {
+    return value;
+  }
+  return scope === "catalog" ? "top_companies" : "match";
+}
+
+function normalizeTierKey(tier: string | null | undefined): string {
+  const normalized = normalizeCompanyTier(tier);
+  if (normalized) return `tier_${normalized.toLowerCase()}`;
+  const cleaned = (tier ?? "").trim().toLowerCase();
+  if (cleaned === "d" || cleaned === "tier_d") return "tier_d";
+  return "default";
+}
+
+function computeTierCounts(items: Job[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  items.forEach((item) => {
+    const key = normalizeTierKey(item.company_tier);
+    counts[key] = (counts[key] ?? 0) + 1;
+  });
+  return counts;
+}
+
+function computeSourceCounts(items: Job[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  items.forEach((item) => {
+    if (!item.site) return;
+    counts[item.site] = (counts[item.site] ?? 0) + 1;
+  });
+  return counts;
+}
+
+function tierFilterLabel(tiersParam: string): string {
+  const preset = TIER_FILTER_OPTIONS.find((opt) => opt.value === tiersParam);
+  if (preset) return preset.label;
+  return tiersParam
+    .split(",")
+    .map((part) => {
+      const normalized = normalizeCompanyTier(part);
+      return normalized ? `Tier ${normalized}` : part.trim();
+    })
+    .filter(Boolean)
+    .join(", ");
+}
+
+function dateRangeLabel(range: JobsDateRange): string {
+  const found = DATE_RANGE_OPTIONS.find((opt) => opt.value === range);
+  return found ? found.label : range;
+}
 
 const KEYBOARD_SHORTCUTS = [
   { key: "/", description: "Focus search bar" },
@@ -152,13 +281,20 @@ function JobsPageContent() {
     acknowledgeResultsUpdate,
   } = useRunState();
 
+  const rawScopeParam = searchParams.get("scope");
+  const isScopeExplicit =
+    rawScopeParam === "matches" || rawScopeParam === "catalog";
+  const scope = parseScope(rawScopeParam);
   const page = Math.max(1, Number(searchParams.get("page")) || 1);
   const urlQuery = searchParams.get("q") ?? "";
-  const scoreFilter = filterFromScore(searchParams.get("min_score"));
+  const scoreFilter: ScoreFilter =
+    scope === "matches" ? filterFromScore(searchParams.get("min_score")) : "all";
   const sortParam = searchParams.get("sort");
-  const sort: SortOption =
-    sortParam === "newest" || sortParam === "company" ? sortParam : "match";
+  const sort = parseSort(sortParam, scope);
+  const tiers = (searchParams.get("tiers") ?? "").trim();
+  const dateRange = parseDateRange(searchParams.get("date_range"));
   const source = searchParams.get("source") ?? "";
+  const locationFilter = (searchParams.get("location") ?? "").trim();
   const urlDensityParam = searchParams.get("density");
 
   const [storedDensity, setStoredDensity] = useState<Density>("comfortable");
@@ -179,10 +315,23 @@ function JobsPageContent() {
       : storedDensity;
 
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [allJobsRun, setAllJobsRun] = useState<JobsResponse | null>(null);
+  const [lastCompletedAt, setLastCompletedAt] = useState<string | null>(null);
   const [total, setTotal] = useState(0);
+  const [matchesTotal, setMatchesTotal] = useState<number | null>(null);
+  const [catalogTotal, setCatalogTotal] = useState<number | null>(null);
+  const [catalogFilteredTotal, setCatalogFilteredTotal] = useState<
+    number | null
+  >(null);
   const [query, setQuery] = useState(urlQuery);
+  const [locationInput, setLocationInput] = useState(locationFilter);
+  const [preferredLocations, setPreferredLocations] = useState<string[]>([]);
   const [sourceCounts, setSourceCounts] = useState<Record<string, number>>({});
+  const [tierCounts, setTierCounts] = useState<Record<string, number>>({});
+  const [facetsScope, setFacetsScope] = useState<JobsScope>(scope);
+  const facetsScopeRef = useRef<JobsScope>(scope);
+  const [coldStartBanner, setColdStartBanner] = useState(false);
+  const autoFallbackDoneRef = useRef(false);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<FriendlyErrorResult | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -220,13 +369,11 @@ function JobsPageContent() {
   const previousResultsVersionRef = useRef(resultsVersion);
   const pendingScrollFocusRef = useRef(false);
 
-  const isClientFiltered =
-    allJobsRun !== null && allJobsRun.total <= CLIENT_FILTER_MAX_TOTAL;
-
   const updateParams = useCallback(
     (
       updates: Record<string, string | number | undefined>,
       resetPage = true,
+      historyMode: "replace" | "push" = "replace",
     ) => {
       const next = new URLSearchParams(searchParams.toString());
       Object.entries(updates).forEach(([key, value]) => {
@@ -235,9 +382,12 @@ function JobsPageContent() {
       });
       if (resetPage && !("page" in updates)) next.delete("page");
       const nextQuery = next.toString();
-      router.replace(nextQuery ? `${pathname}?${nextQuery}` : pathname, {
-        scroll: false,
-      });
+      const targetUrl = nextQuery ? `${pathname}?${nextQuery}` : pathname;
+      if (historyMode === "push") {
+        router.push(targetUrl, { scroll: false });
+      } else {
+        router.replace(targetUrl, { scroll: false });
+      }
     },
     [pathname, router, searchParams],
   );
@@ -266,10 +416,58 @@ function JobsPageContent() {
 
   useEffect(() => {
     if (query.trim() === urlQuery) return;
-    const timeout = setTimeout(() => updateParams({ q: query.trim() }), 300);
+    const timeout = setTimeout(
+      () => updateParams({ q: query.trim() || undefined }, true, "replace"),
+      SEARCH_DEBOUNCE_MS,
+    );
     return () => clearTimeout(timeout);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query]);
+
+  useEffect(() => {
+    if (locationFilter !== locationInput) setLocationInput(locationFilter);
+    // Synchronize only when the URL location param changes externally.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [locationFilter]);
+
+  useEffect(() => {
+    if (locationInput.trim() === locationFilter) return;
+    const timeout = setTimeout(
+      () =>
+        updateParams(
+          { location: locationInput.trim() || undefined },
+          true,
+          "replace",
+        ),
+      SEARCH_DEBOUNCE_MS,
+    );
+    return () => clearTimeout(timeout);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [locationInput]);
+
+  // Load user's preferred locations for quick location filter chips
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    api.profile
+      .get(token)
+      .then((res) => {
+        if (!active) return;
+        const locs =
+          res.profile?.preferred_locations ??
+          res.profile?.config_overrides?.location_scoring
+            ?.preferred_locations ??
+          res.profile?.config_overrides?.scraping?.locations ??
+          [];
+        setPreferredLocations(
+          locs.map((loc) => loc.trim()).filter(Boolean).slice(0, 3),
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [token]);
 
   // Load tracked applications and remember job_id -> application.id for Undo/toggle
   useEffect(() => {
@@ -296,18 +494,46 @@ function JobsPageContent() {
     };
   }, [token]);
 
-  // Initial / run-level fetch: fetch up to 200 cards once for instant 0ms client-side filtering.
+  // Single unified server-side fetch (limit=50): eliminates >200 double-fetch,
+  // enables full-description FTS5 search, returns live catalog_filtered_total,
+  // and handles UX2 cold-start auto-fallback to All Jobs Catalog.
   useEffect(() => {
     if (!token) return;
     const controller = new AbortController();
     let active = true;
-    const latestKey = `${token}:latest`;
-    const cachedLatest = reloadNonce === 0 ? jobsRunCache.get(latestKey) : null;
-    if (cachedLatest && cachedLatest.total <= CLIENT_FILTER_MAX_TOTAL) {
-      setAllJobsRun(cachedLatest);
-      setJobs(cachedLatest.jobs);
-      setTotal(cachedLatest.total);
-      setSourceCounts(cachedLatest.source_counts ?? {});
+    const isUnfilteredPage1 =
+      page === 1 &&
+      !urlQuery.trim() &&
+      scoreFilter === "all" &&
+      !source &&
+      !locationFilter &&
+      !tiers &&
+      dateRange === "any";
+    const cacheKey = `${token}:${scope}:${sort}:default`;
+    const cached =
+      reloadNonce === 0 && isUnfilteredPage1
+        ? jobsPageCache.get(cacheKey)
+        : null;
+
+    if (cached) {
+      setJobs(cached.jobs);
+      setTotal(cached.total);
+      setLastCompletedAt(cached.completed_at ?? null);
+      if (cached.matches_total != null) {
+        setMatchesTotal(cached.matches_total);
+      } else if (scope === "matches") {
+        setMatchesTotal(cached.total);
+      }
+      if (cached.catalog_total != null) {
+        setCatalogTotal(cached.catalog_total);
+      } else if (scope === "catalog") {
+        setCatalogTotal(cached.total);
+      }
+      setCatalogFilteredTotal(cached.catalog_filtered_total ?? null);
+      setSourceCounts(cached.source_counts ?? computeSourceCounts(cached.jobs));
+      setTierCounts(cached.tier_counts ?? computeTierCounts(cached.jobs));
+      facetsScopeRef.current = scope;
+      setFacetsScope(scope);
       setLoading(false);
     } else {
       setLoading(true);
@@ -317,103 +543,141 @@ function JobsPageContent() {
     api.jobs
       .list(
         token,
-        { page: 1, limit: CLIENT_FILTER_MAX_TOTAL, sort: "match" },
-        { signal: controller.signal },
-      )
-      .then((response) => {
-        if (!active) return;
-        if (response.run_id) {
-          jobsRunCache.set(`${token}:${response.run_id}`, response);
-        }
-        jobsRunCache.set(latestKey, response);
-        setAllJobsRun(response);
-        if (response.source_counts) {
-          setSourceCounts(response.source_counts);
-        }
-        if (response.total <= CLIENT_FILTER_MAX_TOTAL) {
-          setJobs(response.jobs);
-          setTotal(response.total);
-        }
-      })
-      .catch((err) => {
-        if (!active || controller.signal.aborted) return;
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        setError(friendlyError(err, "Couldn't load your matches"));
-      })
-      .finally(() => {
-        if (active && !controller.signal.aborted) setLoading(false);
-      });
-
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [reloadNonce, token]);
-
-  // Auto-load when catalog was empty and a new run completes; otherwise keep user's list stable behind the update pill.
-  useEffect(() => {
-    if (resultsVersion === previousResultsVersionRef.current) return;
-    previousResultsVersionRef.current = resultsVersion;
-    if (!loading && (allJobsRun?.total ?? total) === 0) {
-      jobsRunCache.delete(`${token}:latest`);
-      setReloadNonce((n) => n + 1);
-      acknowledgeResultsUpdate();
-    }
-  }, [
-    acknowledgeResultsUpdate,
-    allJobsRun?.total,
-    loading,
-    resultsVersion,
-    token,
-    total,
-  ]);
-
-  // Server-side fallback only when total > 200
-  useEffect(() => {
-    if (!token || !allJobsRun || allJobsRun.total <= CLIENT_FILTER_MAX_TOTAL) {
-      return;
-    }
-    const controller = new AbortController();
-    let active = true;
-    setLoading(true);
-    setError(null);
-    api.jobs
-      .list(
-        token,
         {
+          scope,
           page,
           limit: PAGE_LIMIT,
           q: urlQuery.trim() || undefined,
-          min_score: scoreFromFilter(scoreFilter),
+          min_score:
+            scope === "matches" ? scoreFromFilter(scoreFilter) : undefined,
           source: source || undefined,
+          location: locationFilter || undefined,
+          tiers: tiers || undefined,
+          date_range: dateRange !== "any" ? dateRange : undefined,
           sort,
         },
         { signal: controller.signal },
       )
       .then((response) => {
         if (!active) return;
+
+        const nextMatchesTotal =
+          response.matches_total ??
+          (scope === "matches" && isUnfilteredPage1 ? response.total : null);
+        const nextCatalogTotal =
+          response.catalog_total ??
+          (scope === "catalog" && isUnfilteredPage1 ? response.total : null);
+
+        if (nextMatchesTotal != null) {
+          setMatchesTotal(nextMatchesTotal);
+          if (nextMatchesTotal > 0) {
+            setColdStartBanner(false);
+          }
+        }
+        if (nextCatalogTotal != null) {
+          setCatalogTotal(nextCatalogTotal);
+        }
+
+        // UX2 Cold-start auto-fallback (0 clicks to value):
+        // When user lands on /jobs without an explicit ?scope=matches pin and has
+        // 0 ranked matches while the catalog has active jobs, switch to catalog
+        // sorted by top_companies with a dismissible banner to run their first scan.
+        if (
+          scope === "matches" &&
+          !isScopeExplicit &&
+          !autoFallbackDoneRef.current &&
+          (nextMatchesTotal ?? response.total) === 0 &&
+          (nextCatalogTotal ?? 0) > 0
+        ) {
+          autoFallbackDoneRef.current = true;
+          setColdStartBanner(true);
+          updateParams(
+            {
+              scope: "catalog",
+              sort: sortParam ?? "top_companies",
+              min_score: undefined,
+            },
+            false,
+            "replace",
+          );
+          return;
+        }
+
+        if (isUnfilteredPage1) {
+          jobsPageCache.set(cacheKey, response);
+        }
         setJobs(response.jobs);
         setTotal(response.total);
-        if (response.source_counts) {
-          setSourceCounts((current) => ({
-            ...current,
-            ...response.source_counts,
-          }));
+        if (response.completed_at !== undefined) {
+          setLastCompletedAt(response.completed_at ?? null);
         }
+        setCatalogFilteredTotal(response.catalog_filtered_total ?? null);
+
+        const scopeChanged = facetsScopeRef.current !== scope;
+        if (response.tier_counts) {
+          setTierCounts(response.tier_counts);
+        } else if (scopeChanged) {
+          setTierCounts(computeTierCounts(response.jobs));
+        }
+        if (response.source_counts) {
+          setSourceCounts((current) =>
+            !source || scopeChanged
+              ? response.source_counts!
+              : { ...current, ...response.source_counts },
+          );
+        } else if (scopeChanged) {
+          setSourceCounts(computeSourceCounts(response.jobs));
+        }
+        facetsScopeRef.current = scope;
+        setFacetsScope(scope);
+        setLoading(false);
       })
       .catch((err) => {
         if (!active || controller.signal.aborted) return;
         if (err instanceof DOMException && err.name === "AbortError") return;
-        setError(friendlyError(err, "Couldn't load your matches"));
-      })
-      .finally(() => {
-        if (active && !controller.signal.aborted) setLoading(false);
+        setError(
+          friendlyError(
+            err,
+            scope === "catalog"
+              ? "Couldn't load the jobs catalog"
+              : "Couldn't load your matches",
+          ),
+        );
+        setLoading(false);
       });
+
     return () => {
       active = false;
       controller.abort();
     };
-  }, [allJobsRun, page, scoreFilter, sort, source, token, urlQuery]);
+  }, [
+    dateRange,
+    isScopeExplicit,
+    locationFilter,
+    page,
+    reloadNonce,
+    scope,
+    scoreFilter,
+    sort,
+    sortParam,
+    source,
+    tiers,
+    token,
+    updateParams,
+    urlQuery,
+  ]);
+
+  // Auto-load when matches were empty and a new run completes; otherwise keep list stable behind update pill.
+  useEffect(() => {
+    if (resultsVersion === previousResultsVersionRef.current) return;
+    previousResultsVersionRef.current = resultsVersion;
+    if (!loading && (matchesTotal ?? 0) === 0) {
+      jobsPageCache.clear();
+      setColdStartBanner(false);
+      setReloadNonce((n) => n + 1);
+      acknowledgeResultsUpdate();
+    }
+  }, [acknowledgeResultsUpdate, loading, matchesTotal, resultsVersion]);
 
   // Focus & scroll to results heading after pagination changes
   useEffect(() => {
@@ -427,12 +691,10 @@ function JobsPageContent() {
   }, [loading, page]);
 
   const applyPendingUpdate = useCallback(() => {
-    if (token) {
-      jobsRunCache.delete(`${token}:latest`);
-    }
+    jobsPageCache.clear();
     setReloadNonce((n) => n + 1);
     acknowledgeResultsUpdate();
-  }, [acknowledgeResultsUpdate, token]);
+  }, [acknowledgeResultsUpdate]);
 
   const fetchDetail = useCallback(
     async (jobId: string, force = false) => {
@@ -485,100 +747,66 @@ function JobsPageContent() {
     [token],
   );
 
-  const sourceOptions = useMemo(
-    () => Object.entries(sourceCounts).sort(([a], [b]) => a.localeCompare(b)),
-    [sourceCounts],
+  const activeSourceCounts = useMemo(
+    () => (facetsScope === scope ? sourceCounts : {}),
+    [facetsScope, scope, sourceCounts],
+  );
+  const activeTierCounts = useMemo(
+    () => (facetsScope === scope ? tierCounts : {}),
+    [facetsScope, scope, tierCounts],
+  );
+  const hasTierCounts = Object.keys(activeTierCounts).length > 0;
+
+  const sourceOptions = useMemo(() => {
+    const entries = Object.entries(activeSourceCounts).sort(
+      ([aName, aCount], [bName, bCount]) =>
+        bCount - aCount || aName.localeCompare(bName),
+    );
+    if (
+      source &&
+      !entries.some(([name]) => name.toLowerCase() === source.toLowerCase())
+    ) {
+      entries.unshift([source, 0]);
+    }
+    return entries;
+  }, [activeSourceCounts, source]);
+
+  const locationQuickChips = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: string[] = [];
+    for (const loc of [...preferredLocations, ...DEFAULT_LOCATION_CHIPS]) {
+      const key = loc.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(loc);
+      if (merged.length >= 4) break;
+    }
+    return merged;
+  }, [preferredLocations]);
+
+  const activeScopeTotal =
+    scope === "catalog"
+      ? (catalogTotal ?? total)
+      : (matchesTotal ?? total);
+  const hiddenCount = useMemo(
+    () => jobs.filter((item) => item.feedback?.value === "not_relevant").length,
+    [jobs],
   );
 
-  const catalogCount = allJobsRun?.total ?? total;
-  const hiddenCount = useMemo(() => {
-    const sourceList = isClientFiltered && allJobsRun ? allJobsRun.jobs : jobs;
-    return sourceList.filter((item) => item.feedback?.value === "not_relevant")
-      .length;
-  }, [allJobsRun, isClientFiltered, jobs]);
-
-  // Client-side filtering (0ms instant for ≤200 runs) with explicit breakdown for empty states
-  const clientFilterResult = useMemo(() => {
-    if (!isClientFiltered || !allJobsRun) return null;
-    const minScore = scoreFromFilter(scoreFilter);
-    const qLower = query.trim().toLowerCase();
-    const sourceLower = source.trim().toLowerCase();
-
-    const matchingFilters = allJobsRun.jobs.filter((job) => {
-      if (minScore !== undefined && (job.final_score ?? 0) < minScore) {
-        return false;
-      }
-      if (sourceLower && (job.site ?? "").toLowerCase() !== sourceLower) {
-        return false;
-      }
-      if (qLower) {
-        const hay =
-          `${job.title ?? ""} ${job.company ?? ""} ${job.location ?? ""}`.toLowerCase();
-        if (!hay.includes(qLower)) return false;
-      }
-      return true;
-    });
-
-    const hiddenMatching = matchingFilters.filter(
-      (job) => job.feedback?.value === "not_relevant",
-    );
-    const visibleFiltered = showHidden
-      ? hiddenMatching
-      : matchingFilters.filter((job) => job.feedback?.value !== "not_relevant");
-
-    const sorted = [...visibleFiltered].sort((a, b) => {
-      if (sort === "newest") {
-        const da = a.date_posted ?? "";
-        const db = b.date_posted ?? "";
-        if (da !== db) return db.localeCompare(da);
-        return (b.final_score ?? 0) - (a.final_score ?? 0);
-      }
-      if (sort === "company") {
-        const ca = (a.company ?? "").trim().toLowerCase();
-        const cb = (b.company ?? "").trim().toLowerCase();
-        if (!ca && cb) return 1;
-        if (ca && !cb) return -1;
-        if (ca !== cb) return ca.localeCompare(cb);
-        return (b.final_score ?? 0) - (a.final_score ?? 0);
-      }
-      const diff = (b.final_score ?? 0) - (a.final_score ?? 0);
-      if (diff !== 0) return diff;
-      return (b.date_posted ?? "").localeCompare(a.date_posted ?? "");
-    });
-
-    return {
-      sorted,
-      filteredBeforeHideCount: matchingFilters.length,
-      hiddenMatchingCount: hiddenMatching.length,
-    };
-  }, [
-    allJobsRun,
-    isClientFiltered,
-    query,
-    scoreFilter,
-    showHidden,
-    sort,
-    source,
-  ]);
-
-  const effectiveTotal = clientFilterResult
-    ? clientFilterResult.sorted.length
-    : showHidden
-      ? jobs.filter((job) => job.feedback?.value === "not_relevant").length
-      : Math.max(0, total - hiddenCount);
+  const effectiveTotal = showHidden
+    ? hiddenCount
+    : Math.max(0, total - hiddenCount);
 
   const totalPages = Math.max(1, Math.ceil(effectiveTotal / PAGE_LIMIT));
   const safePage = Math.min(page, totalPages);
 
-  const visibleJobs = useMemo(() => {
-    if (clientFilterResult) {
-      const start = (safePage - 1) * PAGE_LIMIT;
-      return clientFilterResult.sorted.slice(start, start + PAGE_LIMIT);
-    }
-    return showHidden
-      ? jobs.filter((job) => job.feedback?.value === "not_relevant")
-      : jobs.filter((job) => job.feedback?.value !== "not_relevant");
-  }, [clientFilterResult, jobs, safePage, showHidden]);
+  const visibleJobs = useMemo(
+    () =>
+      showHidden
+        ? jobs.filter((job) => job.feedback?.value === "not_relevant")
+        : jobs.filter((job) => job.feedback?.value !== "not_relevant"),
+    [jobs, showHidden],
+  );
 
   const selectedJob = useMemo(() => {
     if (visibleJobs.length === 0) return null;
@@ -684,43 +912,62 @@ function JobsPageContent() {
     [toast, token, tracked, trackingId, untrackJob],
   );
 
+  const exportCount = effectiveTotal;
+
   const exportJobs = useCallback(async () => {
-    if (!token || exporting || catalogCount === 0) return;
+    if (!token || exporting || exportCount === 0) return;
     setExporting(true);
     setError(null);
     try {
-      const { blob, filename } = await api.jobs.exportCsv(token);
+      const { blob, filename } = await api.jobs.exportCsv(token, {
+        scope,
+        q: urlQuery.trim() || undefined,
+        min_score:
+          scope === "matches" ? scoreFromFilter(scoreFilter) : undefined,
+        source: source || undefined,
+        location: locationFilter || undefined,
+        tiers: tiers || undefined,
+        date_range: dateRange !== "any" ? dateRange : undefined,
+        sort,
+      });
       await saveDownload(blob, filename);
       toast({
         title: "CSV exported",
-        description: `Downloaded all ${catalogCount} ranked roles.`,
+        description: `Downloaded ${exportCount.toLocaleString()} ${
+          scope === "catalog" ? "catalog" : "ranked"
+        } ${exportCount === 1 ? "role" : "roles"}.`,
         tone: "success",
       });
     } catch (err) {
-      setError(friendlyError(err, "Couldn't export your matches"));
+      setError(friendlyError(err, "Couldn't export roles"));
     } finally {
       setExporting(false);
     }
-  }, [catalogCount, exporting, toast, token]);
+  }, [
+    dateRange,
+    exportCount,
+    exporting,
+    locationFilter,
+    scope,
+    scoreFilter,
+    sort,
+    source,
+    tiers,
+    toast,
+    token,
+    urlQuery,
+  ]);
 
   const updateJobFeedbackInState = useCallback(
     (jobId: string, nextFeedback: Job["feedback"]) => {
-      const patch = (items: Job[]) =>
+      setJobs((items) =>
         items.map((item) =>
           item.id === jobId ? { ...item, feedback: nextFeedback } : item,
-        );
-      setJobs(patch);
-      setAllJobsRun((current) => {
-        if (!current) return current;
-        const updated = { ...current, jobs: patch(current.jobs) };
-        jobsRunCache.set(`${token}:latest`, updated);
-        if (updated.run_id) {
-          jobsRunCache.set(`${token}:${updated.run_id}`, updated);
-        }
-        return updated;
-      });
+        ),
+      );
+      jobsPageCache.clear();
     },
-    [token],
+    [],
   );
 
   const restoreJobFeedback = useCallback(
@@ -843,16 +1090,52 @@ function JobsPageContent() {
     }
   }, []);
 
+  const handleScopeChange = useCallback(
+    (nextScope: JobsScope) => {
+      if (nextScope === scope) return;
+      setShowHidden(false);
+      setSelectedJobId(null);
+      if (nextScope === "matches") {
+        setColdStartBanner(false);
+      }
+      // Preserve explicit user sort across scope switches; keep ?scope=matches
+      // explicit when matchesTotal === 0 so cold-start auto-fallback doesn't override.
+      const nextScopeParam =
+        nextScope === "matches"
+          ? (matchesTotal ?? 0) === 0
+            ? "matches"
+            : undefined
+          : "catalog";
+      updateParams(
+        {
+          scope: nextScopeParam,
+          min_score:
+            nextScope === "catalog"
+              ? undefined
+              : scoreFromFilter(scoreFilter),
+          page: undefined,
+        },
+        true,
+        "push",
+      );
+    },
+    [matchesTotal, scope, scoreFilter, updateParams],
+  );
+
   const clearAllFilters = useCallback(() => {
     setQuery("");
+    setLocationInput("");
     setShowHidden(false);
     const next = new URLSearchParams(searchParams.toString());
     next.delete("q");
     next.delete("min_score");
+    next.delete("tiers");
+    next.delete("date_range");
     next.delete("source");
+    next.delete("location");
     next.delete("page");
     const nextQuery = next.toString();
-    router.replace(nextQuery ? `${pathname}?${nextQuery}` : pathname, {
+    router.push(nextQuery ? `${pathname}?${nextQuery}` : pathname, {
       scroll: false,
     });
   }, [pathname, router, searchParams]);
@@ -863,6 +1146,7 @@ function JobsPageContent() {
       updateParams(
         { page: targetPage <= 1 ? undefined : targetPage },
         false,
+        "push",
       );
     },
     [updateParams],
@@ -935,6 +1219,16 @@ function JobsPageContent() {
         event.preventDefault();
         const safeUrl = getSafeExternalUrl(selectedJob.job_url);
         if (safeUrl) {
+          if (token) {
+            void api.extension
+              .setActiveJob(token, {
+                job_id: selectedJob.id,
+                title: selectedJob.title,
+                company: selectedJob.company,
+                job_url: safeUrl,
+              })
+              .catch(() => {});
+          }
           void openExternalUrl(safeUrl);
         }
         return;
@@ -960,21 +1254,38 @@ function JobsPageContent() {
     shortcutsOpen,
     submitFeedback,
     toggleTrackJob,
+    token,
     visibleJobs,
   ]);
 
-  const hasActiveFilters = Boolean(
-    query.trim() || scoreFilter !== "all" || source,
+  const hasCrossScopeFilters = Boolean(
+    urlQuery.trim() || tiers || dateRange !== "any" || source || locationFilter,
   );
-  const filteredBeforeHideCount = clientFilterResult
-    ? clientFilterResult.filteredBeforeHideCount
-    : jobs.length;
-  const hiddenMatchingCount = clientFilterResult
-    ? clientFilterResult.hiddenMatchingCount
-    : jobs.filter((job) => job.feedback?.value === "not_relevant").length;
+  const hasActiveFilters = Boolean(
+    query.trim() ||
+      scoreFilter !== "all" ||
+      tiers ||
+      dateRange !== "any" ||
+      source ||
+      locationFilter,
+  );
+  const activeSecondaryFilterCount =
+    (scoreFilter !== "all" ? 1 : 0) +
+    (tiers ? 1 : 0) +
+    (dateRange !== "any" ? 1 : 0) +
+    (source ? 1 : 0) +
+    (locationFilter ? 1 : 0);
+  const extraCatalogMatches =
+    scope === "matches" &&
+    hasCrossScopeFilters &&
+    catalogFilteredTotal != null &&
+    catalogFilteredTotal > total
+      ? catalogFilteredTotal - total
+      : 0;
+  const filteredBeforeHideCount = jobs.length;
+  const hiddenMatchingCount = hiddenCount;
 
-  const freshnessTimestamp =
-    allJobsRun?.completed_at ?? latestRun?.finished_at ?? null;
+  const freshnessTimestamp = lastCompletedAt ?? latestRun?.finished_at ?? null;
   const freshness = formatRelativeTime(freshnessTimestamp);
 
   const rangeStart =
@@ -982,10 +1293,18 @@ function JobsPageContent() {
   const rangeEnd = Math.min(effectiveTotal, safePage * PAGE_LIMIT);
 
   const statusAnnouncement = loading
-    ? "Loading matches"
-    : `${effectiveTotal} ${effectiveTotal === 1 ? "match" : "matches"}${
-        showHidden ? " hidden by feedback" : ""
-      }`;
+    ? scope === "catalog"
+      ? "Loading jobs catalog"
+      : "Loading matches"
+    : `${effectiveTotal} ${
+        scope === "catalog"
+          ? effectiveTotal === 1
+            ? "catalog role"
+            : "catalog roles"
+          : effectiveTotal === 1
+            ? "match"
+            : "matches"
+      }${showHidden ? " hidden by feedback" : ""}`;
 
   const showPreliminaryBanner =
     isRunActive &&
@@ -997,10 +1316,10 @@ function JobsPageContent() {
       <header className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">
           <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">
-            Matches
+            {scope === "catalog" ? "Jobs Catalog" : "Matches"}
           </h1>
           <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
-            {freshness ? (
+            {scope === "matches" && freshness ? (
               <>
                 <span>
                   Ranked{" "}
@@ -1017,17 +1336,21 @@ function JobsPageContent() {
             ) : null}
             <span>
               <span className="font-medium tabular-nums text-foreground">
-                {effectiveTotal}
+                {effectiveTotal.toLocaleString()}
               </span>{" "}
               {showHidden
                 ? effectiveTotal === 1
                   ? "hidden role"
                   : "hidden roles"
-                : effectiveTotal === 1
-                  ? "role"
-                  : "roles"}
+                : scope === "catalog"
+                  ? effectiveTotal === 1
+                    ? "catalog role"
+                    : "catalog roles"
+                  : effectiveTotal === 1
+                    ? "role"
+                    : "roles"}
               {sourceOptions.length > 1
-                ? ` from ${sourceOptions.length} sources`
+                ? ` across ${sourceOptions.length} sources`
                 : ""}
             </span>
           </p>
@@ -1068,18 +1391,20 @@ function JobsPageContent() {
             size="sm"
             className="h-9 rounded-xl"
             onClick={() => void exportJobs()}
-            disabled={!token || catalogCount === 0 || exporting}
+            disabled={!token || exportCount === 0 || exporting}
             aria-label={
-              catalogCount > 0
-                ? `Export all ${catalogCount} ranked matches as CSV`
-                : "Export matches as CSV"
+              exportCount > 0
+                ? `Export ${exportCount.toLocaleString()} ${
+                    scope === "catalog" ? "catalog" : "ranked"
+                  } roles as CSV`
+                : "Export roles as CSV"
             }
           >
             <Download className="size-3.5" aria-hidden="true" />
             {exporting
               ? "Exporting…"
-              : catalogCount > 0
-                ? `Export all (${catalogCount})`
+              : exportCount > 0
+                ? `Export (${exportCount.toLocaleString()})`
                 : "Export CSV"}
           </Button>
 
@@ -1096,6 +1421,126 @@ function JobsPageContent() {
           </Button>
         </div>
       </header>
+
+      {/* Scope switcher: Ranked Matches vs All Jobs Catalog */}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="Job search scope"
+          className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-border/80 bg-muted/60 p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === "matches"}
+            onClick={() => handleScopeChange("matches")}
+            className={cn(
+              "inline-flex min-h-9 items-center gap-2 rounded-xl px-3.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background sm:text-sm",
+              scope === "matches"
+                ? "bg-card text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>Ranked Matches</span>
+            {matchesTotal !== null && (
+              <span
+                className={cn(
+                  "rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums",
+                  scope === "matches"
+                    ? "bg-primary/10 text-primary dark:bg-indigo-500/20 dark:text-indigo-200"
+                    : "bg-muted text-muted-foreground",
+                )}
+              >
+                {matchesTotal.toLocaleString()}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === "catalog"}
+            onClick={() => handleScopeChange("catalog")}
+            className={cn(
+              "inline-flex min-h-9 items-center gap-2 rounded-xl px-3.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background sm:text-sm",
+              scope === "catalog"
+                ? "bg-card text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <Globe className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>All Jobs Catalog</span>
+            {catalogTotal !== null && (
+              <span
+                className={cn(
+                  "rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums",
+                  scope === "catalog"
+                    ? "bg-primary/10 text-primary dark:bg-indigo-500/20 dark:text-indigo-200"
+                    : "bg-muted text-muted-foreground",
+                )}
+              >
+                {catalogTotal.toLocaleString()}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {scope === "catalog" && (
+          <p className="text-xs text-muted-foreground">
+            Searching all active listings across ingested boards &amp; sources
+          </p>
+        )}
+      </div>
+
+      {/* UX2 Cold-start auto-fallback callout banner */}
+      {coldStartBanner &&
+        scope === "catalog" &&
+        (matchesTotal ?? 0) === 0 &&
+        !isRunActive && (
+          <div
+            role="status"
+            className="mt-4 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-primary/25 bg-primary/5 px-4 py-2.5 text-xs sm:text-sm"
+          >
+            <div className="flex min-w-0 items-center gap-2 text-foreground">
+              <Sparkles
+                className="size-4 shrink-0 text-primary"
+                aria-hidden="true"
+              />
+              <span>
+                Showing{" "}
+                <span className="font-semibold tabular-nums">
+                  {(catalogTotal ?? total).toLocaleString()}
+                </span>{" "}
+                active catalog roles sorted by top companies. Run a personalized
+                scan to unlock <span className="font-medium">% match</span>{" "}
+                scores.
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                className="h-8 rounded-xl px-3 text-xs"
+                disabled={triggering || !token}
+                onClick={() => void triggerRun()}
+              >
+                <RefreshCw
+                  className={cn("size-3.5", triggering && "animate-spin")}
+                  aria-hidden="true"
+                />
+                {triggering ? "Starting…" : "Run match scan"}
+              </Button>
+              <button
+                type="button"
+                aria-label="Dismiss catalog notice"
+                onClick={() => setColdStartBanner(false)}
+                className="inline-flex size-8 items-center justify-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <X className="size-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* Live RunState status & non-disruptive re-rank update pill (P1-7) */}
       {(isRunActive || pendingResultsUpdate) && (
@@ -1146,74 +1591,159 @@ function JobsPageContent() {
         </div>
       )}
 
-      {/* Sticky filter toolbar + removable active-filter chips (P0-3, P1-12, P1-13) */}
+      {/* Sticky filter toolbar + mobile collapsible disclosure + tier/location chips */}
       <section
-        aria-label="Filter and sort matches"
-        className="surface-panel sticky top-16 z-20 mt-4 p-3 lg:top-0"
+        aria-label={
+          scope === "catalog"
+            ? "Filter and sort catalog jobs"
+            : "Filter and sort matches"
+        }
+        className="surface-panel sticky top-16 z-20 mt-4 p-2.5 sm:p-3 lg:top-0"
       >
-        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
-          <label className="relative min-w-0 flex-1">
-            <Search
-              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
-              aria-hidden="true"
-            />
-            <span className="sr-only">Search all matches</span>
-            <Input
-              ref={searchInputRef}
-              type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search roles, companies, or locations (/)"
-              className="h-9 rounded-xl border-border/70 bg-muted/50 pl-9 shadow-none focus-visible:bg-card"
-            />
-          </label>
+        <div className="flex flex-col gap-2 lg:flex-row lg:items-center">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <label className="relative min-w-0 flex-1">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <span className="sr-only">
+                {scope === "catalog"
+                  ? "Search all catalog jobs"
+                  : "Search all matches"}
+              </span>
+              <Input
+                ref={searchInputRef}
+                type="search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder={
+                  scope === "catalog"
+                    ? "Search catalog titles, companies, locations, or descriptions (/)"
+                    : "Search roles, companies, locations, or descriptions (/)"
+                }
+                className="h-9 rounded-xl border-border/70 bg-muted/50 pl-9 shadow-none focus-visible:bg-card"
+              />
+            </label>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div
-              role="group"
-              aria-label="Match quality filter"
-              className="flex items-center gap-1 rounded-xl border border-border/70 bg-muted/60 p-1"
+            {/* Mobile filter toggle keeps sticky bar compact on <640px */}
+            <Button
+              type="button"
+              variant={
+                mobileFiltersOpen || activeSecondaryFilterCount > 0
+                  ? "secondary"
+                  : "outline"
+              }
+              size="sm"
+              aria-expanded={mobileFiltersOpen}
+              onClick={() => setMobileFiltersOpen((open) => !open)}
+              className="h-9 shrink-0 rounded-xl px-2.5 text-xs sm:hidden"
             >
-              {(
-                [
-                  ["all", "All"],
-                  ["excellent", `${SCORE_BANDS.EXCELLENT_MIN}%+`],
-                  ["strong", `${SCORE_BANDS.STRONG_MIN}%+`],
-                ] as const
-              ).map(([value, label]) => (
-                <button
-                  key={value}
-                  type="button"
-                  onClick={() =>
-                    updateParams({ min_score: scoreFromFilter(value) })
-                  }
-                  aria-pressed={scoreFilter === value}
-                  className={cn(
-                    "min-h-8 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
-                    scoreFilter === value
-                      ? "bg-card text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+              <Filter className="size-3.5" aria-hidden="true" />
+              <span>Filters</span>
+              {activeSecondaryFilterCount > 0 && (
+                <span className="rounded-full bg-primary/15 px-1.5 py-0.25 text-[11px] font-semibold tabular-nums text-primary">
+                  {activeSecondaryFilterCount}
+                </span>
+              )}
+            </Button>
+          </div>
 
-            {sourceOptions.length > 1 && (
+          <div
+            className={cn(
+              "flex-wrap items-center gap-2",
+              mobileFiltersOpen ? "flex" : "hidden sm:flex",
+            )}
+          >
+            {scope === "matches" && (
+              <div
+                role="group"
+                aria-label="Match quality filter"
+                className="flex items-center gap-1 rounded-xl border border-border/70 bg-muted/60 p-1"
+              >
+                {(
+                  [
+                    ["all", "All"],
+                    ["excellent", `${SCORE_BANDS.EXCELLENT_MIN}%+`],
+                    ["strong", `${SCORE_BANDS.STRONG_MIN}%+`],
+                  ] as const
+                ).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() =>
+                      updateParams({ min_score: scoreFromFilter(value) })
+                    }
+                    aria-pressed={scoreFilter === value}
+                    className={cn(
+                      "min-h-8 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+                      scoreFilter === value
+                        ? "bg-card text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <label className="relative flex h-9 items-center">
+              <MapPin
+                className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <span className="sr-only">Filter by location</span>
+              <Input
+                type="search"
+                value={locationInput}
+                onChange={(event) => setLocationInput(event.target.value)}
+                placeholder="Location"
+                aria-label="Location filter"
+                className="h-9 w-32 rounded-xl border-border bg-card pl-8 pr-2.5 text-xs shadow-none sm:w-36"
+              />
+            </label>
+
+            <label className="flex h-9 items-center gap-1.5 rounded-xl border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-background">
+              <Clock3 className="size-3.5 shrink-0" aria-hidden="true" />
+              <span className="sr-only">Posted within</span>
+              <select
+                value={dateRange}
+                onChange={(event) =>
+                  updateParams({
+                    date_range:
+                      event.target.value === "any"
+                        ? undefined
+                        : event.target.value,
+                  })
+                }
+                aria-label="Recency filter"
+                className="h-full bg-transparent py-1.5 leading-normal text-foreground outline-transparent"
+              >
+                {DATE_RANGE_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {(sourceOptions.length > 0 || Boolean(source)) && (
               <label className="flex h-9 items-center gap-1.5 rounded-xl border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-background">
                 <span className="sr-only">Source</span>
                 <select
                   value={source}
                   onChange={(event) =>
-                    updateParams({ source: event.target.value })
+                    updateParams({ source: event.target.value || undefined })
                   }
-                  className="h-full max-w-36 bg-transparent py-0 leading-none text-foreground outline-transparent"
+                  aria-label="Job source filter"
+                  className="h-full max-w-44 bg-transparent py-1.5 leading-normal text-foreground outline-transparent"
                 >
                   <option value="">All sources</option>
                   {sourceOptions.map(([name, count]) => (
                     <option key={name} value={name}>
-                      {name} ({count})
+                      {formatSourceLabel(name)}
+                      {count > 0 ? ` (${count.toLocaleString()})` : ""}
                     </option>
                   ))}
                 </select>
@@ -1230,17 +1760,16 @@ function JobsPageContent() {
                 value={sort}
                 onChange={(event) =>
                   updateParams({
-                    sort:
-                      event.target.value === "match"
-                        ? undefined
-                        : event.target.value,
+                    sort: event.target.value,
                   })
                 }
-                className="h-full bg-transparent py-0 leading-none text-foreground outline-transparent"
+                aria-label="Sort jobs"
+                className="h-full bg-transparent py-1.5 leading-normal text-foreground outline-transparent"
               >
                 <option value="match">Best match</option>
+                <option value="top_companies">Top companies</option>
                 <option value="newest">Newest</option>
-                <option value="company">Company</option>
+                <option value="company">Company (A–Z)</option>
               </select>
             </label>
 
@@ -1257,6 +1786,100 @@ function JobsPageContent() {
                 Hidden ({hiddenCount})
               </Button>
             )}
+          </div>
+        </div>
+
+        {/* Company tier chips + quick location chips (collapsible on mobile) */}
+        <div
+          className={cn(
+            "mt-2.5 flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5",
+            mobileFiltersOpen ? "flex" : "hidden sm:flex",
+          )}
+        >
+          <div
+            role="group"
+            aria-label="Company tier filter"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground">
+              <Building2 className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>Tier:</span>
+            </span>
+            {TIER_FILTER_OPTIONS.map((option) => {
+              const isSelected = tiers === option.value;
+              const count =
+                option.keys.length === 0
+                  ? null
+                  : hasTierCounts
+                    ? option.keys.reduce(
+                        (sum, key) => sum + (activeTierCounts[key] ?? 0),
+                        0,
+                      )
+                    : null;
+              return (
+                <button
+                  key={option.value || "all"}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() =>
+                    updateParams({
+                      tiers:
+                        isSelected && option.value !== ""
+                          ? undefined
+                          : option.value || undefined,
+                    })
+                  }
+                  className={cn(
+                    "inline-flex min-h-7 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+                    isSelected
+                      ? "border-primary/40 bg-primary/10 text-primary dark:border-indigo-400/40 dark:bg-indigo-500/20 dark:text-indigo-200"
+                      : "border-border/80 bg-card text-muted-foreground hover:border-primary/25 hover:text-foreground",
+                  )}
+                >
+                  <span>{option.label}</span>
+                  {count !== null && (
+                    <span className="tabular-nums opacity-75">
+                      {count.toLocaleString()}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div
+            role="group"
+            aria-label="Quick location filters"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground">
+              <MapPin className="size-3 shrink-0" aria-hidden="true" />
+              <span className="sr-only sm:not-sr-only">Location:</span>
+            </span>
+            {locationQuickChips.map((chip) => {
+              const isSelected =
+                locationFilter.toLowerCase() === chip.toLowerCase();
+              return (
+                <button
+                  key={chip}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => {
+                    const nextVal = isSelected ? "" : chip;
+                    setLocationInput(nextVal);
+                    updateParams({ location: nextVal || undefined });
+                  }}
+                  className={cn(
+                    "inline-flex min-h-7 items-center rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+                    isSelected
+                      ? "border-primary/40 bg-primary/10 text-primary dark:border-indigo-400/40 dark:bg-indigo-500/20 dark:text-indigo-200"
+                      : "border-border/80 bg-card text-muted-foreground hover:border-primary/25 hover:text-foreground",
+                  )}
+                >
+                  {chip}
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -1278,13 +1901,55 @@ function JobsPageContent() {
                 </button>
               </span>
             )}
-            {source && (
+            {tiers && (
               <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 py-0.5 pl-2.5 pr-1 text-xs font-medium text-foreground">
-                Source: {source}
+                {tierFilterLabel(tiers)}
                 <button
                   type="button"
-                  aria-label={`Remove ${source} source filter`}
+                  aria-label="Remove company tier filter"
+                  onClick={() => updateParams({ tiers: undefined })}
+                  className="inline-flex size-6 items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <X className="size-3" aria-hidden="true" />
+                </button>
+              </span>
+            )}
+            {dateRange !== "any" && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 py-0.5 pl-2.5 pr-1 text-xs font-medium text-foreground">
+                Posted: {dateRangeLabel(dateRange)}
+                <button
+                  type="button"
+                  aria-label="Remove recency filter"
+                  onClick={() => updateParams({ date_range: undefined })}
+                  className="inline-flex size-6 items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <X className="size-3" aria-hidden="true" />
+                </button>
+              </span>
+            )}
+            {source && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 py-0.5 pl-2.5 pr-1 text-xs font-medium text-foreground">
+                Source: {formatSourceLabel(source)}
+                <button
+                  type="button"
+                  aria-label={`Remove ${formatSourceLabel(source)} source filter`}
                   onClick={() => updateParams({ source: undefined })}
+                  className="inline-flex size-6 items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <X className="size-3" aria-hidden="true" />
+                </button>
+              </span>
+            )}
+            {locationFilter && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 py-0.5 pl-2.5 pr-1 text-xs font-medium text-foreground">
+                Location: {locationFilter}
+                <button
+                  type="button"
+                  aria-label="Remove location filter"
+                  onClick={() => {
+                    setLocationInput("");
+                    updateParams({ location: undefined });
+                  }}
                   className="inline-flex size-6 items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <X className="size-3" aria-hidden="true" />
@@ -1332,6 +1997,41 @@ function JobsPageContent() {
           </div>
         )}
       </section>
+
+      {/* UX2 Inline Cross-Scope Expansion Bar */}
+      {!loading && extraCatalogMatches > 0 && (
+        <div
+          role="status"
+          className="mt-4 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-primary/25 bg-primary/5 px-4 py-2.5 text-xs sm:text-sm"
+        >
+          <div className="flex min-w-0 items-center gap-2 text-foreground">
+            <Globe
+              className="size-4 shrink-0 text-primary"
+              aria-hidden="true"
+            />
+            <span>
+              Showing{" "}
+              <span className="font-semibold tabular-nums">
+                {total.toLocaleString()}
+              </span>{" "}
+              ranked {total === 1 ? "match" : "matches"} ·{" "}
+              <span className="font-semibold tabular-nums text-primary">
+                {extraCatalogMatches.toLocaleString()} more
+              </span>{" "}
+              in All Jobs Catalog
+            </span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            className="h-8 rounded-xl px-3 text-xs font-semibold"
+            onClick={() => handleScopeChange("catalog")}
+          >
+            Expand to All Jobs
+            <ArrowRight className="size-3.5" aria-hidden="true" />
+          </Button>
+        </div>
+      )}
 
       {error && (
         <ErrorBanner
@@ -1411,32 +2111,49 @@ function JobsPageContent() {
                   <Search className="size-5" aria-hidden="true" />
                 </span>
 
-                {catalogCount === 0 ? (
+                {activeScopeTotal === 0 && !hasActiveFilters ? (
                   <>
                     <h3 className="mt-4 text-base font-semibold text-foreground">
-                      No ranked roles yet
+                      {scope === "catalog"
+                        ? "No catalog roles yet"
+                        : "No ranked roles yet"}
                     </h3>
                     <p className="mx-auto mt-1 max-w-md text-sm text-muted-foreground">
-                      Run a search to discover and rank open roles matched to
-                      your resume and preferences.
+                      {scope === "catalog"
+                        ? "Run a search to ingest open listings from job boards and company ATS feeds."
+                        : "Run a search to discover and rank open roles matched to your resume and preferences."}
                     </p>
-                    <Button
-                      type="button"
-                      className="mt-5 rounded-xl"
-                      disabled={triggering || isRunActive || !token}
-                      onClick={() => void triggerRun()}
-                    >
-                      <RefreshCw
-                        className={cn(
-                          "size-4",
-                          (triggering || isRunActive) && "animate-spin",
-                        )}
-                        aria-hidden="true"
-                      />
-                      {triggering || isRunActive
-                        ? "Refreshing matches…"
-                        : "Refresh matches"}
-                    </Button>
+                    <div className="mt-5 flex flex-wrap justify-center gap-2">
+                      <Button
+                        type="button"
+                        className="rounded-xl"
+                        disabled={triggering || isRunActive || !token}
+                        onClick={() => void triggerRun()}
+                      >
+                        <RefreshCw
+                          className={cn(
+                            "size-4",
+                            (triggering || isRunActive) && "animate-spin",
+                          )}
+                          aria-hidden="true"
+                        />
+                        {triggering || isRunActive
+                          ? "Refreshing matches…"
+                          : "Refresh matches"}
+                      </Button>
+                      {scope === "matches" && (catalogTotal ?? 0) > 0 && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="rounded-xl"
+                          onClick={() => handleScopeChange("catalog")}
+                        >
+                          <Globe className="size-4" aria-hidden="true" />
+                          Browse All Jobs Catalog (
+                          {(catalogTotal ?? 0).toLocaleString()})
+                        </Button>
+                      )}
+                    </div>
                   </>
                 ) : !showHidden &&
                   hiddenMatchingCount > 0 &&
@@ -1484,14 +2201,28 @@ function JobsPageContent() {
                       {query.trim() ? ` for "${query.trim()}"` : ""} or resetting
                       the active filters.
                     </p>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      className="mt-5 rounded-xl"
-                      onClick={clearAllFilters}
-                    >
-                      Clear filters
-                    </Button>
+                    <div className="mt-5 flex flex-wrap justify-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="rounded-xl"
+                        onClick={clearAllFilters}
+                      >
+                        Clear filters
+                      </Button>
+                      {scope === "matches" &&
+                        (catalogTotal ?? 0) > (matchesTotal ?? 0) && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            className="rounded-xl"
+                            onClick={() => handleScopeChange("catalog")}
+                          >
+                            <Globe className="size-4" aria-hidden="true" />
+                            Search All Jobs Catalog
+                          </Button>
+                        )}
+                    </div>
                   </>
                 ) : (
                   <>
@@ -1522,14 +2253,15 @@ function JobsPageContent() {
               <p className="text-sm text-muted-foreground">
                 Showing{" "}
                 <span className="font-medium tabular-nums text-foreground">
-                  {rangeStart}–{rangeEnd}
+                  {rangeStart.toLocaleString()}–{rangeEnd.toLocaleString()}
                 </span>{" "}
                 of{" "}
                 <span className="font-medium tabular-nums text-foreground">
-                  {effectiveTotal}
+                  {effectiveTotal.toLocaleString()}
                 </span>{" "}
-                <span className="hidden sm:inline">
-                  · Page {safePage} of {totalPages}
+                <span className="tabular-nums">
+                  · Page {safePage.toLocaleString()} of{" "}
+                  {totalPages.toLocaleString()}
                 </span>
               </p>
               <div className="flex gap-2">

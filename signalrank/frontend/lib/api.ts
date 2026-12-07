@@ -13,6 +13,12 @@ import type {
   ProfileResponse,
   Run,
   DesktopStatus,
+  AutofillFacts,
+  QaEntry,
+  ActiveJobContext,
+  ExtensionBundle,
+  ExtensionStatus,
+  ExtensionPairCodeResponse,
 } from "@/types";
 
 function isDesktopApiMode() {
@@ -146,6 +152,26 @@ async function download(
   return { blob: await res.blob(), filename };
 }
 
+function buildJobsQuery(params: JobListParams & { run_id?: string } = {}) {
+  const query = new URLSearchParams();
+  if (params.scope) query.set("scope", params.scope);
+  if (params.q !== undefined && params.q !== "") query.set("q", params.q);
+  if (params.sort) query.set("sort", params.sort);
+  if (params.tiers) query.set("tiers", params.tiers);
+  if (params.source) query.set("source", params.source);
+  if (params.location) query.set("location", params.location);
+  if (params.date_range && params.date_range !== "any") {
+    query.set("date_range", params.date_range);
+  }
+  if (params.min_score !== undefined) {
+    query.set("min_score", String(params.min_score));
+  }
+  if (params.page !== undefined) query.set("page", String(params.page));
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  if (params.run_id) query.set("run_id", params.run_id);
+  return query.size ? `?${query.toString()}` : "";
+}
+
 const resumeEndpoints = {
   tailor: (
     token: string,
@@ -250,11 +276,7 @@ export const api = {
       params: JobListParams & { run_id?: string } = {},
       options: { signal?: AbortSignal } = {},
     ) => {
-      const query = new URLSearchParams();
-      Object.entries(params).forEach(([key, value]) => {
-        if (value !== undefined && value !== "") query.set(key, String(value));
-      });
-      const suffix = query.size ? `?${query.toString()}` : "";
+      const suffix = buildJobsQuery(params);
       return request<JobsResponse>(`/api/jobs${suffix}`, {
         token,
         signal: options.signal,
@@ -264,16 +286,10 @@ export const api = {
       request<JobDetail>(`/api/jobs/${id}`, { token, signal: options.signal }),
     exportCsv: (
       token: string,
-      params?: JobListParams,
+      params?: JobListParams & { run_id?: string },
       options: { signal?: AbortSignal } = {},
     ) => {
-      const query = new URLSearchParams();
-      if (params) {
-        Object.entries(params).forEach(([key, value]) => {
-          if (value !== undefined && value !== "") query.set(key, String(value));
-        });
-      }
-      const suffix = query.size ? `?${query.toString()}` : "";
+      const suffix = params ? buildJobsQuery(params) : "";
       return download(
         `/api/jobs/export.csv${suffix}`,
         token,
@@ -425,4 +441,67 @@ export const api = {
         timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       }),
   },
+
+  extension: {
+    status: (token: string) =>
+      request<ExtensionStatus>("/api/extension/status", { token }),
+    createToken: (token: string) =>
+      request<{ token: string; id: string }>("/api/extension/token", {
+        method: "POST",
+        token,
+      }),
+    revokeTokens: (token: string, tokenId?: string) =>
+      request<{ status: string }>(
+        tokenId
+          ? `/api/extension/token?token_id=${encodeURIComponent(tokenId)}`
+          : "/api/extension/token",
+        {
+          method: "DELETE",
+          token,
+        },
+      ),
+    createPairCode: (token: string) =>
+      request<ExtensionPairCodeResponse>("/api/extension/pair/code", {
+        method: "POST",
+        token,
+      }),
+    bundle: (token: string) =>
+      request<ExtensionBundle>("/api/extension/bundle", { token }),
+    updateFacts: (token: string, facts: AutofillFacts) =>
+      request<{ autofill_facts: AutofillFacts }>("/api/extension/facts", {
+        method: "PUT",
+        token,
+        body: JSON.stringify(facts),
+      }),
+    upsertQa: (
+      token: string,
+      data: { id?: string; question: string; answer: string; tags?: string[] },
+    ) =>
+      request<{ item: QaEntry; qa_bank: QaEntry[] }>("/api/extension/qa", {
+        method: "PUT",
+        token,
+        body: JSON.stringify(data),
+      }),
+    deleteQa: (token: string, id: string) =>
+      request<void>(`/api/extension/qa/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        token,
+      }),
+    setActiveJob: (
+      token: string,
+      data: {
+        job_id: string;
+        title?: string;
+        company?: string;
+        job_url?: string;
+      },
+    ) =>
+      request<{ active_job: ActiveJobContext }>("/api/extension/active-job", {
+        method: "POST",
+        token,
+        body: JSON.stringify(data),
+      }),
+  },
 };
+
+export const getJobs = api.jobs.list;
