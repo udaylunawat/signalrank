@@ -495,6 +495,32 @@ def _parse_education(edu_lines: list[str]) -> list[dict[str, str]]:
     return entries
 
 
+_TITLE_WORD_RE = re.compile(
+    r"\b(?:engineer|developer|manager|architect|automation|specialist|consultant|analyst|lead|director|sdet|tester|scientist)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_header_location(header_lines: list[str]) -> str:
+    """Pick the candidate's real address/location from header lines, skipping job titles."""
+    candidates: list[str] = []
+    for hl in header_lines[1:6]:
+        parts = [p.strip() for p in hl.split("|")] if "|" in hl else [hl.strip()]
+        for p in parts:
+            p = re.sub(r"^[\U0001F300-\U0001FAFF\s]+", "", p).strip()
+            if not p or "@" in p or re.search(r"\d{4,}", p):
+                continue
+            if re.search(r"https?://|linkedin\.com|github\.com|\.com\b", p, re.IGNORECASE):
+                continue
+            if _TITLE_WORD_RE.search(p):
+                continue
+            candidates.append(p)
+    for c in candidates:
+        if "," in c or _STANDALONE_LOC_RE.fullmatch(c):
+            return c
+    return ""
+
+
 def fallback_tailor_resume(
     resume_text: str,
     job_title: str,
@@ -509,16 +535,7 @@ def fallback_tailor_resume(
     email = email_match.group(0) if email_match else ""
     phone = phone_match.group(1).strip() if phone_match else ""
 
-    location = ""
-    for hl in header_lines[1:4]:
-        if "|" in hl:
-            for part in hl.split("|"):
-                p = part.strip()
-                if p and "@" not in p and not re.search(r"\d{4,}", p):
-                    location = p
-                    break
-            if location:
-                break
+    location = _extract_header_location(header_lines)
 
     jd_tokens = set(
         re.findall(r"[a-z0-9+#.]{2,}", f"{job_title} {job_description}".lower())

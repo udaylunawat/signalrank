@@ -15,6 +15,14 @@ import type {
   DesktopStatus,
 } from "@/types";
 
+function isDesktopApiMode() {
+  return (
+    process.env.SIGNALRANK_MODE === "desktop" ||
+    process.env.NEXT_PUBLIC_SIGNALRANK_MODE === "desktop" ||
+    (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window)
+  );
+}
+
 function baseUrl() {
   if (typeof window !== "undefined") return "/api/backend";
   const configured =
@@ -56,10 +64,12 @@ async function fetchWithTimeout(
   try {
     return await fetch(input, { ...init, signal });
   } catch (error) {
-    if (timeoutController.signal.aborted) {
+    if (timeoutController.signal.aborted && !init.signal?.aborted) {
       throw new ApiError(
         504,
-        "The local service took too long to respond. Try again.",
+        isDesktopApiMode()
+          ? "The local service took too long to respond. Try again."
+          : "SignalRank is taking too long to respond. Try again.",
       );
     }
     throw error;
@@ -81,7 +91,7 @@ async function errorDetail(res: Response) {
 
 async function request<T>(
   path: string,
-  options: RequestInit & { token?: string; timeoutMs?: number } = {}
+  options: RequestInit & { token?: string; timeoutMs?: number } = {},
 ): Promise<T> {
   const { token, timeoutMs, ...init } = options;
   const headers: Record<string, string> = {
@@ -112,12 +122,18 @@ async function request<T>(
   return res.json();
 }
 
-async function download(path: string, token: string, fallbackFilename: string) {
+async function download(
+  path: string,
+  token: string,
+  fallbackFilename: string,
+  options: { signal?: AbortSignal } = {},
+) {
   const res = await fetchWithTimeout(
     `${baseUrl()}${path}`,
     {
       headers: { Authorization: `Bearer ${token}` },
       cache: "no-store",
+      signal: options.signal,
     },
     LONG_REQUEST_TIMEOUT_MS,
   );
@@ -125,10 +141,53 @@ async function download(path: string, token: string, fallbackFilename: string) {
     throw new ApiError(res.status, await errorDetail(res));
   }
   const disposition = res.headers.get("Content-Disposition") ?? "";
-  const filename = disposition.match(/filename="?([^";]+)"?/i)?.[1]
-    ?? fallbackFilename;
+  const filename =
+    disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? fallbackFilename;
   return { blob: await res.blob(), filename };
 }
+
+const resumeEndpoints = {
+  tailor: (
+    token: string,
+    data: { job_id: string; template: string },
+    options: { signal?: AbortSignal } = {},
+  ) =>
+    request<{
+      status: "ok";
+      job_id: string;
+      template: string;
+      pdf_available: boolean;
+    }>("/api/resume/tailor", {
+      method: "POST",
+      token,
+      body: JSON.stringify(data),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      signal: options.signal,
+    }),
+  download: (
+    token: string,
+    jobId: string,
+    options: { signal?: AbortSignal } = {},
+  ) =>
+    download(
+      `/api/resume/tailor/${jobId}`,
+      token,
+      `tailored-resume-${jobId.slice(0, 8)}.pdf`,
+      options,
+    ),
+  email: (
+    token: string,
+    data: { job_id: string; recipient_name: string },
+    options: { signal?: AbortSignal } = {},
+  ) =>
+    request<{ subject: string; body: string }>("/api/resume/email", {
+      method: "POST",
+      token,
+      body: JSON.stringify(data),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      signal: options.signal,
+    }),
+};
 
 export const api = {
   desktop: {
@@ -196,12 +255,32 @@ export const api = {
         if (value !== undefined && value !== "") query.set(key, String(value));
       });
       const suffix = query.size ? `?${query.toString()}` : "";
-      return request<JobsResponse>(`/api/jobs${suffix}`, { token, signal: options.signal });
+      return request<JobsResponse>(`/api/jobs${suffix}`, {
+        token,
+        signal: options.signal,
+      });
     },
     get: (token: string, id: string, options: { signal?: AbortSignal } = {}) =>
       request<JobDetail>(`/api/jobs/${id}`, { token, signal: options.signal }),
-    exportCsv: (token: string) =>
-      download("/api/jobs/export.csv", token, "signalrank-jobs.csv"),
+    exportCsv: (
+      token: string,
+      params?: JobListParams,
+      options: { signal?: AbortSignal } = {},
+    ) => {
+      const query = new URLSearchParams();
+      if (params) {
+        Object.entries(params).forEach(([key, value]) => {
+          if (value !== undefined && value !== "") query.set(key, String(value));
+        });
+      }
+      const suffix = query.size ? `?${query.toString()}` : "";
+      return download(
+        `/api/jobs/export.csv${suffix}`,
+        token,
+        "signalrank-jobs.csv",
+        options,
+      );
+    },
     feedback: (
       token: string,
       id: string,
@@ -223,10 +302,13 @@ export const api = {
         method: "POST",
         token,
       }),
-    latest: (token: string) =>
-      request<Run>("/api/runs/latest", { token }),
-    status: (token: string, runId: string) =>
-      request<Run>(`/api/runs/${runId}/status`, { token }),
+    latest: (token: string, options: { signal?: AbortSignal } = {}) =>
+      request<Run>("/api/runs/latest", { token, signal: options.signal }),
+    status: (
+      token: string,
+      runId: string,
+      options: { signal?: AbortSignal } = {},
+    ) => request<Run>(`/api/runs/${runId}/status`, { token, signal: options.signal }),
     subscribeEvents: async (
       token: string,
       runId: string,
@@ -313,36 +395,8 @@ export const api = {
       }),
   },
 
-  resume: {
-    tailor: (token: string, data: { job_id: string; template: string }) =>
-      request<{
-        status: "ok";
-        job_id: string;
-        template: string;
-        pdf_available: boolean;
-      }>("/api/resume/tailor", {
-        method: "POST",
-        token,
-        body: JSON.stringify(data),
-        timeoutMs: LONG_REQUEST_TIMEOUT_MS,
-      }),
-    download: (token: string, jobId: string) =>
-      download(
-        `/api/resume/tailor/${jobId}`,
-        token,
-        `tailored-resume-${jobId.slice(0, 8)}.pdf`,
-      ),
-    email: (
-      token: string,
-      data: { job_id: string; recipient_name: string },
-    ) =>
-      request<{ subject: string; body: string }>("/api/resume/email", {
-        method: "POST",
-        token,
-        body: JSON.stringify(data),
-        timeoutMs: LONG_REQUEST_TIMEOUT_MS,
-      }),
-  },
+  resume: resumeEndpoints,
+  applicationKit: resumeEndpoints,
 
   onboarding: {
     status: (token: string) =>
@@ -350,15 +404,12 @@ export const api = {
     uploadResume: (token: string, file: File) => {
       const form = new FormData();
       form.append("file", file);
-      return request<OnboardingResumeResponse>(
-        "/api/onboarding/resume",
-        {
-          method: "POST",
-          token,
-          body: form,
-          timeoutMs: LONG_REQUEST_TIMEOUT_MS,
-        },
-      );
+      return request<OnboardingResumeResponse>("/api/onboarding/resume", {
+        method: "POST",
+        token,
+        body: form,
+        timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      });
     },
     retryResume: (token: string) =>
       request<OnboardingResumeResponse>("/api/onboarding/resume/retry", {

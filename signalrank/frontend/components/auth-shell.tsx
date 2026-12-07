@@ -31,9 +31,9 @@ export default function AuthShell({
             <Sparkles className="size-3.5" />
             Search with signal
           </span>
-          <h2 className="mt-6 text-4xl font-semibold leading-[1.08] tracking-[-0.045em]">
+          <p className="mt-6 text-4xl font-semibold leading-[1.08] tracking-[-0.045em]">
             Spend your energy on roles that deserve it.
-          </h2>
+          </p>
           <div className="mt-8 space-y-4">
             {benefits.map((benefit) => (
               <div key={benefit} className="flex items-center gap-3 text-sm text-white/72">
@@ -45,7 +45,7 @@ export default function AuthShell({
             ))}
           </div>
         </div>
-        <p className="relative text-xs text-white/40">Focused search. Explainable ranking.</p>
+        <p className="relative text-xs text-white/65">Focused search. Explainable ranking.</p>
       </section>
 
       <section className="flex min-h-screen items-center justify-center px-5 py-10 sm:px-10">

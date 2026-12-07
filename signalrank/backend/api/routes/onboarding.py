@@ -76,12 +76,48 @@ def _apply_parsed_profile(profile: Profile, parsed) -> None:
         profile.distilled_text = "\n".join(parts)
 
 
+def _extract_page_text_rawdict(page) -> str:
+    """Extract text from a PyMuPDF page using char-level bounding boxes so
+    tight-kerned LaTeX lines (e.g. gap ~0.12*size) still get word spaces."""
+    rd = page.get_text("rawdict")
+    lines_out: list[str] = []
+    for block in rd.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            parts: list[str] = []
+            prev_ch = None
+            for span in line.get("spans", []):
+                size = span.get("size", 10.0) or 10.0
+                thresh = max(1.0, size * 0.12)
+                for ch in span.get("chars", []):
+                    c = ch.get("c", "")
+                    if not c:
+                        continue
+                    if prev_ch is not None:
+                        gap = ch["bbox"][0] - prev_ch["bbox"][2]
+                        if gap > thresh and not prev_ch["c"].isspace() and not c.isspace():
+                            parts.append(" ")
+                    parts.append(c)
+                    prev_ch = ch
+            line_txt = "".join(parts).strip()
+            if line_txt:
+                lines_out.append(line_txt)
+    return "\n".join(lines_out)
+
+
 def _extract_text_from_pdf(content: bytes) -> str:
     try:
         import pymupdf
 
         with pymupdf.open(stream=content, filetype="pdf") as doc:
-            raw = "\n".join(page.get_text("text") or "" for page in doc)
+            pages = []
+            for page in doc:
+                txt = _extract_page_text_rawdict(page)
+                if not txt.strip():
+                    txt = page.get_text("text") or ""
+                pages.append(txt)
+            raw = "\n".join(pages)
         if raw.strip():
             return normalize_resume_text(raw)
     except Exception as e:

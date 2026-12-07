@@ -1,7 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -10,12 +9,33 @@ import {
   Loader2,
   Mail,
   Sparkles,
-  X,
+  Square,
 } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { ErrorBanner } from "@/components/ui/error-banner";
 import { Input } from "@/components/ui/input";
+import { useToast } from "@/components/ui/toast";
 import { api } from "@/lib/api";
-import { openExternal, saveDownload } from "@/lib/desktop";
+import {
+  getSafeExternalUrl,
+  isDesktopRuntime,
+  openExternalUrl,
+  saveDownload,
+} from "@/lib/desktop";
+import {
+  formatElapsed,
+  friendlyError,
+  type FriendlyErrorResult,
+} from "@/lib/ui-constants";
+import { cn } from "@/lib/utils";
 
 export interface ApplicationKitTarget {
   jobId: string;
@@ -23,8 +43,19 @@ export interface ApplicationKitTarget {
   company: string;
 }
 
-function messageFrom(error: unknown) {
-  return error instanceof Error ? error.message : "Something went wrong. Please try again.";
+const RESUME_STAGES = [
+  { minSec: 0, label: "Reading job description" },
+  { minSec: 6, label: "Tailoring bullets" },
+  { minSec: 20, label: "Rendering PDF" },
+] as const;
+
+function currentResumeStage(elapsedSec: number, downloading: boolean): string {
+  if (downloading) return "Rendering PDF";
+  let label: string = RESUME_STAGES[0].label;
+  for (const stage of RESUME_STAGES) {
+    if (elapsedSec >= stage.minSec) label = stage.label;
+  }
+  return label;
 }
 
 function gmailComposeUrl(subject: string, body: string) {
@@ -32,253 +63,487 @@ function gmailComposeUrl(subject: string, body: string) {
   return `https://mail.google.com/mail/?${params.toString()}`;
 }
 
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
 export default function ApplicationKit({
   target,
   token,
   iconOnly = false,
+  className,
 }: {
   target: ApplicationKitTarget;
   token: string;
   iconOnly?: boolean;
+  className?: string;
 }) {
+  const { toast } = useToast();
   const [open, setOpen] = useState(false);
   const [recipientName, setRecipientName] = useState("");
   const [template, setTemplate] = useState("classic");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
+
   const [generatingResume, setGeneratingResume] = useState(false);
+  const [downloadingResume, setDownloadingResume] = useState(false);
+  const [resumeElapsed, setResumeElapsed] = useState(0);
+
   const [generatingEmail, setGeneratingEmail] = useState(false);
+  const [emailElapsed, setEmailElapsed] = useState(0);
+
   const [copied, setCopied] = useState(false);
   const [notice, setNotice] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState<FriendlyErrorResult | null>(null);
+  const [lastFailedAction, setLastFailedAction] = useState<
+    "resume" | "email" | null
+  >(null);
+
+  const resumeAbortRef = useRef<AbortController | null>(null);
+  const emailAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") setOpen(false);
+    if (!generatingResume) {
+      setResumeElapsed(0);
+      return;
     }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open]);
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setResumeElapsed(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [generatingResume]);
+
+  useEffect(() => {
+    if (!generatingEmail) {
+      setEmailElapsed(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setEmailElapsed(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [generatingEmail]);
+
+  useEffect(() => {
+    return () => {
+      resumeAbortRef.current?.abort();
+      emailAbortRef.current?.abort();
+    };
+  }, []);
 
   async function generateResume() {
     if (!token || generatingResume) return;
+    resumeAbortRef.current?.abort();
+    const controller = new AbortController();
+    resumeAbortRef.current = controller;
+
     setGeneratingResume(true);
-    setError("");
+    setDownloadingResume(false);
+    setError(null);
+    setLastFailedAction(null);
     setNotice("");
+
     try {
-      await api.resume.tailor(token, { job_id: target.jobId, template });
-      const download = await api.resume.download(token, target.jobId);
+      await api.resume.tailor(
+        token,
+        { job_id: target.jobId, template },
+        { signal: controller.signal },
+      );
+      setDownloadingResume(true);
+      const download = await api.resume.download(token, target.jobId, {
+        signal: controller.signal,
+      });
       const saved = await saveDownload(download.blob, download.filename);
-      setNotice(saved ? "Tailored resume saved." : "Save cancelled.");
+      const msg = saved
+        ? `Tailored resume saved for ${target.title}.`
+        : "Save cancelled.";
+      setNotice(msg);
+      if (saved) {
+        toast({
+          title: "Tailored resume ready",
+          description: `${target.title} at ${target.company} saved as PDF.`,
+          tone: "success",
+        });
+      }
     } catch (generationError) {
-      setError(messageFrom(generationError));
+      if (isAbortError(generationError)) {
+        setNotice("Resume tailoring cancelled.");
+      } else {
+        const parsed = friendlyError(
+          generationError,
+          "Couldn't generate tailored resume",
+        );
+        setError(parsed);
+        setLastFailedAction("resume");
+      }
     } finally {
+      if (resumeAbortRef.current === controller) {
+        resumeAbortRef.current = null;
+      }
+      setDownloadingResume(false);
       setGeneratingResume(false);
     }
   }
 
+  function cancelResume() {
+    resumeAbortRef.current?.abort();
+  }
+
   async function generateEmail() {
     if (!token || generatingEmail) return;
+    emailAbortRef.current?.abort();
+    const controller = new AbortController();
+    emailAbortRef.current = controller;
+
     setGeneratingEmail(true);
-    setError("");
+    setError(null);
+    setLastFailedAction(null);
     setNotice("");
+
     try {
-      const email = await api.resume.email(token, {
-        job_id: target.jobId,
-        recipient_name: recipientName.trim() || "Hiring team",
-      });
+      const email = await api.resume.email(
+        token,
+        {
+          job_id: target.jobId,
+          recipient_name: recipientName.trim() || "Hiring team",
+        },
+        { signal: controller.signal },
+      );
       setSubject(email.subject);
       setBody(email.body);
       setNotice("Outreach draft ready. Review it before sending.");
+      toast({
+        title: "Outreach email draft ready",
+        description: `${target.title} at ${target.company}`,
+        tone: "success",
+      });
     } catch (generationError) {
-      setError(messageFrom(generationError));
+      if (isAbortError(generationError)) {
+        setNotice("Email draft generation cancelled.");
+      } else {
+        const parsed = friendlyError(
+          generationError,
+          "Couldn't generate outreach email",
+        );
+        setError(parsed);
+        setLastFailedAction("email");
+      }
     } finally {
+      if (emailAbortRef.current === controller) {
+        emailAbortRef.current = null;
+      }
       setGeneratingEmail(false);
     }
+  }
+
+  function cancelEmail() {
+    emailAbortRef.current?.abort();
   }
 
   async function copyEmail() {
     try {
       await navigator.clipboard.writeText(`Subject: ${subject}\n\n${body}`);
       setCopied(true);
-      setError("");
+      setError(null);
+      toast({
+        title: "Email draft copied",
+        tone: "success",
+        durationMs: 3000,
+      });
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      setError("Clipboard access was unavailable. Select and copy the draft manually.");
+      setError({
+        message:
+          "Clipboard access was unavailable. Select and copy the draft manually.",
+      });
     }
   }
 
-  async function openGmail() {
+  const safeGmailUrl = useMemo(
+    () =>
+      subject && body
+        ? getSafeExternalUrl(gmailComposeUrl(subject, body))
+        : null,
+    [body, subject],
+  );
+
+  async function openGmailDesktop() {
+    if (!safeGmailUrl) return;
     try {
-      await openExternal(gmailComposeUrl(subject, body));
-      setError("");
+      await openExternalUrl(safeGmailUrl);
+      setError(null);
     } catch (openError) {
-      setError(messageFrom(openError));
+      setError(friendlyError(openError, "Couldn't open Gmail"));
     }
   }
+
+  const triggerLabel = `Application kit for ${target.title} at ${target.company}`;
+  const isWorking = generatingResume || generatingEmail;
+  const resumeStageText = currentResumeStage(resumeElapsed, downloadingResume);
 
   return (
-    <>
-      <Button
-        type="button"
-        size={iconOnly ? "icon-sm" : "sm"}
-        variant="outline"
-        className="rounded-xl"
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger
+        className={cn(
+          buttonVariants({
+            variant: "outline",
+            size: iconOnly ? "icon-sm" : "sm",
+          }),
+          "rounded-xl",
+          className,
+        )}
         disabled={!token}
-        aria-label={iconOnly ? `Prepare application for ${target.title}` : undefined}
-        onClick={() => setOpen(true)}
+        aria-label={triggerLabel}
+        title={triggerLabel}
       >
-        <Sparkles />
-        {!iconOnly && "Application kit"}
-      </Button>
+        {isWorking ? (
+          <Loader2 className="animate-spin" aria-hidden="true" />
+        ) : (
+          <Sparkles aria-hidden="true" />
+        )}
+        {!iconOnly && (isWorking ? "Working…" : "Application kit")}
+      </DialogTrigger>
 
-      {open && typeof document !== "undefined" && createPortal(
-        <div
-          className="fixed inset-0 z-[100] grid place-items-center bg-slate-950/35 p-4 backdrop-blur-sm"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setOpen(false);
-          }}
-        >
-          <section
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby={`application-kit-${target.jobId}`}
-            className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-border bg-background p-5 shadow-2xl sm:p-6"
-          >
-            <div className="flex items-start gap-4">
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-semibold uppercase tracking-[0.14em] text-primary">
-                  Application kit
-                </p>
-                <h2
-                  id={`application-kit-${target.jobId}`}
-                  className="mt-1 truncate text-lg font-semibold tracking-[-0.025em]"
-                >
-                  {target.title}
-                </h2>
-                <p className="text-sm text-muted-foreground">{target.company}</p>
-              </div>
-              <Button
-                type="button"
-                size="icon-sm"
-                variant="ghost"
-                aria-label="Close application kit"
-                onClick={() => setOpen(false)}
-              >
-                <X />
-              </Button>
+      <DialogContent
+        variant="modal"
+        closeLabel={`Close application kit for ${target.title}`}
+      >
+        <DialogHeader>
+          <p className="text-xs font-semibold uppercase tracking-[0.12em] text-link">
+            Application kit
+          </p>
+          <DialogTitle className="mt-1 truncate">{target.title}</DialogTitle>
+          <DialogDescription>{target.company}</DialogDescription>
+        </DialogHeader>
+
+        <div className="mt-5 grid gap-4 sm:grid-cols-2">
+          <div className="flex flex-col rounded-xl border border-border bg-muted/30 p-4">
+            <div className="flex items-center gap-2">
+              <FileDown className="size-4 text-link" aria-hidden="true" />
+              <h3 className="text-sm font-semibold text-foreground">
+                Tailored resume
+              </h3>
             </div>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+              Rewrites your saved resume for this role without inventing
+              experience. Usually takes 20–60 seconds.
+            </p>
+            <label className="mt-4 block text-xs font-medium text-muted-foreground">
+              Layout
+              <select
+                value={template}
+                disabled={generatingResume}
+                onChange={(event) => setTemplate(event.target.value)}
+                className="mt-1 h-9 w-full rounded-xl border border-input bg-background px-2.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:opacity-50"
+              >
+                <option value="classic">Classic</option>
+                <option value="modern">Modern</option>
+                <option value="minimal">Minimal</option>
+              </select>
+            </label>
 
-            <div className="mt-6 grid gap-4 sm:grid-cols-2">
-              <div className="rounded-xl border border-border/80 bg-muted/25 p-4">
-                <div className="flex items-center gap-2">
-                  <FileDown className="size-4 text-primary" />
-                  <h3 className="text-sm font-semibold">Tailored resume</h3>
-                </div>
-                <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                  Rewrites your saved resume for this role without inventing experience.
-                </p>
-                <label className="mt-4 block text-xs font-medium text-muted-foreground">
-                  Layout
-                  <select
-                    value={template}
-                    onChange={(event) => setTemplate(event.target.value)}
-                    className="mt-1 h-9 w-full rounded-lg border border-input bg-background px-2.5 text-sm outline-none focus:border-ring"
-                  >
-                    <option value="classic">Classic</option>
-                    <option value="modern">Modern</option>
-                    <option value="minimal">Minimal</option>
-                  </select>
-                </label>
-                <Button
-                  type="button"
-                  className="mt-4 w-full rounded-xl"
-                  disabled={generatingResume}
-                  onClick={generateResume}
+            {generatingResume ? (
+              <div className="mt-4 space-y-2.5">
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-xl border border-border bg-card px-3 py-2 text-xs text-foreground"
                 >
-                  {generatingResume ? <Loader2 className="animate-spin" /> : <FileDown />}
-                  {generatingResume ? "Generating…" : "Generate and save PDF"}
-                </Button>
-              </div>
-
-              <div className="rounded-xl border border-border/80 bg-muted/25 p-4">
-                <div className="flex items-center gap-2">
-                  <Mail className="size-4 text-primary" />
-                  <h3 className="text-sm font-semibold">Outreach email</h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-medium">
+                      <Loader2
+                        className="size-3.5 shrink-0 animate-spin"
+                        aria-hidden="true"
+                      />
+                      {resumeStageText}…
+                    </span>
+                    <span className="font-mono text-muted-foreground tabular-nums">
+                      {formatElapsed(resumeElapsed)}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-muted-foreground">
+                    You can close this dialog — we&apos;ll notify you when your
+                    PDF is ready.
+                  </p>
                 </div>
-                <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                  Creates a concise draft from your resume and this job description.
-                </p>
-                <label className="mt-4 block text-xs font-medium text-muted-foreground">
-                  Recipient name, optional
-                  <Input
-                    value={recipientName}
-                    onChange={(event) => setRecipientName(event.target.value)}
-                    placeholder="Hiring manager or recruiter"
-                    className="mt-1 h-9 bg-background"
-                    maxLength={100}
-                  />
-                </label>
                 <Button
                   type="button"
                   variant="outline"
-                  className="mt-4 w-full rounded-xl"
-                  disabled={generatingEmail}
-                  onClick={generateEmail}
+                  size="sm"
+                  className="w-full"
+                  onClick={cancelResume}
                 >
-                  {generatingEmail ? <Loader2 className="animate-spin" /> : <Sparkles />}
-                  {generatingEmail ? "Generating…" : "Generate email"}
+                  <Square className="size-3" aria-hidden="true" />
+                  Cancel
                 </Button>
               </div>
+            ) : (
+              <Button
+                type="button"
+                className="mt-4 w-full"
+                onClick={generateResume}
+              >
+                <FileDown aria-hidden="true" />
+                Generate and save PDF
+              </Button>
+            )}
+          </div>
+
+          <div className="flex flex-col rounded-xl border border-border bg-muted/30 p-4">
+            <div className="flex items-center gap-2">
+              <Mail className="size-4 text-link" aria-hidden="true" />
+              <h3 className="text-sm font-semibold text-foreground">
+                Outreach email
+              </h3>
             </div>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+              Creates a concise draft from your resume and this job description.
+            </p>
+            <label className="mt-4 block text-xs font-medium text-muted-foreground">
+              Recipient name, optional
+              <Input
+                value={recipientName}
+                disabled={generatingEmail}
+                onChange={(event) => setRecipientName(event.target.value)}
+                placeholder="Hiring manager or recruiter"
+                className="mt-1 bg-background"
+                maxLength={100}
+              />
+            </label>
 
-            {error && (
-              <div role="alert" className="mt-4 rounded-xl border border-destructive/20 bg-destructive/5 px-4 py-3 text-sm text-destructive">
-                {error}
-              </div>
-            )}
-            {notice && !error && (
-              <div role="status" className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-200">
-                {notice}
-              </div>
-            )}
-
-            {(subject || body) && (
-              <div className="mt-5 rounded-xl border border-border/80 p-4">
-                <label className="block text-xs font-medium text-muted-foreground">
-                  Subject
-                  <Input
-                    value={subject}
-                    onChange={(event) => setSubject(event.target.value)}
-                    className="mt-1 h-9"
-                  />
-                </label>
-                <label className="mt-3 block text-xs font-medium text-muted-foreground">
-                  Body
-                  <textarea
-                    value={body}
-                    onChange={(event) => setBody(event.target.value)}
-                    rows={9}
-                    className="mt-1 w-full resize-y rounded-lg border border-input bg-transparent px-3 py-2 text-sm leading-6 outline-none focus:border-ring focus:ring-3 focus:ring-ring/30"
-                  />
-                </label>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <Button type="button" variant="outline" onClick={copyEmail} disabled={!subject || !body}>
-                    {copied ? <Check /> : <Copy />}
-                    {copied ? "Copied" : "Copy email"}
-                  </Button>
-                  <Button type="button" onClick={openGmail} disabled={!subject || !body}>
-                    <ExternalLink />
-                    Open in Gmail
-                  </Button>
+            {generatingEmail ? (
+              <div className="mt-4 space-y-2.5">
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs text-foreground"
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <Loader2
+                      className="size-3.5 shrink-0 animate-spin"
+                      aria-hidden="true"
+                    />
+                    Drafting outreach email…
+                  </span>
+                  <span className="font-mono text-muted-foreground tabular-nums">
+                    {formatElapsed(emailElapsed)}
+                  </span>
                 </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="w-full"
+                  onClick={cancelEmail}
+                >
+                  <Square className="size-3" aria-hidden="true" />
+                  Cancel
+                </Button>
               </div>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                className="mt-4 w-full"
+                onClick={generateEmail}
+              >
+                <Sparkles aria-hidden="true" />
+                Generate email
+              </Button>
             )}
-          </section>
-        </div>,
-        document.body
-      )}
-    </>
+          </div>
+        </div>
+
+        {error && (
+          <ErrorBanner
+            className="mt-4"
+            message={error.message}
+            detail={error.detail}
+            onRetry={
+              lastFailedAction === "resume"
+                ? generateResume
+                : lastFailedAction === "email"
+                  ? generateEmail
+                  : undefined
+            }
+          />
+        )}
+
+        {notice && !error && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-4 rounded-xl border border-success-border bg-success-bg px-4 py-3 text-sm font-medium text-success-fg"
+          >
+            {notice}
+          </div>
+        )}
+
+        {(subject || body) && (
+          <div className="mt-5 rounded-xl border border-border bg-card/60 p-4">
+            <label className="block text-xs font-medium text-muted-foreground">
+              Subject
+              <Input
+                value={subject}
+                onChange={(event) => setSubject(event.target.value)}
+                className="mt-1"
+              />
+            </label>
+            <label className="mt-3 block text-xs font-medium text-muted-foreground">
+              Body
+              <textarea
+                value={body}
+                onChange={(event) => setBody(event.target.value)}
+                rows={8}
+                className="mt-1 w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-sm leading-6 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+              />
+            </label>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={copyEmail}
+                disabled={!subject || !body}
+              >
+                {copied ? (
+                  <Check aria-hidden="true" />
+                ) : (
+                  <Copy aria-hidden="true" />
+                )}
+                {copied ? "Copied" : "Copy email"}
+              </Button>
+
+              {safeGmailUrl && !isDesktopRuntime() ? (
+                <a
+                  href={safeGmailUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={cn(buttonVariants({ variant: "default" }))}
+                  aria-label={`Open Gmail draft for ${target.title} at ${target.company}`}
+                >
+                  <ExternalLink aria-hidden="true" />
+                  Open in Gmail
+                </a>
+              ) : (
+                <Button
+                  type="button"
+                  onClick={openGmailDesktop}
+                  disabled={!safeGmailUrl}
+                  aria-label={`Open Gmail draft for ${target.title} at ${target.company}`}
+                >
+                  <ExternalLink aria-hidden="true" />
+                  Open in Gmail
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }

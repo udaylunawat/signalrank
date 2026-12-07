@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ApiError, api } from "@/lib/api";
 import { isDesktopMode } from "@/lib/desktop";
+import { friendlyError } from "@/lib/ui-constants";
 import type { DesktopStatus } from "@/types";
 
 export default function DesktopProviderSettings({ token }: { token: string }) {
@@ -16,6 +17,7 @@ export default function DesktopProviderSettings({ token }: { token: string }) {
   const [loading, setLoading] = useState(desktopMode);
   const [saving, setSaving] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -35,7 +37,8 @@ export default function DesktopProviderSettings({ token }: { token: string }) {
 
   if (!desktopMode) return null;
 
-  async function saveKey() {
+  async function saveKey(event: React.FormEvent) {
+    event.preventDefault();
     if (!apiKey.trim()) return;
     setSaving(true);
     setError("");
@@ -51,11 +54,7 @@ export default function DesktopProviderSettings({ token }: { token: string }) {
           : "OpenRouter key validated for this session. The operating system credential store was unavailable, so you will need to enter it again after restarting.",
       );
     } catch (saveError) {
-      setError(
-        saveError instanceof Error
-          ? saveError.message
-          : "OpenRouter could not validate that key.",
-      );
+      setError(friendlyError(saveError, "API key validation").message);
     } finally {
       setSaving(false);
     }
@@ -98,11 +97,7 @@ export default function DesktopProviderSettings({ token }: { token: string }) {
       );
       setNotice("Saved OpenRouter key unlocked for this session.");
     } catch (restoreError) {
-      setError(
-        restoreError instanceof Error
-          ? restoreError.message
-          : "The saved OpenRouter key could not be unlocked.",
-      );
+      setError(friendlyError(restoreError, "saved key").message);
     } finally {
       setRestoring(false);
     }
@@ -130,7 +125,7 @@ export default function DesktopProviderSettings({ token }: { token: string }) {
         </span>
       </div>
 
-      <div className="mt-5 max-w-2xl">
+      <form onSubmit={saveKey} className="mt-5 max-w-2xl">
         <Label htmlFor="settings-openrouter-key">
           {status?.provider_configured ? "Replace API key" : "OpenRouter API key"}
         </Label>
@@ -142,13 +137,12 @@ export default function DesktopProviderSettings({ token }: { token: string }) {
             value={apiKey}
             onChange={(event) => setApiKey(event.target.value)}
             placeholder="sk-or-v1-…"
-            className="h-10 rounded-xl bg-white"
+            className="h-10 rounded-xl bg-background"
           />
           <Button
-            type="button"
+            type="submit"
             className="rounded-xl"
             disabled={saving || !apiKey.trim()}
-            onClick={() => void saveKey()}
           >
             {saving ? (
               <LoaderCircle className="animate-spin" data-icon="inline-start" />
@@ -158,7 +152,7 @@ export default function DesktopProviderSettings({ token }: { token: string }) {
             {saving ? "Validating…" : "Validate and save"}
           </Button>
         </div>
-      </div>
+      </form>
 
       {!status?.provider_configured && !loading && (
         <Button
@@ -178,26 +172,58 @@ export default function DesktopProviderSettings({ token }: { token: string }) {
         </Button>
       )}
 
-      {status?.provider_configured && (
+      {status?.provider_configured && !confirmingRemove && (
         <Button
           type="button"
           variant="ghost"
           size="sm"
           className="mt-3 rounded-xl text-muted-foreground"
-          onClick={removeKey}
+          onClick={() => setConfirmingRemove(true)}
           disabled={removing}
         >
-          {removing ? (
-            <LoaderCircle className="animate-spin" data-icon="inline-start" />
-          ) : (
-            <Trash2 data-icon="inline-start" />
-          )}
-          {removing ? "Removing…" : "Remove saved key"}
+          <Trash2 data-icon="inline-start" />
+          Remove saved key
         </Button>
       )}
 
-      {notice && <p className="mt-3 text-sm text-emerald-700">{notice}</p>}
-      {error && <p className="mt-3 text-sm text-destructive">{error}</p>}
+      {status?.provider_configured && confirmingRemove && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger-border bg-danger-bg px-4 py-3 text-sm text-danger-fg">
+          <span>Remove key? AI extraction and tailoring will stop working.</span>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="rounded-xl"
+              onClick={() => setConfirmingRemove(false)}
+              disabled={removing}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              className="rounded-xl"
+              onClick={() => {
+                setConfirmingRemove(false);
+                void removeKey();
+              }}
+              disabled={removing}
+            >
+              {removing ? (
+                <LoaderCircle className="animate-spin" data-icon="inline-start" />
+              ) : (
+                <Trash2 data-icon="inline-start" />
+              )}
+              {removing ? "Removing…" : "Remove key"}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {notice && <p role="status" className="mt-3 text-sm text-success-fg">{notice}</p>}
+      {error && <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
     </section>
   );
 }

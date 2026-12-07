@@ -1,50 +1,74 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { useSession } from "next-auth/react";
-import { Check, LoaderCircle, Plus, Save, Settings2, Upload, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { signOut, useSession } from "next-auth/react";
+import {
+  Check,
+  FileText,
+  LoaderCircle,
+  LogOut,
+  RefreshCw,
+  Save,
+  Upload,
+} from "lucide-react";
 import AppShell from "@/components/app-shell";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { api } from "@/lib/api";
-import { cn } from "@/lib/utils";
-import type { ProfileConfig } from "@/types";
 import DesktopProviderSettings from "@/components/desktop-provider-settings";
+import { useRunState } from "@/components/run-state-provider";
+import { Button } from "@/components/ui/button";
+import { TagInput } from "@/components/ui/tag-input";
+import { api } from "@/lib/api";
+import { isDesktopMode } from "@/lib/desktop";
+import {
+  companyTierLabel,
+  friendlyError,
+  RESUME_ACCEPT,
+  RESUME_ACCEPT_LABEL,
+} from "@/lib/ui-constants";
+import { cn } from "@/lib/utils";
+import type { ProfileConfig, ResumeExtraction } from "@/types";
 
-const COMPANY_TIERS = [
-  ["tier_s", "S · Exceptional reputation"],
-  ["tier_a", "A · Strong reputation"],
-  ["tier_b", "B · Established reputation"],
-  ["tier_c", "C · Limited reputation evidence"],
-] as const;
+const COMPANY_TIERS = ["tier_s", "tier_a", "tier_b", "tier_c"] as const;
 
-function asText(values: string[] | undefined) {
-  return values?.join(", ") ?? "";
+interface FormSnapshot {
+  roles: string[];
+  locations: string[];
+  preferredCompanies: string[];
+  excludedCompanies: string[];
+  excludedTitles: string[];
+  companyTiers: string[];
+  companyFilterMode: "all" | "top_reputed" | "selected_tiers";
 }
 
-function asList(value: string) {
-  return value.split(",").map((item) => item.trim()).filter(Boolean);
+function serializeSnapshot(snapshot: FormSnapshot) {
+  return JSON.stringify(snapshot);
 }
 
 export default function SettingsPage() {
   const { data: session } = useSession();
   const token = (session as { accessToken?: string })?.accessToken ?? "";
+  const userEmail = session?.user?.email ?? "";
+  const desktopMode = isDesktopMode();
+  const { triggerRun, triggering } = useRunState();
+
   const [config, setConfig] = useState<ProfileConfig>({});
   const [roles, setRoles] = useState<string[]>([]);
-  const [roleInput, setRoleInput] = useState("");
-  const [locations, setLocations] = useState("");
-  const [preferredCompanies, setPreferredCompanies] = useState("");
-  const [excludedCompanies, setExcludedCompanies] = useState("");
-  const [excludedTitles, setExcludedTitles] = useState("");
+  const [locations, setLocations] = useState<string[]>([]);
+  const [preferredCompanies, setPreferredCompanies] = useState<string[]>([]);
+  const [excludedCompanies, setExcludedCompanies] = useState<string[]>([]);
+  const [excludedTitles, setExcludedTitles] = useState<string[]>([]);
   const [companyTiers, setCompanyTiers] = useState<string[]>([]);
   const [companyFilterMode, setCompanyFilterMode] = useState<
     "all" | "top_reputed" | "selected_tiers"
   >("all");
+  const [initialSerialized, setInitialSerialized] = useState<string>("");
+
   const [hasResume, setHasResume] = useState(false);
+  const [extraction, setExtraction] = useState<ResumeExtraction | null>(null);
+  const [pendingResumeFile, setPendingResumeFile] = useState<File | null>(null);
   const [uploadingResume, setUploadingResume] = useState(false);
   const [resumeUpdated, setResumeUpdated] = useState(false);
   const resumeInputRef = useRef<HTMLInputElement>(null);
+
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -53,70 +77,145 @@ export default function SettingsPage() {
   useEffect(() => {
     if (!token) return;
     let active = true;
-    api.profile.get(token)
+    api.profile
+      .get(token)
       .then((response) => {
         if (!active) return;
         const profile = response.profile;
         const nextConfig = profile?.config_overrides ?? {};
-        setConfig(nextConfig);
-        setRoles(nextConfig.profile_intent?.roles ?? []);
-        setLocations(asText(nextConfig.location_scoring?.preferred_locations ?? nextConfig.scraping?.locations));
-        setPreferredCompanies(asText(nextConfig.company_preferences?.preferred_companies));
+        const nextRoles = nextConfig.profile_intent?.roles ?? [];
+        const nextLocations =
+          nextConfig.location_scoring?.preferred_locations ??
+          nextConfig.scraping?.locations ??
+          [];
+        const nextPreferredCompanies =
+          nextConfig.company_preferences?.preferred_companies ?? [];
         const titleExclusions = nextConfig.title_blocklist ?? [];
-        const companyExclusions = nextConfig.company_preferences?.excluded_companies ?? [];
+        const companyExclusions =
+          nextConfig.company_preferences?.excluded_companies ?? [];
         const legacyCombined =
           titleExclusions.length > 0 &&
           titleExclusions.join("\u0000") === companyExclusions.join("\u0000");
-        setExcludedCompanies(legacyCombined ? "" : asText(companyExclusions));
-        setExcludedTitles(asText(titleExclusions));
-        setCompanyTiers(nextConfig.company_preferences?.tiers ?? []);
-        setCompanyFilterMode(nextConfig.company_preferences?.filter_mode ?? "all");
+        const nextExcludedCompanies = legacyCombined ? [] : companyExclusions;
+        const nextCompanyTiers = nextConfig.company_preferences?.tiers ?? [];
+        const nextCompanyFilterMode =
+          nextConfig.company_preferences?.filter_mode ?? "all";
+
+        setConfig(nextConfig);
+        setRoles(nextRoles);
+        setLocations(nextLocations);
+        setPreferredCompanies(nextPreferredCompanies);
+        setExcludedCompanies(nextExcludedCompanies);
+        setExcludedTitles(titleExclusions);
+        setCompanyTiers(nextCompanyTiers);
+        setCompanyFilterMode(nextCompanyFilterMode);
         setHasResume(Boolean(profile?.resume_text || profile?.distilled_text));
+        setExtraction(
+          (profile as { extracted?: ResumeExtraction } | null)?.extracted ?? null,
+        );
+        setInitialSerialized(
+          serializeSnapshot({
+            roles: nextRoles,
+            locations: nextLocations,
+            preferredCompanies: nextPreferredCompanies,
+            excludedCompanies: nextExcludedCompanies,
+            excludedTitles: titleExclusions,
+            companyTiers: nextCompanyTiers,
+            companyFilterMode: nextCompanyFilterMode,
+          }),
+        );
       })
-      .catch(() => active && setError("We couldn’t load your preferences."))
+      .catch((loadError) => {
+        if (active) setError(friendlyError(loadError, "preferences").message);
+      })
       .finally(() => active && setLoading(false));
     return () => {
       active = false;
     };
   }, [token]);
 
-  function addRoleChip(raw: string) {
-    const candidates = raw
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean);
-    if (candidates.length === 0) return;
-    setRoles((current) => {
-      const existing = new Set(current.map((item) => item.toLowerCase()));
-      const additions = candidates.filter((item) => !existing.has(item.toLowerCase()));
-      return additions.length > 0 ? [...current, ...additions] : current;
-    });
-    setRoleInput("");
+  const currentSerialized = useMemo(
+    () =>
+      serializeSnapshot({
+        roles,
+        locations,
+        preferredCompanies,
+        excludedCompanies,
+        excludedTitles,
+        companyTiers,
+        companyFilterMode,
+      }),
+    [
+      roles,
+      locations,
+      preferredCompanies,
+      excludedCompanies,
+      excludedTitles,
+      companyTiers,
+      companyFilterMode,
+    ],
+  );
+
+  const isDirty = Boolean(initialSerialized) && currentSerialized !== initialSerialized;
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [isDirty]);
+
+  function markEdited() {
+    if (saved) setSaved(false);
   }
 
-  function removeRoleChip(roleToRemove: string) {
-    setRoles((current) => current.filter((role) => role !== roleToRemove));
+  function discardChanges() {
+    if (!initialSerialized) return;
+    const parsed = JSON.parse(initialSerialized) as FormSnapshot;
+    setRoles(parsed.roles);
+    setLocations(parsed.locations);
+    setPreferredCompanies(parsed.preferredCompanies);
+    setExcludedCompanies(parsed.excludedCompanies);
+    setExcludedTitles(parsed.excludedTitles);
+    setCompanyTiers(parsed.companyTiers);
+    setCompanyFilterMode(parsed.companyFilterMode);
+    setSaved(false);
+    setError("");
   }
 
-  async function handleResumeUpload(event: React.ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
+  function handleResumeSelect(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0] ?? null;
     event.target.value = "";
-    if (!file || !token) return;
+    if (!file) return;
+    setPendingResumeFile(file);
+    setResumeUpdated(false);
+    setError("");
+  }
+
+  async function confirmResumeReplace() {
+    if (!pendingResumeFile || !token) return;
     setUploadingResume(true);
     setResumeUpdated(false);
     setError("");
     try {
-      await api.onboarding.uploadResume(token, file);
+      const response = await api.onboarding.uploadResume(token, pendingResumeFile);
       setHasResume(true);
+      setExtraction(response.extracted ?? null);
+      setPendingResumeFile(null);
       setResumeUpdated(true);
-    } catch {
-      setError("We couldn’t upload that resume. Please try a PDF, DOCX, or TXT file.");
+      await triggerRun();
+    } catch (uploadError) {
+      setError(friendlyError(uploadError, "resume upload").message);
     } finally {
       setUploadingResume(false);
     }
   }
 
   function toggleTier(tier: string) {
+    markEdited();
     setCompanyFilterMode("selected_tiers");
     setCompanyTiers((current) => {
       const withoutAny = current.filter((item) => item !== "any");
@@ -126,299 +225,445 @@ export default function SettingsPage() {
     });
   }
 
-  async function savePreferences(event: React.FormEvent) {
-    event.preventDefault();
+  async function savePreferences(event?: React.FormEvent) {
+    event?.preventDefault();
     setSaving(true);
     setSaved(false);
     setError("");
-    const preferredLocations = asList(locations);
-    const pendingRoles = asList(roleInput);
-    const existingRoles = new Set(roles.map((item) => item.toLowerCase()));
-    const targetRoles = [
-      ...roles,
-      ...pendingRoles.filter((item) => !existingRoles.has(item.toLowerCase())),
-    ];
-    if (pendingRoles.length > 0) {
-      setRoles(targetRoles);
-      setRoleInput("");
-    }
-    const excludedCompanyValues = asList(excludedCompanies);
-    const excludedTitleValues = asList(excludedTitles);
     const profileIntent = {
       ...config.profile_intent,
-      roles: targetRoles,
+      roles,
     };
     delete profileIntent.preset;
+    const nextTiers =
+      companyFilterMode === "all"
+        ? ["any"]
+        : companyFilterMode === "top_reputed"
+          ? ["tier_s", "tier_a"]
+          : companyTiers;
+
     const nextConfig: ProfileConfig = {
       ...config,
       profile_intent: profileIntent,
       scraping: {
         ...config.scraping,
-        locations: preferredLocations,
+        locations,
       },
       location_scoring: {
         ...config.location_scoring,
-        preferred_locations: preferredLocations,
+        preferred_locations: locations,
         preferred_weight: config.location_scoring?.preferred_weight ?? 1.4,
       },
       company_preferences: {
         ...config.company_preferences,
         filter_mode: companyFilterMode,
-        tiers:
-          companyFilterMode === "all"
-            ? ["any"]
-            : companyFilterMode === "top_reputed"
-              ? ["tier_s", "tier_a"]
-              : companyTiers,
-        preferred_companies: asList(preferredCompanies),
-        excluded_companies: excludedCompanyValues,
+        tiers: nextTiers,
+        preferred_companies: preferredCompanies,
+        excluded_companies: excludedCompanies,
       },
-      title_blocklist: excludedTitleValues,
+      title_blocklist: excludedTitles,
     };
 
     try {
       await api.profile.patch(token, {
-        target_roles: targetRoles,
-        preferred_locations: preferredLocations,
+        target_roles: roles,
+        preferred_locations: locations,
         config_overrides: nextConfig,
       });
       setConfig(nextConfig);
+      setInitialSerialized(currentSerialized);
       setSaved(true);
-    } catch {
-      setError("Your preferences weren’t saved. Please try again.");
+    } catch (saveError) {
+      setError(friendlyError(saveError, "preferences").message);
     } finally {
       setSaving(false);
     }
   }
 
+  const displayedTiers =
+    companyFilterMode === "top_reputed" ? ["tier_s", "tier_a"] : companyTiers;
+
   return (
     <AppShell>
       <section>
-        <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-primary/10 bg-primary/7 px-3 py-1.5 text-xs font-medium text-primary">
-          <Settings2 className="size-3.5" />
-          Ranking preferences
-        </div>
-        <h1 className="page-title">Tune what SignalRank looks for.</h1>
-        <p className="page-copy max-w-2xl">
-          These preferences shape discovery and ranking on your next refresh. Separate multiple entries with commas.
+        <h1 className="text-xl font-semibold tracking-[-0.03em]">Settings</h1>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Manage your resume, ranking preferences, and account.
         </p>
       </section>
 
       {loading ? (
-        <div className="mt-8 space-y-3" role="status" aria-label="Loading preferences">
+        <div className="mt-6 space-y-3" role="status" aria-label="Loading preferences">
           {Array.from({ length: 3 }).map((_, index) => (
-            <div key={index} className="h-36 animate-pulse rounded-2xl border border-border/70 bg-card/60" />
+            <div
+              key={index}
+              className="h-36 animate-pulse rounded-2xl border border-border/70 bg-card/60"
+            />
           ))}
         </div>
       ) : (
-        <form onSubmit={savePreferences} className="mt-8 space-y-5">
+        <div className="mt-6 space-y-5 pb-20">
+          {/* Desktop AI Provider Settings — outside preferences form (P1-32) */}
           <DesktopProviderSettings token={token} />
+
+          {/* Prominent Resume Section (P1-3, P1-31) */}
           <section className="surface-panel p-5 sm:p-6">
             <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <h2 className="font-semibold tracking-[-0.02em]">Roles and search intent</h2>
-                <p className="mt-1 text-sm text-muted-foreground">Include adjacent titles you would seriously consider.</p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className={cn(
-                  "rounded-full px-2.5 py-1 text-[11px] font-medium",
-                  hasResume
-                    ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-                    : "bg-amber-500/10 text-amber-800 dark:text-amber-400"
-                )}>
-                  {resumeUpdated ? "Resume updated" : hasResume ? "Resume on file" : "Resume missing"}
+              <div className="flex items-start gap-3">
+                <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary">
+                  <FileText className="size-5" />
                 </span>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-semibold tracking-[-0.02em]">Resume</h2>
+                    <span
+                      role="status"
+                      className={cn(
+                        "rounded-full px-2.5 py-0.5 text-xs font-medium",
+                        hasResume
+                          ? "bg-success-bg text-success-fg"
+                          : "bg-warning-bg text-warning-fg",
+                      )}
+                    >
+                      {resumeUpdated
+                        ? "Resume updated"
+                        : hasResume
+                          ? "Resume on file"
+                          : "Resume missing"}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    Your resume is the primary signal used to score and rank every role. Accepted formats: {RESUME_ACCEPT_LABEL}.
+                  </p>
+                </div>
+              </div>
+              <div>
                 <input
                   ref={resumeInputRef}
                   type="file"
-                  accept=".pdf,.doc,.docx,.txt,.md"
-                  onChange={handleResumeUpload}
+                  accept={RESUME_ACCEPT}
+                  onChange={handleResumeSelect}
                   className="hidden"
-                  aria-label="Upload replacement resume"
+                  aria-label="Choose replacement resume"
                 />
                 <Button
                   type="button"
                   variant="outline"
-                  size="sm"
                   disabled={uploadingResume || !token}
                   onClick={() => resumeInputRef.current?.click()}
-                  className="h-7 rounded-full px-2.5 text-[11px]"
+                  className="rounded-xl"
                 >
-                  {uploadingResume ? (
-                    <LoaderCircle className="size-3 animate-spin" data-icon="inline-start" />
-                  ) : (
-                    <Upload className="size-3" data-icon="inline-start" />
-                  )}
-                  {uploadingResume ? "Uploading…" : hasResume ? "Replace resume" : "Upload resume"}
+                  <Upload className="size-4" data-icon="inline-start" />
+                  {hasResume ? "Replace resume" : "Upload resume"}
                 </Button>
               </div>
             </div>
-            <div className="mt-5 max-w-2xl">
-              <div className="space-y-2">
-                <Label htmlFor="roles">Target roles</Label>
-                {roles.length > 0 && (
-                  <div className="flex flex-wrap gap-2" role="list" aria-label="Selected target roles">
-                    {roles.map((role) => (
-                      <span
-                        key={role}
-                        role="listitem"
-                        className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/60 px-3 py-1 text-xs font-medium text-foreground"
-                      >
-                        <span>{role}</span>
-                        <button
-                          type="button"
-                          onClick={() => removeRoleChip(role)}
-                          aria-label={`Remove ${role}`}
-                          className="grid size-4 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
-                        >
-                          <X className="size-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-                <div className="flex gap-2">
-                  <Input
-                    id="roles"
-                    value={roleInput}
-                    onChange={(event) => setRoleInput(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === ",") {
-                        event.preventDefault();
-                        addRoleChip(roleInput);
-                      }
-                    }}
-                    placeholder="Add a role and press Enter (e.g. QA Engineer)"
-                    className="h-10 rounded-xl bg-background"
-                  />
+
+            {extraction && (
+              <div className="mt-4 rounded-xl border border-border bg-muted/40 p-4 text-sm">
+                <p className="font-medium">Extracted from your resume</p>
+                <div className="mt-2 space-y-1 text-muted-foreground">
+                  {extraction.recent_titles?.length ? (
+                    <p>Recent roles: {extraction.recent_titles.join(", ")}</p>
+                  ) : null}
+                  {extraction.skills?.length ? (
+                    <p>Skills: {extraction.skills.slice(0, 12).join(", ")}</p>
+                  ) : null}
+                  {extraction.years_of_experience ? (
+                    <p>Experience: {extraction.years_of_experience} years</p>
+                  ) : null}
+                </div>
+              </div>
+            )}
+
+            {pendingResumeFile && (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-border bg-warning-bg p-4 text-sm text-warning-fg">
+                <div>
+                  <p className="font-medium">
+                    Ready to replace with: {pendingResumeFile.name}
+                  </p>
+                  <p className="mt-0.5 text-xs opacity-90">
+                    {Math.max(1, Math.round(pendingResumeFile.size / 1024))} KB · Replacing your resume will re-rank your matches.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
                   <Button
                     type="button"
                     variant="outline"
-                    onClick={() => addRoleChip(roleInput)}
-                    disabled={!roleInput.trim()}
-                    className="h-10 shrink-0 rounded-xl px-3"
+                    size="sm"
+                    className="rounded-xl"
+                    onClick={() => setPendingResumeFile(null)}
+                    disabled={uploadingResume}
                   >
-                    <Plus className="size-4" data-icon="inline-start" />
-                    Add
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="rounded-xl"
+                    onClick={() => void confirmResumeReplace()}
+                    disabled={uploadingResume}
+                  >
+                    {uploadingResume ? (
+                      <LoaderCircle className="animate-spin" data-icon="inline-start" />
+                    ) : (
+                      <RefreshCw className="size-3.5" data-icon="inline-start" />
+                    )}
+                    {uploadingResume ? "Uploading…" : "Replace & re-rank"}
                   </Button>
                 </div>
               </div>
-            </div>
+            )}
           </section>
 
-          <section className="surface-panel p-5 sm:p-6">
-            <h2 className="font-semibold tracking-[-0.02em]">Location preferences</h2>
-            <p className="mt-1 text-sm text-muted-foreground">Used for both source queries and location scoring.</p>
-            <div className="mt-5 max-w-xl">
-              <div className="space-y-2">
-                <Label htmlFor="locations">Preferred locations</Label>
-                <Input
+          <form onSubmit={savePreferences} className="space-y-5">
+            <section className="surface-panel p-5 sm:p-6">
+              <h2 className="font-semibold tracking-[-0.02em]">Roles and search intent</h2>
+              <p className="mt-1 text-sm text-muted-foreground">
+                Include adjacent titles you would seriously consider.
+              </p>
+              <div className="mt-5 max-w-2xl">
+                <TagInput
+                  id="roles"
+                  label="Target roles"
+                  value={roles}
+                  onChange={(next) => {
+                    markEdited();
+                    setRoles(next);
+                  }}
+                  placeholder="Add a role and press Enter (e.g. QA Engineer)"
+                />
+              </div>
+            </section>
+
+            <section className="surface-panel p-5 sm:p-6">
+              <h2 className="font-semibold tracking-[-0.02em]">Location preferences</h2>
+              <p className="mt-1 text-sm text-muted-foreground">
+                Used for both job discovery and location scoring.
+              </p>
+              <div className="mt-5 max-w-xl">
+                <TagInput
                   id="locations"
+                  label="Preferred locations"
                   value={locations}
-                  onChange={(event) => setLocations(event.target.value)}
-                  placeholder="Bengaluru, Remote, India"
-                  className="h-10 rounded-xl bg-background"
+                  onChange={(next) => {
+                    markEdited();
+                    setLocations(next);
+                  }}
+                  placeholder="Add a city, region, or Remote"
                 />
               </div>
-            </div>
-          </section>
+            </section>
 
-          <section className="surface-panel p-5 sm:p-6">
-            <h2 className="font-semibold tracking-[-0.02em]">Companies and exclusions</h2>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Reputation is assessed by a free OpenRouter model using the same role-independent rubric for every company.
-            </p>
-            <div className="mt-5 flex flex-wrap gap-2">
-              {([
-                ["all", "All companies"],
-                ["top_reputed", "Top reputed (AI)"],
-                ["selected_tiers", "Choose AI tiers"],
-              ] as const).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  aria-pressed={companyFilterMode === mode}
-                  onClick={() => setCompanyFilterMode(mode)}
-                  className={cn(
-                    "rounded-xl border px-3 py-2 text-sm font-medium transition-colors",
-                    companyFilterMode === mode
-                      ? "border-primary/25 bg-primary/8 text-primary"
-                      : "border-border bg-background text-muted-foreground hover:border-primary/20 hover:text-foreground",
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <fieldset className="mt-5">
-              <legend className="text-sm font-medium">Eligible reputation tiers</legend>
-              <div className="mt-2 flex flex-wrap gap-2">
-                {COMPANY_TIERS.map(([tier, label]) => {
-                  const selected = companyTiers.includes(tier);
-                  return (
-                    <button
-                      key={tier}
-                      type="button"
-                      disabled={companyFilterMode !== "selected_tiers"}
-                      aria-pressed={selected}
-                      onClick={() => toggleTier(tier)}
-                      className={cn(
-                        "rounded-xl border px-3 py-2 text-sm font-medium transition-colors",
-                        selected
-                          ? "border-primary/25 bg-primary/8 text-primary"
-                          : "border-border bg-background text-muted-foreground hover:border-primary/20 hover:text-foreground"
-                      )}
-                    >
-                      {selected && <Check className="mr-1 inline size-3.5" />}
-                      {label}
-                    </button>
-                  );
-                })}
+            <section className="surface-panel p-5 sm:p-6">
+              <h2 className="font-semibold tracking-[-0.02em]">Companies and exclusions</h2>
+              <p className="mt-1 text-sm text-muted-foreground">
+                Control which employers appear in your ranked shortlist.
+              </p>
+              <div
+                role="radiogroup"
+                aria-label="Company focus mode"
+                className="mt-5 flex flex-wrap gap-2"
+              >
+                {([
+                  ["all", "All companies"],
+                  ["top_reputed", "Top reputed employers"],
+                  ["selected_tiers", "Choose reputation tiers"],
+                ] as const).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="radio"
+                    aria-checked={companyFilterMode === mode}
+                    onClick={() => {
+                      markEdited();
+                      setCompanyFilterMode(mode);
+                    }}
+                    className={cn(
+                      "rounded-xl border px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+                      companyFilterMode === mode
+                        ? "border-primary/25 bg-primary/8 text-primary"
+                        : "border-border bg-background text-muted-foreground hover:border-primary/20 hover:text-foreground",
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
-            </fieldset>
-            <div className="mt-5 grid gap-5 lg:grid-cols-3">
-              <div className="space-y-2">
-                <Label htmlFor="preferred-companies">Preferred companies</Label>
-                <Input
+              <fieldset className="mt-5">
+                <legend className="text-sm font-medium">
+                  {companyFilterMode === "top_reputed"
+                    ? "Included reputation tiers (read-only)"
+                    : "Eligible reputation tiers"}
+                </legend>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {COMPANY_TIERS.map((tier) => {
+                    const selected = displayedTiers.includes(tier);
+                    const readOnly = companyFilterMode !== "selected_tiers";
+                    return (
+                      <button
+                        key={tier}
+                        type="button"
+                        disabled={readOnly}
+                        aria-pressed={selected}
+                        onClick={() => toggleTier(tier)}
+                        className={cn(
+                          "rounded-xl border px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-default disabled:opacity-70",
+                          selected
+                            ? "border-primary/25 bg-primary/8 text-primary"
+                            : "border-border bg-background text-muted-foreground hover:border-primary/20 hover:text-foreground",
+                        )}
+                      >
+                        {selected && <Check className="mr-1 inline size-3.5" />}
+                        {companyTierLabel(tier)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </fieldset>
+              <div className="mt-5 grid gap-5 lg:grid-cols-3">
+                <TagInput
                   id="preferred-companies"
+                  label="Preferred companies"
                   value={preferredCompanies}
-                  onChange={(event) => setPreferredCompanies(event.target.value)}
+                  onChange={(next) => {
+                    markEdited();
+                    setPreferredCompanies(next);
+                  }}
                   placeholder="OpenAI, Anthropic, Google"
-                  className="h-10 rounded-xl bg-background"
                 />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="excluded-companies">Excluded companies</Label>
-                <Input
+                <TagInput
                   id="excluded-companies"
+                  label="Excluded companies"
                   value={excludedCompanies}
-                  onChange={(event) => setExcludedCompanies(event.target.value)}
+                  onChange={(next) => {
+                    markEdited();
+                    setExcludedCompanies(next);
+                  }}
                   placeholder="Deloitte, staffing agency"
-                  className="h-10 rounded-xl bg-background"
+                />
+                <TagInput
+                  id="excluded-titles"
+                  label="Excluded job titles"
+                  value={excludedTitles}
+                  onChange={(next) => {
+                    markEdited();
+                    setExcludedTitles(next);
+                  }}
+                  placeholder="Titles or work you do not want"
                 />
               </div>
-              <div className="space-y-2">
-                <Label htmlFor="excluded-titles">Excluded job titles</Label>
-                <Input
-                  id="excluded-titles"
-                  value={excludedTitles}
-                  onChange={(event) => setExcludedTitles(event.target.value)}
-                  placeholder="Titles or work you do not want"
-                  className="h-10 rounded-xl bg-background"
-                />
+            </section>
+
+            {error && (
+              <p role="alert" className="text-sm text-destructive">
+                {error}
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-3">
+              {saved && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center gap-3 text-sm font-medium text-success-fg"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Check className="size-4" />
+                    Saved
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="rounded-xl"
+                    disabled={triggering}
+                    onClick={() => void triggerRun()}
+                  >
+                    {triggering ? (
+                      <LoaderCircle className="animate-spin" data-icon="inline-start" />
+                    ) : (
+                      <RefreshCw className="size-3.5" data-icon="inline-start" />
+                    )}
+                    {triggering ? "Starting…" : "Re-rank now?"}
+                  </Button>
+                </div>
+              )}
+              <Button
+                type="submit"
+                size="lg"
+                className="h-10 rounded-xl px-5"
+                disabled={saving || !token || !isDirty}
+              >
+                {saving ? (
+                  <LoaderCircle className="animate-spin" data-icon="inline-start" />
+                ) : (
+                  <Save data-icon="inline-start" />
+                )}
+                {saving ? "Saving…" : "Save preferences"}
+              </Button>
+            </div>
+          </form>
+
+          {/* Account Section (P0-6) */}
+          {!desktopMode && (
+            <section className="surface-panel p-5 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="font-semibold tracking-[-0.02em]">Account</h2>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    {userEmail ? `Signed in as ${userEmail}` : "Manage your session"}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="rounded-xl"
+                  onClick={() => void signOut({ callbackUrl: "/login" })}
+                >
+                  <LogOut className="size-4" data-icon="inline-start" />
+                  Sign out
+                </Button>
+              </div>
+            </section>
+          )}
+
+          {/* Sticky unsaved changes bar (P1-4) */}
+          {isDirty && (
+            <div
+              role="region"
+              aria-label="Unsaved changes"
+              className="sticky bottom-20 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card/95 px-4 py-3 shadow-lg backdrop-blur lg:bottom-4"
+            >
+              <span className="text-sm font-medium">You have unsaved changes</span>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="rounded-xl"
+                  onClick={discardChanges}
+                  disabled={saving}
+                >
+                  Discard
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="rounded-xl"
+                  onClick={() => void savePreferences()}
+                  disabled={saving || !token}
+                >
+                  {saving ? (
+                    <LoaderCircle className="animate-spin" data-icon="inline-start" />
+                  ) : (
+                    <Save className="size-3.5" data-icon="inline-start" />
+                  )}
+                  {saving ? "Saving…" : "Save"}
+                </Button>
               </div>
             </div>
-          </section>
-
-          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-          <div className="flex items-center justify-end gap-3">
-            {saved && <span className="flex items-center gap-1.5 text-sm font-medium text-emerald-700"><Check className="size-4" />Saved</span>}
-            <Button type="submit" size="lg" className="h-10 rounded-xl px-5" disabled={saving || !token}>
-              {saving ? <LoaderCircle className="animate-spin" data-icon="inline-start" /> : <Save data-icon="inline-start" />}
-              {saving ? "Saving…" : "Save preferences"}
-            </Button>
-          </div>
-        </form>
+          )}
+        </div>
       )}
     </AppShell>
   );

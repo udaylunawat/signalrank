@@ -10,6 +10,7 @@ import {
   FileText,
   KeyRound,
   LoaderCircle,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   UploadCloud,
@@ -20,6 +21,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
 import { isDesktopMode } from "@/lib/desktop";
+import { friendlyError, RESUME_ACCEPT, RESUME_ACCEPT_LABEL } from "@/lib/ui-constants";
 import { cn } from "@/lib/utils";
 import type { DesktopStatus } from "@/types";
 
@@ -35,6 +37,8 @@ export default function DesktopSetupPage() {
   const [apiKey, setApiKey] = useState("");
   const [resume, setResume] = useState<File | null>(null);
   const [loading, setLoading] = useState(true);
+  const [bootFailed, setBootFailed] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const [savingKey, setSavingKey] = useState(false);
   const [restoringKey, setRestoringKey] = useState(false);
   const [skippedProvider, setSkippedProvider] = useState(false);
@@ -69,39 +73,44 @@ export default function DesktopSetupPage() {
   }, []);
 
   useEffect(() => {
+    const preventWindowDrop = (event: DragEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener("dragover", preventWindowDrop);
+    window.addEventListener("drop", preventWindowDrop);
+    return () => {
+      window.removeEventListener("dragover", preventWindowDrop);
+      window.removeEventListener("drop", preventWindowDrop);
+    };
+  }, []);
+
+  const boot = useCallback(async () => {
+    setLoading(true);
+    setBootFailed(false);
+    setError("");
+    try {
+      const activeToken = await ensureSession();
+      const nextStatus = await refreshStatus(activeToken);
+      if (nextStatus.onboarding_complete) {
+        window.location.replace("/dashboard");
+      } else if (nextStatus.resume_uploaded) {
+        router.replace("/onboarding");
+      }
+    } catch (bootError) {
+      setBootFailed(true);
+      setError(friendlyError(bootError, "local connection").message);
+    } finally {
+      setLoading(false);
+    }
+  }, [ensureSession, refreshStatus, router]);
+
+  useEffect(() => {
     if (!isDesktopMode()) {
       router.replace("/");
       return;
     }
-    let active = true;
-    async function boot() {
-      try {
-        const activeToken = await ensureSession();
-        if (active) {
-          const nextStatus = await refreshStatus(activeToken);
-          if (nextStatus.onboarding_complete) {
-            window.location.replace("/dashboard");
-          } else if (nextStatus.resume_uploaded) {
-            router.replace("/onboarding");
-          }
-        }
-      } catch (bootError) {
-        if (active) {
-          setError(
-            bootError instanceof Error
-              ? bootError.message
-              : "The local backend is not ready.",
-          );
-        }
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
     void boot();
-    return () => {
-      active = false;
-    };
-  }, [ensureSession, refreshStatus, router]);
+  }, [boot, router]);
 
   const activeStep = useMemo(() => {
     if (!status?.provider_configured && !skippedProvider) return 0;
@@ -126,11 +135,7 @@ export default function DesktopSetupPage() {
           : "OpenRouter key validated for this session. The operating system credential store was unavailable, so you will need to enter it again after restarting.",
       );
     } catch (saveError) {
-      setError(
-        saveError instanceof Error
-          ? saveError.message
-          : "OpenRouter could not validate that key.",
-      );
+      setError(friendlyError(saveError, "API key validation").message);
     } finally {
       setSavingKey(false);
     }
@@ -151,11 +156,7 @@ export default function DesktopSetupPage() {
       await refreshStatus(activeToken);
       router.push("/onboarding");
     } catch (uploadError) {
-      setError(
-        uploadError instanceof Error
-          ? uploadError.message
-          : "The resume could not be processed.",
-      );
+      setError(friendlyError(uploadError, "resume upload").message);
     } finally {
       setUploading(false);
     }
@@ -171,11 +172,7 @@ export default function DesktopSetupPage() {
       await refreshStatus(activeToken);
       setNotice("Saved OpenRouter key unlocked for this session.");
     } catch (restoreError) {
-      setError(
-        restoreError instanceof Error
-          ? restoreError.message
-          : "The saved OpenRouter key could not be unlocked.",
-      );
+      setError(friendlyError(restoreError, "saved key").message);
     } finally {
       setRestoringKey(false);
     }
@@ -206,37 +203,52 @@ export default function DesktopSetupPage() {
           </p>
         </section>
 
-        <div className="mt-8 grid gap-3 sm:grid-cols-3">
-          {["OpenRouter", "Resume and profile", "First scan"].map(
-            (label, index) => (
-              <div
-                key={label}
-                className={cn(
-                  "rounded-2xl border px-4 py-3 text-sm font-medium",
-                  activeStep === index
-                    ? "border-primary/25 bg-primary/7 text-primary"
-                    : activeStep > index
-                      ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
-                      : "border-border bg-white/60 text-muted-foreground",
-                )}
-              >
-                <span className="mr-2 inline-grid size-5 place-items-center rounded-full bg-white/80 text-[11px] shadow-sm">
-                  {activeStep > index ? <Check className="size-3" /> : index + 1}
-                </span>
-                {label}
-              </div>
-            ),
-          )}
-        </div>
+        <nav aria-label="Setup steps" className="mt-8">
+          <ol className="grid gap-3 sm:grid-cols-3">
+            {["OpenRouter", "Resume and profile", "First scan"].map(
+              (label, index) => (
+                <li
+                  key={label}
+                  aria-current={activeStep === index ? "step" : undefined}
+                  className={cn(
+                    "rounded-2xl border px-4 py-3 text-sm font-medium",
+                    activeStep === index
+                      ? "border-primary/25 bg-primary/7 text-primary"
+                      : activeStep > index
+                        ? "border-success-border bg-success-bg text-success-fg"
+                        : "border-border bg-muted/40 text-muted-foreground",
+                  )}
+                >
+                  <span className="mr-2 inline-grid size-5 place-items-center rounded-full bg-card text-[11px] shadow-sm">
+                    {activeStep > index ? <Check className="size-3" /> : index + 1}
+                  </span>
+                  {label}
+                </li>
+              ),
+            )}
+          </ol>
+        </nav>
 
         <section className="surface-panel mt-5 p-5 sm:p-7">
           {loading ? (
-            <div className="grid min-h-72 place-items-center text-center">
+            <div className="grid min-h-72 place-items-center text-center" role="status">
               <div>
                 <LoaderCircle className="mx-auto size-6 animate-spin text-primary" />
                 <p className="mt-3 text-sm text-muted-foreground">
                   Starting the protected local session…
                 </p>
+              </div>
+            </div>
+          ) : bootFailed ? (
+            <div className="grid min-h-72 place-items-center text-center">
+              <div className="max-w-sm space-y-4">
+                <p className="text-sm text-muted-foreground">
+                  Could not connect to the local SignalRank service.
+                </p>
+                <Button type="button" onClick={() => void boot()} className="rounded-xl">
+                  <RotateCcw className="size-4" data-icon="inline-start" />
+                  Retry connection
+                </Button>
               </div>
             </div>
           ) : activeStep === 0 ? (
@@ -251,19 +263,6 @@ export default function DesktopSetupPage() {
                 The local backend validates the key before saving it to your operating
                 system credential store. SignalRank never stores it in the local database.
               </p>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="mt-3 rounded-xl text-muted-foreground"
-                onClick={() => void restoreProvider()}
-                disabled={restoringKey}
-              >
-                {restoringKey && (
-                  <LoaderCircle className="animate-spin" data-icon="inline-start" />
-                )}
-                {restoringKey ? "Unlocking saved key…" : "Use saved key"}
-              </Button>
               <div className="mt-6 space-y-2">
                 <Label htmlFor="openrouter-key">OpenRouter API key</Label>
                 <Input
@@ -273,10 +272,23 @@ export default function DesktopSetupPage() {
                   onChange={(event) => setApiKey(event.target.value)}
                   autoComplete="off"
                   placeholder="sk-or-v1-…"
-                  className="h-11 rounded-xl bg-white"
+                  className="h-11 rounded-xl bg-background"
                   required
                 />
               </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="mt-2 rounded-xl text-muted-foreground"
+                onClick={() => void restoreProvider()}
+                disabled={restoringKey}
+              >
+                {restoringKey && (
+                  <LoaderCircle className="animate-spin" data-icon="inline-start" />
+                )}
+                {restoringKey ? "Unlocking saved key…" : "Use saved key"}
+              </Button>
               <div className="mt-4 flex gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200">
                 <ShieldCheck className="mt-0.5 size-4 shrink-0" />
                 <p>
@@ -307,7 +319,7 @@ export default function DesktopSetupPage() {
                   setSkippedProvider(true);
                 }}
               >
-                Skip for now (use built-in hybrid parser)
+                Skip, use basic parsing
               </Button>
             </form>
           ) : activeStep === 1 ? (
@@ -323,14 +335,38 @@ export default function DesktopSetupPage() {
               <p className="mt-2 text-sm leading-6 text-muted-foreground">
                 {status?.resume_uploaded
                   ? "Your resume is already stored locally. Review the extracted signals and search preferences before the first scan."
-                  : "Upload a PDF, DOCX, or TXT resume. It is stored in your local SignalRank data directory."}
+                  : `Upload a ${RESUME_ACCEPT_LABEL} resume. It is stored in your local SignalRank data directory.`}
               </p>
 
               {!status?.resume_uploaded && (
-                <label className="mt-6 flex min-h-48 cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-border bg-muted/35 p-6 text-center transition-colors hover:border-primary/30">
+                <label
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    setDragActive(true);
+                  }}
+                  onDragLeave={() => setDragActive(false)}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    setDragActive(false);
+                    const dropped = event.dataTransfer.files?.[0] ?? null;
+                    if (!dropped) return;
+                    setResume(dropped);
+                    setError(
+                      dropped.size > MAX_RESUME_SIZE
+                        ? "That file is larger than 10 MB. Choose a smaller resume."
+                        : "",
+                    );
+                  }}
+                  className={cn(
+                    "mt-6 flex min-h-48 cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed p-6 text-center transition-colors focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-background",
+                    dragActive || resume
+                      ? "border-primary/45 bg-primary/8"
+                      : "border-border bg-muted/35 hover:border-primary/30",
+                  )}
+                >
                   <Input
                     type="file"
-                    accept=".pdf,.docx,.txt"
+                    accept={RESUME_ACCEPT}
                     onChange={(event) => {
                       const file = event.target.files?.[0] ?? null;
                       setResume(file);
@@ -342,7 +378,7 @@ export default function DesktopSetupPage() {
                     }}
                     className="sr-only"
                   />
-                  <span className="grid size-11 place-items-center rounded-2xl bg-white text-primary shadow-sm ring-1 ring-border/70">
+                  <span className="grid size-11 place-items-center rounded-2xl bg-card text-primary shadow-sm ring-1 ring-border/70">
                     <UploadCloud className="size-5" />
                   </span>
                   <span className="mt-3 text-sm font-semibold">
@@ -356,7 +392,7 @@ export default function DesktopSetupPage() {
 
               {!status?.provider_configured && (
                 <div className="mt-4 flex items-center justify-between rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs text-muted-foreground">
-                  <span>Using built-in hybrid parser (OpenRouter can be added later in Settings).</span>
+                  <span>Using basic parsing (OpenRouter can be added later in Settings).</span>
                   <Button
                     type="button"
                     variant="link"
@@ -399,19 +435,19 @@ export default function DesktopSetupPage() {
                 <Check className="size-5" />
               </span>
               <h2 className="mt-5 text-xl font-semibold tracking-[-0.03em]">
-                Ready to scrape and rank locally
+                Ready to find and rank jobs locally
               </h2>
               <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                SignalRank will scrape supported public job sources, store the results
+                SignalRank will search supported public job sources, store the results
                 locally, and rank them against your profile.
               </p>
               <div className="mt-6 grid grid-cols-3 gap-2 text-xs font-medium text-muted-foreground">
                 {[
-                  ["1", "Scrape"],
-                  ["2", "Normalize"],
+                  ["1", "Find"],
+                  ["2", "Clean"],
                   ["3", "Rank"],
                 ].map(([number, label]) => (
-                  <div key={number} className="rounded-xl border border-border bg-white p-3">
+                  <div key={number} className="rounded-xl border border-border bg-card p-3">
                     <span className="text-primary">{number}</span> · {label}
                   </div>
                 ))}
@@ -436,7 +472,11 @@ export default function DesktopSetupPage() {
               <span>{error}</span>
             </div>
           )}
-          {notice && <p className="mx-auto mt-4 max-w-xl text-sm text-amber-800">{notice}</p>}
+          {notice && (
+            <p role="status" className="mx-auto mt-4 max-w-xl text-sm text-success-fg">
+              {notice}
+            </p>
+          )}
         </section>
       </div>
     </main>
