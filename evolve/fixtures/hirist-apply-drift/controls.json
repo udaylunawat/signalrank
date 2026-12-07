@@ -1,0 +1,35 @@
+[
+  {
+    "tag": "button",
+    "type": "button",
+    "role": "button",
+    "id": null,
+    "testid": "follow-btn",
+    "aria_controls": null,
+    "accessible_name": "Follow Company",
+    "text": "Follow Company",
+    "classes": []
+  },
+  {
+    "tag": "button",
+    "type": "button",
+    "role": "button",
+    "id": null,
+    "testid": "save-btn",
+    "aria_controls": null,
+    "accessible_name": "Save Job",
+    "text": "Save Job",
+    "classes": []
+  },
+  {
+    "tag": "button",
+    "type": "button",
+    "role": "button",
+    "id": null,
+    "testid": "hirist-apply-cta",
+    "aria_controls": null,
+    "accessible_name": "Apply Now",
+    "text": "Apply Now",
+    "classes": ["cta-primary"]
+  }
+]

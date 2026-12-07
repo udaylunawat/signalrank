@@ -1,0 +1,6 @@
+- main:
+  - heading "Senior Automation Engineer" [level=1]
+  - textbox "First Name"
+  - textbox "Email"
+  - button "Cancel"
+  - button "Send Application"

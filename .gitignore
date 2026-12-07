@@ -1,0 +1,15 @@
+private/
+sources/
+artifacts/
+*.zip
+.venv/
+__pycache__/
+*.py[cod]
+*.sqlite*
+*.db*
+.env*
+node_modules/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+tools/

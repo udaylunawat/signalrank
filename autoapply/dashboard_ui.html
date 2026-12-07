@@ -1,0 +1,2767 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AutoApply Control &amp; Assistance Dashboard</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-muted: #f1f5f9;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-subtle: #64748b;
+      --primary: #4f46e5;
+      --primary-hover: #4338ca;
+      --primary-soft: #eef2ff;
+      --success: #059669;
+      --success-soft: #ecfdf5;
+      --warning: #d97706;
+      --warning-soft: #fffbeb;
+      --danger: #dc2626;
+      --danger-soft: #fef2f2;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.07);
+      --radius: 12px;
+      --radius-sm: 8px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app-shell {
+      display: grid;
+      grid-template-columns: 248px 1fr;
+      min-height: 100vh;
+    }
+
+    .sidebar {
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 20px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 8px;
+    }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #4f46e5 0%, #6366f1 100%);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      box-shadow: 0 2px 6px rgba(79, 70, 229, 0.25);
+    }
+    .brand-title {
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-subtle);
+    }
+
+    .nav-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .nav-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .nav-btn:hover {
+      background: var(--surface-muted);
+      color: var(--text);
+    }
+    .nav-btn.active {
+      background: var(--primary-soft);
+      color: var(--primary);
+      font-weight: 600;
+      border-color: #e0e7ff;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 22px;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--surface-muted);
+      color: var(--text-muted);
+    }
+    .badge.alert {
+      background: var(--danger);
+      color: #fff;
+    }
+
+    .sidebar-footer {
+      margin-top: auto;
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .conn-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+      margin-right: 6px;
+    }
+    .conn-dot.offline { background: var(--warning); }
+
+    .main {
+      padding: 28px 32px 48px;
+      max-width: 1220px;
+      width: 100%;
+    }
+
+    .page-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    .page-title {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .page-subtitle {
+      margin: 2px 0 0;
+      color: var(--text-subtle);
+      font-size: 13px;
+    }
+
+    .view { display: none; }
+    .view.active { display: block; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow-sm);
+    }
+    .card-title {
+      margin: 0 0 12px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-subtle);
+      margin-bottom: 6px;
+    }
+    .kpi-value {
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+    .kpi-meta {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .portal-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .portal-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .portal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .portal-metrics {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .portal-metric-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .budget-bar {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .budget-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--primary);
+      transition: width 0.2s ease;
+    }
+    .budget-fill.warn { background: var(--warning); }
+    .budget-fill.danger { background: var(--danger); }
+    .portal-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    .quick-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow-sm);
+    }
+    .quick-controls-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .drift-card {
+      margin-bottom: 24px;
+      border-color: #fde68a;
+      border-left: 4px solid var(--warning);
+    }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+    }
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .action-btn-group {
+      display: inline-flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+    .pill-success { background: var(--success-soft); color: var(--success); border-color: #a7f3d0; }
+    .pill-warning { background: var(--warning-soft); color: var(--warning); border-color: #fde68a; }
+    .pill-danger { background: var(--danger-soft); color: var(--danger); border-color: #fecaca; }
+    .pill-primary { background: var(--primary-soft); color: var(--primary); border-color: #c7d2fe; }
+    .pill-muted { background: var(--surface-muted); color: var(--text-muted); border-color: var(--border); }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1.1fr 1.9fr;
+      gap: 18px;
+      margin-bottom: 24px;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px 16px;
+    }
+    .form-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px 16px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .field.full { grid-column: 1 / -1; }
+    .field label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+    input[type="text"],
+    input[type="email"],
+    input[type="number"],
+    input[type="date"],
+    select,
+    textarea {
+      width: 100%;
+      padding: 8px 11px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      font-family: inherit;
+      font-size: 13.5px;
+      color: var(--text);
+      background: var(--surface);
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+    }
+    textarea { resize: vertical; min-height: 70px; }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:hover { background: var(--surface-muted); }
+    .btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-danger {
+      background: var(--danger-soft);
+      border-color: #fecaca;
+      color: var(--danger);
+    }
+    .btn-danger:hover { background: #fee2e2; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface-muted);
+      font-size: 11.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--text-subtle);
+    }
+    tr:last-child td { border-bottom: none; }
+
+    .handover-list {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .handover-card {
+      background: var(--surface);
+      border: 1px solid #c7d2fe;
+      border-left: 4px solid var(--primary);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow-md);
+    }
+    .handover-card.gate {
+      border-left-color: var(--warning);
+      border-color: #fde68a;
+    }
+    .handover-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .option-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 10px 0;
+    }
+    .chip-btn {
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-muted);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .chip-btn.selected {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+      color: var(--primary);
+      font-weight: 600;
+    }
+
+    .skill-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .skill-row {
+      display: grid;
+      grid-template-columns: 1fr 140px auto;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .pref-section {
+      margin-bottom: 20px;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+
+    .toast {
+      position: fixed;
+      right: 24px;
+      bottom: 24px;
+      background: var(--text);
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: var(--radius-sm);
+      box-shadow: var(--shadow-md);
+      font-size: 13px;
+      font-weight: 500;
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(8px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 50;
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 36px 20px;
+      color: var(--text-subtle);
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.35);
+      display: none;
+      place-items: center;
+      z-index: 40;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: grid; }
+    .modal-card {
+      background: var(--surface);
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-md);
+      width: 100%;
+      max-width: 480px;
+      padding: 20px;
+    }
+
+    @media (max-width: 980px) {
+      .app-shell { grid-template-columns: 1fr; }
+      .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
+      .kpi-grid, .portal-grid, .two-col, .form-grid, .form-grid-3 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">AA</div>
+        <div>
+          <div class="brand-title">AutoApply</div>
+          <div class="brand-sub">Local Control &amp; Gates</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="Dashboard sections">
+        <button class="nav-btn active" data-view="overview" type="button">
+          <span>Overview</span>
+        </button>
+        <button class="nav-btn" data-view="inbox" type="button">
+          <span>Assistance Inbox</span>
+          <span class="badge" id="inboxBadge">0</span>
+        </button>
+        <button class="nav-btn" data-view="preferences" type="button">
+          <span>Candidate Preferences</span>
+        </button>
+        <button class="nav-btn" data-view="qa" type="button">
+          <span>Saved Q&amp;A Bank</span>
+          <span class="badge" id="qaBadge">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div><span class="conn-dot" id="sseDot"></span><span id="sseStatus">Live SSE connected</span></div>
+        <div class="mono" id="candidateLabel" style="margin-top:6px; word-break:break-word;"></div>
+        <label class="toggle-row" for="alertsToggle">
+          <input type="checkbox" id="alertsToggle" />
+          <span>Sound &amp; Desktop Alerts</span>
+        </label>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- OVERVIEW -->
+      <section class="view active" id="view-overview">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Pilot Overview</h1>
+            <p class="page-subtitle" id="overviewPathSub">Loopback control plane for Playwright AutoApply</p>
+          </div>
+          <button class="btn" id="refreshBtn" type="button">Refresh State</button>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="card">
+            <div class="kpi-label">Confirmed Submissions</div>
+            <div class="kpi-value" id="kpiConfirmed">0</div>
+            <div class="kpi-meta" id="kpiConfirmedMeta">From ledger + reconciliations</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Active Batch</div>
+            <div class="kpi-value" id="kpiBatch" style="font-size:18px; padding-top:4px;">None</div>
+            <div class="kpi-meta" id="kpiBatchMeta">No active batch</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Saved Q&amp;A Rules</div>
+            <div class="kpi-value" id="kpiQaCount">0</div>
+            <div class="kpi-meta" id="kpiQaMeta">0 saved answers · 0 LLM calls saved</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Pending Assistance</div>
+            <div class="kpi-value" id="kpiPending">0</div>
+            <div class="kpi-meta">CAPTCHA / Login / OTP / Questions</div>
+          </div>
+        </div>
+
+        <div class="quick-controls" id="quickControlsBar">
+          <div style="display:flex; align-items:center; gap:10px;">
+            <strong style="font-size:13.5px;">Quick Controls</strong>
+            <span class="pill pill-muted" id="pendingControlsPill">0 queued</span>
+          </div>
+          <div class="quick-controls-actions">
+            <button class="btn btn-sm" id="btnDryRun" type="button">Dry-Run Preflight</button>
+            <button class="btn btn-primary btn-sm" id="btnRunBatch" type="button">Run Authorized Batch</button>
+            <button class="btn btn-sm" id="btnDiscoverHiringCafe" type="button">Discover HiringCafe</button>
+            <button class="btn btn-danger btn-sm" id="btnPauseAll" type="button">Pause All Portals</button>
+          </div>
+        </div>
+
+        <div class="portal-grid" id="portalGrid"></div>
+
+        <div class="card drift-card" id="selectorDriftCard" style="display:none;">
+          <div class="card-title">
+            <span>Selector Drift Alerts</span>
+            <span class="pill pill-warning" id="selectorDriftCountPill">0 alerts</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Portal</th>
+                  <th>Control</th>
+                  <th>Fallback Tier</th>
+                  <th>Timestamp</th>
+                </tr>
+              </thead>
+              <tbody id="selectorDriftTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="assistedAtsCard" style="display:none; margin-bottom:24px;">
+          <div class="card-title" style="flex-wrap:wrap; gap:10px;">
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+              <span>Assisted ATS Queue (Workday / Custom — No Auto Account Creation)</span>
+              <span class="pill pill-primary" id="assistedAtsCountPill">0 queued</span>
+              <span id="assistedAtsSummary" style="font-size:12px; color:var(--text-subtle);"></span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <select id="assistedAtsStatusFilter" aria-label="Assisted ATS status filter" style="width:auto; padding:4px 8px; font-size:12px; border-radius:6px; border:1px solid var(--border); background:var(--surface); color:var(--text);">
+                <option value="manual_apply_recommended">Pending</option>
+                <option value="applied_manual">Applied</option>
+                <option value="dismissed">Dismissed</option>
+                <option value="all">All</option>
+              </select>
+              <button class="btn btn-sm" id="btnOpenNext5Assisted" type="button">Open Next 5 Tabs</button>
+              <button class="btn btn-primary btn-sm" id="btnCopySimplifySync" type="button">Copy Simplify Sync</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Role &amp; Company</th>
+                  <th>ATS</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="assistedAtsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-title">Rotate Batch</div>
+            <form id="rotateBatchForm" class="form-grid">
+              <div class="field full">
+                <label for="batchIdInput">New Batch ID</label>
+                <input type="text" id="batchIdInput" placeholder="e.g. batch-2026-12-04-a" required />
+              </div>
+              <div class="field">
+                <label for="limitHirist">Hirist Limit</label>
+                <input type="number" id="limitHirist" min="0" value="1" />
+              </div>
+              <div class="field">
+                <label for="limitNaukri">Naukri Limit</label>
+                <input type="number" id="limitNaukri" min="0" value="1" />
+              </div>
+              <div class="field">
+                <label for="limitCutshort">Cutshort Limit</label>
+                <input type="number" id="limitCutshort" min="0" value="1" />
+              </div>
+              <div class="field">
+                <label for="limitInstahyre">Instahyre Limit</label>
+                <input type="number" id="limitInstahyre" min="0" value="0" />
+              </div>
+              <div class="field">
+                <label for="limitGreenhouse">Greenhouse Limit (optional)</label>
+                <input type="number" id="limitGreenhouse" min="0" value="0" />
+              </div>
+              <div class="field">
+                <label for="limitLever">Lever Limit (optional)</label>
+                <input type="number" id="limitLever" min="0" value="0" />
+              </div>
+              <div class="field">
+                <label for="limitAshby">Ashby Limit (optional)</label>
+                <input type="number" id="limitAshby" min="0" value="0" />
+              </div>
+              <div class="field">
+                <label for="limitWorkday">Workday Limit (optional)</label>
+                <input type="number" id="limitWorkday" min="0" value="0" />
+              </div>
+              <div class="field full">
+                <label for="batchDeferredInput">Deferred Portals (comma-separated)</label>
+                <input type="text" id="batchDeferredInput" value="instahyre" />
+              </div>
+              <div class="field full">
+                <label for="batchAuthInput">Authorization Note</label>
+                <input type="text" id="batchAuthInput" placeholder="Approved pilot batch" required />
+              </div>
+              <div class="field full">
+                <button class="btn btn-primary" type="submit">Advance Batch</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span>Recent Attempts</span>
+              <span class="pill pill-muted" id="attemptsCountPill">0 attempts</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Key</th>
+                    <th>Portal</th>
+                    <th>Status</th>
+                    <th>Timestamp</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="attemptsTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ASSISTANCE INBOX -->
+      <section class="view" id="view-inbox">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Assistance Inbox</h1>
+            <p class="page-subtitle">Human-in-the-loop gates: CAPTCHA, Login, OTP, and Unknown Form Questions</p>
+          </div>
+        </div>
+        <div id="handoverContainer" class="handover-list"></div>
+      </section>
+
+      <!-- CANDIDATE PREFERENCES -->
+      <section class="view" id="view-preferences">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Candidate Preferences</h1>
+            <p class="page-subtitle">Stored atomically in pilot-ledger.json for portal form auto-fill</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn" id="exportProfileBtn" type="button">Export JSON</button>
+            <button class="btn" id="importProfileBtn" type="button">Import JSON</button>
+            <input type="file" id="importProfileFile" accept="application/json,.json" hidden />
+            <button class="btn btn-primary" id="savePrefsTopBtn" type="button">Save Preferences</button>
+          </div>
+        </div>
+
+        <form id="preferencesForm">
+          <div class="card pref-section">
+            <div class="card-title">Identity &amp; Profile</div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="prefCandidate">Full Name</label>
+                <input type="text" id="prefCandidate" />
+              </div>
+              <div class="field">
+                <label for="prefEmail">Email</label>
+                <input type="email" id="prefEmail" />
+              </div>
+              <div class="field">
+                <label for="prefCollege">College / University</label>
+                <input type="text" id="prefCollege" />
+              </div>
+              <div class="field">
+                <label for="prefLinkedin">LinkedIn URL</label>
+                <input type="text" id="prefLinkedin" />
+              </div>
+              <div class="field">
+                <label for="prefFirstName">First Name (ATS)</label>
+                <input type="text" id="prefFirstName" placeholder="Optional override" />
+              </div>
+              <div class="field">
+                <label for="prefLastName">Last Name (ATS)</label>
+                <input type="text" id="prefLastName" placeholder="Optional override" />
+              </div>
+              <div class="field">
+                <label for="prefCurrentCompany">Current Company (ATS)</label>
+                <input type="text" id="prefCurrentCompany" />
+              </div>
+              <div class="field">
+                <label for="prefWorkAuth">Work Authorization (ATS)</label>
+                <input type="text" id="prefWorkAuth" placeholder="e.g. Authorized to work in India" />
+              </div>
+              <div class="field">
+                <label for="prefRequiresSponsorship">Requires Visa Sponsorship (ATS)</label>
+                <select id="prefRequiresSponsorship">
+                  <option value="">Select...</option>
+                  <option value="No">No</option>
+                  <option value="Yes">Yes</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="prefEeoDecline">Optional EEO Self-ID Policy</label>
+                <select id="prefEeoDecline">
+                  <option value="false">Leave optional EEO blank (Recommended)</option>
+                  <option value="true">Auto-select Decline to self-identify</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="card pref-section">
+            <div class="card-title">Compensation (LPA)</div>
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="prefCurrentCtc">Current CTC (LPA)</label>
+                <input type="text" id="prefCurrentCtc" />
+              </div>
+              <div class="field">
+                <label for="prefFixedCtc">Fixed CTC (LPA)</label>
+                <input type="text" id="prefFixedCtc" />
+              </div>
+              <div class="field">
+                <label for="prefVariableCtc">Variable / Bonus CTC (LPA)</label>
+                <input type="text" id="prefVariableCtc" />
+              </div>
+              <div class="field">
+                <label for="prefExpectedCtc">Expected CTC (LPA)</label>
+                <input type="text" id="prefExpectedCtc" />
+              </div>
+              <div class="field">
+                <label for="prefCtcNegotiable">CTC Negotiable</label>
+                <select id="prefCtcNegotiable">
+                  <option value="">Select...</option>
+                  <option value="Yes">Yes</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="card pref-section">
+            <div class="card-title">Notice Period &amp; Availability</div>
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="prefNoticeDays">Notice Days</label>
+                <input type="number" id="prefNoticeDays" min="0" />
+              </div>
+              <div class="field">
+                <label for="prefNoticeLabel">Notice Label</label>
+                <input type="text" id="prefNoticeLabel" placeholder="Immediate, 30 days, 2 months" />
+              </div>
+              <div class="field">
+                <label for="prefEmploymentStatus">Employment Status</label>
+                <input type="text" id="prefEmploymentStatus" placeholder="Employed / Serving Notice / Immediate" />
+              </div>
+              <div class="field">
+                <label for="prefServingNotice">Currently Serving Notice</label>
+                <select id="prefServingNotice">
+                  <option value="">Select...</option>
+                  <option value="Yes">Yes</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="prefLastWorkingDay">Last Working Day / Notice End Date</label>
+                <input type="date" id="prefLastWorkingDay" />
+              </div>
+              <div class="field">
+                <label for="prefNoticeNegotiable">Notice Negotiable / Buyout</label>
+                <select id="prefNoticeNegotiable">
+                  <option value="">Select...</option>
+                  <option value="Yes">Yes</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="card pref-section">
+            <div class="card-title">Location &amp; Work Mode</div>
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="prefCity">Current City</label>
+                <input type="text" id="prefCity" />
+              </div>
+              <div class="field">
+                <label for="prefPreferredLocations">Preferred Locations (comma-separated)</label>
+                <input type="text" id="prefPreferredLocations" placeholder="Bengaluru, Pune, Remote" />
+              </div>
+              <div class="field">
+                <label for="prefRelocationCities">Relocation Cities (comma-separated)</label>
+                <input type="text" id="prefRelocationCities" placeholder="Hyderabad, Gurugram" />
+              </div>
+              <div class="field">
+                <label for="prefWillingRelocate">Willing to Relocate</label>
+                <select id="prefWillingRelocate">
+                  <option value="">Select...</option>
+                  <option value="Yes">Yes</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="prefWorkMode">Work Mode</label>
+                <select id="prefWorkMode">
+                  <option value="">Select...</option>
+                  <option value="Remote">Remote</option>
+                  <option value="Hybrid">Hybrid</option>
+                  <option value="Onsite">Onsite</option>
+                  <option value="Flexible">Flexible</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="prefShiftFlexible">Shift Flexible</label>
+                <select id="prefShiftFlexible">
+                  <option value="">Select...</option>
+                  <option value="Yes">Yes</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="card pref-section">
+            <div class="card-title">
+              <span>Experience &amp; Skills</span>
+              <button class="btn btn-sm" id="addSkillRowBtn" type="button">+ Add Skill</button>
+            </div>
+            <div class="form-grid" style="margin-bottom:14px;">
+              <div class="field">
+                <label for="prefTotalExp">Total Experience (Years)</label>
+                <input type="text" id="prefTotalExp" />
+              </div>
+              <div class="field">
+                <label for="prefRelevantExp">Relevant Experience (Years)</label>
+                <input type="text" id="prefRelevantExp" />
+              </div>
+            </div>
+            <div class="field" style="margin-bottom:14px;">
+              <label>Skill Experience Years</label>
+              <div id="skillRowsContainer" class="skill-rows"></div>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="prefAchievements">Achievements</label>
+                <textarea id="prefAchievements"></textarea>
+              </div>
+              <div class="field">
+                <label for="prefIntroMessage">Intro Message</label>
+                <textarea id="prefIntroMessage"></textarea>
+              </div>
+            </div>
+          </div>
+
+          <div class="card pref-section" id="jobFiltersCard">
+            <div class="card-title">Job Filters &amp; Rate Pacing</div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="prefRateProfile">Pacing Profile</label>
+                <select id="prefRateProfile">
+                  <option value="balanced">Balanced — 1.5–3s gap, 60/hr</option>
+                  <option value="conservative">Conservative — 2–4s gap, 30/hr</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="prefMinSalaryLpa">Minimum Salary Floor (LPA)</label>
+                <input type="number" id="prefMinSalaryLpa" min="0" step="0.5" placeholder="e.g. 18" />
+              </div>
+              <div class="field">
+                <label for="prefExcludedCompanies">Excluded Companies (comma-separated)</label>
+                <input type="text" id="prefExcludedCompanies" placeholder="e.g. Acme Corp, Legacy Consulting" />
+              </div>
+              <div class="field">
+                <label for="prefExcludedKeywords">Excluded Title Keywords (comma-separated)</label>
+                <input type="text" id="prefExcludedKeywords" placeholder="e.g. Intern, Contract, PHP" />
+              </div>
+            </div>
+          </div>
+
+          <div style="display:flex; justify-content:flex-end;">
+            <button class="btn btn-primary" type="submit">Save Preferences</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- SAVED Q&A BANK -->
+      <section class="view" id="view-qa">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Saved Q&amp;A Bank</h1>
+            <p class="page-subtitle">Manage reusable answers for portal application questions</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn" id="exportQaProfileBtn" type="button">Export JSON</button>
+            <button class="btn" id="importQaProfileBtn" type="button">Import JSON</button>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:20px;">
+          <div class="card-title">Add Saved Answer</div>
+          <form id="addQaForm" class="form-grid-3">
+            <div class="field">
+              <label for="qaQuestionInput">Question</label>
+              <input type="text" id="qaQuestionInput" placeholder="e.g. Are you willing to relocate?" required />
+            </div>
+            <div class="field">
+              <label for="qaAnswerInput">Answer (comma-separated for multi-select)</label>
+              <input type="text" id="qaAnswerInput" placeholder="e.g. Yes" required />
+            </div>
+            <div class="field">
+              <label for="qaSiteInput">Portal</label>
+              <select id="qaSiteInput">
+                <option value="all">all</option>
+                <option value="naukri">naukri</option>
+                <option value="cutshort">cutshort</option>
+                <option value="hirist">hirist</option>
+                <option value="instahyre">instahyre</option>
+                <option value="hiringcafe">hiringcafe</option>
+                <option value="greenhouse">greenhouse</option>
+                <option value="lever">lever</option>
+                <option value="ashby">ashby</option>
+              </select>
+            </div>
+            <div class="field full" style="display:flex; flex-direction:row; justify-content:flex-end;">
+              <button class="btn btn-primary" type="submit">Add Saved Answer</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="toolbar">
+            <input type="text" id="qaSearchInput" placeholder="Search questions or answers..." style="max-width:320px;" />
+            <select id="qaPortalFilter" style="max-width:180px;">
+              <option value="all">All portals</option>
+              <option value="naukri">naukri</option>
+              <option value="cutshort">cutshort</option>
+              <option value="hirist">hirist</option>
+              <option value="instahyre">instahyre</option>
+              <option value="hiringcafe">hiringcafe</option>
+              <option value="greenhouse">greenhouse</option>
+              <option value="lever">lever</option>
+              <option value="ashby">ashby</option>
+            </select>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Question</th>
+                  <th>Answer(s)</th>
+                  <th>Portal</th>
+                  <th>Source</th>
+                  <th>Uses</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="qaTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="openrouterCacheCard" style="margin-top:18px;">
+          <div class="card-title">
+            <span>Learned OpenRouter Fact Mappings</span>
+            <div class="header-actions">
+              <span class="pill pill-muted" id="openrouterCacheSummaryPill">0 mappings · 0 LLM calls saved</span>
+              <button class="btn btn-sm" id="clearUnpinnedCacheBtn" type="button">Clear Unpinned</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Question &amp; Aliases</th>
+                  <th>Mapped Fact &amp; Live Preview</th>
+                  <th>Status &amp; Hits</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="openrouterCacheTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Reconcile Modal -->
+  <div class="modal-backdrop" id="reconcileModal">
+    <div class="modal-card">
+      <div class="card-title">
+        <span>Reconcile Unconfirmed Attempt</span>
+        <button class="btn btn-sm" id="closeReconcileModalBtn" type="button">Close</button>
+      </div>
+      <form id="reconcileForm" class="form-grid">
+        <input type="hidden" id="recAttemptId" />
+        <input type="hidden" id="recKey" />
+        <div class="field full">
+          <label for="recStatusObserved">Observed Status</label>
+          <select id="recStatusObserved" required>
+            <option value="not_applied_observed">not_applied_observed</option>
+            <option value="submitted_observed">submitted_observed</option>
+            <option value="closed_observed">closed_observed</option>
+          </select>
+        </div>
+        <div class="field full">
+          <label for="recEvidencePath">Evidence File Path</label>
+          <input type="text" id="recEvidencePath" placeholder="/path/to/screenshot-or-json" required />
+        </div>
+        <div class="field full">
+          <label for="recNote">Note</label>
+          <input type="text" id="recNote" placeholder="Optional reconciliation note" />
+        </div>
+        <div class="field full" style="display:flex; flex-direction:row; justify-content:flex-end; gap:8px;">
+          <button class="btn btn-primary" type="submit">Submit Reconciliation</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (() => {
+      const state = {
+        data: null,
+        activeView: 'overview',
+        editingQaId: null,
+      };
+
+      const el = (id) => document.getElementById(id);
+      const toastEl = el('toast');
+      let toastTimer = null;
+
+      function showToast(message) {
+        toastEl.textContent = message;
+        toastEl.classList.add('show');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+      }
+
+      // QOL.1: Sound & Desktop Alerts (Web Audio API chime, zero external audio)
+      const ALERTS_STORAGE_KEY = 'autoapply_alerts_enabled';
+      const alertsToggle = el('alertsToggle');
+      try {
+        alertsToggle.checked = localStorage.getItem(ALERTS_STORAGE_KEY) === '1';
+      } catch {}
+      alertsToggle.addEventListener('change', () => {
+        try {
+          localStorage.setItem(ALERTS_STORAGE_KEY, alertsToggle.checked ? '1' : '0');
+        } catch {}
+        if (alertsToggle.checked && 'Notification' in window && Notification.permission === 'default') {
+          try {
+            Notification.requestPermission().catch(() => null);
+          } catch {}
+        }
+      });
+
+      function playAlertChime() {
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          const ctx = new Ctx();
+          const now = ctx.currentTime;
+          const notes = [587.33, 880];
+          notes.forEach((freq, idx) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, now + idx * 0.12);
+            gain.gain.setValueAtTime(0.001, now + idx * 0.12);
+            gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.12 + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.12 + 0.16);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now + idx * 0.12);
+            osc.stop(now + idx * 0.12 + 0.18);
+          });
+          setTimeout(() => ctx.close().catch(() => null), 500);
+        } catch {}
+      }
+
+      function triggerHandoverAlert(detail = {}) {
+        if (!alertsToggle?.checked) return;
+        playAlertChime();
+        try {
+          if ('Notification' in window && Notification.permission === 'granted') {
+            const h = detail.handover || detail;
+            const site = h.site ? `[${h.site}] ` : '';
+            const kind = h.kind || 'assistance';
+            new Notification(`AutoApply ${site}${kind}`, {
+              body: h.questionText || h.instructions || h.reason || 'Human assistance requested.',
+            });
+          }
+        } catch {}
+      }
+
+      async function sendControl(action, payload = {}, toastMsg = 'Control queued') {
+        const res = await api('/api/control', {
+          method: 'POST',
+          body: JSON.stringify({ action, payload }),
+        });
+        showToast(toastMsg);
+        await loadState();
+        return res;
+      }
+
+      async function api(path, options = {}) {
+        const res = await fetch(path, {
+          headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+          ...options,
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(payload.error || `HTTP ${res.status}`);
+        }
+        return payload;
+      }
+
+      function switchView(viewName) {
+        state.activeView = viewName;
+        document.querySelectorAll('.nav-btn').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.view === viewName);
+        });
+        document.querySelectorAll('.view').forEach((sec) => {
+          sec.classList.toggle('active', sec.id === `view-${viewName}`);
+        });
+      }
+
+      document.querySelectorAll('.nav-btn').forEach((btn) => {
+        btn.addEventListener('click', () => switchView(btn.dataset.view));
+      });
+
+      function boolSelectValue(val) {
+        if (val === true || val === 'Yes' || val === 'yes' || val === 'true') return 'Yes';
+        if (val === false || val === 'No' || val === 'no' || val === 'false') return 'No';
+        return '';
+      }
+
+      function toListString(val) {
+        if (Array.isArray(val)) return val.join(', ');
+        return val ? String(val) : '';
+      }
+
+      function parseListString(val) {
+        return String(val || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+
+      function createSkillRow(skill = '', years = '') {
+        const row = document.createElement('div');
+        row.className = 'skill-row';
+        const nameInput = document.createElement('input');
+        nameInput.type = 'text';
+        nameInput.placeholder = 'Skill (e.g. Playwright)';
+        nameInput.value = skill;
+        nameInput.className = 'skill-name-input';
+
+        const yrsInput = document.createElement('input');
+        yrsInput.type = 'text';
+        yrsInput.placeholder = 'Years (e.g. 4)';
+        yrsInput.value = years;
+        yrsInput.className = 'skill-years-input';
+
+        const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.className = 'btn btn-danger btn-sm';
+        rmBtn.textContent = 'Remove';
+        rmBtn.addEventListener('click', () => row.remove());
+
+        row.append(nameInput, yrsInput, rmBtn);
+        return row;
+      }
+
+      function renderOverview() {
+        const d = state.data || {};
+        el('overviewPathSub').textContent = d.ledger_path || 'Loopback control plane';
+        el('candidateLabel').textContent = d.candidate ? `${d.candidate}${d.email ? ` (${d.email})` : ''}` : 'No candidate set';
+
+        const confirmed = d.summary?.confirmed_submissions ?? 0;
+        el('kpiConfirmed').textContent = String(confirmed);
+        el('kpiConfirmedMeta').textContent = `${(d.attempts || []).length} total ledger attempts`;
+
+        const batch = d.active_batch;
+        el('kpiBatch').textContent = batch?.id || 'None';
+        if (batch?.limits) {
+          const limitsStr = Object.entries(batch.limits).map(([k, v]) => `${k}:${v}`).join(' · ');
+          el('kpiBatchMeta').textContent = limitsStr || 'No site limits';
+        } else {
+          el('kpiBatchMeta').textContent = 'No active batch';
+        }
+
+        const qaList = d.saved_form_answers || [];
+        const hitsSaved = d.openrouter_cache_stats?.total_hits_saved ?? 0;
+        el('kpiQaCount').textContent = String(qaList.length);
+        el('kpiQaMeta').textContent = `${qaList.length} saved answers · ${hitsSaved} LLM calls saved`;
+        el('qaBadge').textContent = String(qaList.length);
+
+        const pending = d.pending_handovers || [];
+        el('kpiPending').textContent = String(pending.length);
+        const inboxBadge = el('inboxBadge');
+        inboxBadge.textContent = String(pending.length);
+        inboxBadge.classList.toggle('alert', pending.length > 0);
+
+        // Quick Controls pending count
+        const pendingControls = Array.isArray(d.pending_controls) ? d.pending_controls : [];
+        el('pendingControlsPill').textContent = `${pendingControls.length} queued`;
+
+        // Portals
+        const portalGrid = el('portalGrid');
+        portalGrid.replaceChildren();
+        const portals = [
+          { key: 'hirist', label: 'Hirist' },
+          { key: 'naukri', label: 'Naukri' },
+          { key: 'cutshort', label: 'Cutshort' },
+          { key: 'instahyre', label: 'Instahyre' },
+        ];
+        const rateMap = d.rate_telemetry || {};
+        for (const p of portals) {
+          const cache = d.portal_resume_cache?.[p.key] || {};
+          const summaryPortal = d.summary?.portals?.[p.key] || null;
+          const jobs = (d.summary?.jobs || []).filter((j) => j.site === p.key);
+          const latencies = jobs.map((j) => j.elapsed_ms).filter((n) => typeof n === 'number').sort((a, b) => a - b);
+          const medianMs = latencies.length > 0 ? Math.round(latencies[Math.floor(latencies.length / 2)]) : null;
+          const rt = rateMap[p.key] || {};
+          const rtState = String(rt.state || rt.circuit_state || rt.circuit || '').toLowerCase();
+
+          const isPaused = Boolean(
+            rt.paused
+            || rtState === 'paused'
+            || rtState === 'paused_manual'
+            || rtState === 'paused_human_gate',
+          );
+          const isRateLimited = Boolean(
+            rt.rate_limited
+            || rtState === 'open'
+            || rtState === 'open_rate_limit',
+          );
+          const isBackingOff = Boolean(
+            !isPaused && !isRateLimited && (
+              rtState === 'backing_off'
+              || rtState === 'half_open'
+              || (typeof rt.backoff_ms === 'number' && rt.backoff_ms > 0)
+              || (typeof rt.consecutive_429 === 'number' && rt.consecutive_429 > 0)
+              || (typeof rt.consecutive429s === 'number' && rt.consecutive429s > 0)
+            ),
+          );
+
+          let healthLabel = 'Healthy';
+          let healthClass = 'pill-success';
+          if (isPaused) {
+            healthLabel = 'Paused';
+            healthClass = 'pill-muted';
+          } else if (isRateLimited) {
+            healthLabel = 'Rate Limited';
+            healthClass = 'pill-danger';
+          } else if (isBackingOff) {
+            healthLabel = 'Backing Off';
+            healthClass = 'pill-warning';
+          }
+
+          const card = document.createElement('div');
+          card.className = 'portal-card';
+          card.dataset.site = p.key;
+
+          const head = document.createElement('div');
+          head.className = 'portal-head';
+          const nameSpan = document.createElement('span');
+          nameSpan.textContent = p.label;
+          const statusPill = document.createElement('span');
+          statusPill.className = `pill ${healthClass}`;
+          statusPill.textContent = healthLabel;
+          head.append(nameSpan, statusPill);
+
+          const paceMs = rt.currentGapMs ?? rt.current_delay_ms ?? rt.pace_ms ?? rt.gap_ms ?? (d.rate_profile === 'conservative' ? 2000 : 1500);
+          const paceSec = (Number(paceMs) / 1000).toFixed(1);
+          const budgetUsed = Number(rt.counts?.last1h ?? rt.hourly_used ?? rt.requests_last_hour ?? rt.used_hour ?? 0);
+          const budgetMax = Number(rt.hourly_max ?? rt.hourly_limit ?? rt.max_per_hour ?? (d.rate_profile === 'conservative' ? 30 : 60));
+          const budgetPct = budgetMax > 0 ? Math.min(100, Math.round((budgetUsed / budgetMax) * 100)) : 0;
+
+          const metricsDiv = document.createElement('div');
+          metricsDiv.className = 'portal-metrics';
+
+          const paceRow = document.createElement('div');
+          paceRow.className = 'portal-metric-row';
+          const paceSpan = document.createElement('span');
+          paceSpan.textContent = `Pace: ${paceSec}s gap`;
+          const budgetSpan = document.createElement('span');
+          budgetSpan.className = 'mono';
+          budgetSpan.textContent = `${budgetUsed} / ${budgetMax}/hr`;
+          paceRow.append(paceSpan, budgetSpan);
+
+          const bar = document.createElement('div');
+          bar.className = 'budget-bar';
+          const fill = document.createElement('div');
+          fill.className = `budget-fill ${budgetPct >= 90 ? 'danger' : budgetPct >= 70 ? 'warn' : ''}`;
+          fill.style.width = `${budgetPct}%`;
+          bar.appendChild(fill);
+
+          const latencyDiv = document.createElement('div');
+          const count = summaryPortal?.count ?? 0;
+          latencyDiv.textContent = medianMs !== null
+            ? `Median: ${medianMs} ms · ${count} confirmed`
+            : `Confirmed: ${count} · Median: n/a`;
+
+          metricsDiv.append(paceRow, bar, latencyDiv);
+
+          const actionsRow = document.createElement('div');
+          actionsRow.className = 'portal-actions';
+
+          const sha = cache.uploaded_resume_sha256;
+          const shaPill = document.createElement('span');
+          shaPill.className = `pill mono ${sha ? 'pill-success' : 'pill-muted'}`;
+          shaPill.textContent = sha ? `SHA ${sha.slice(0, 8)}…` : 'No cached resume';
+
+          const pauseBtn = document.createElement('button');
+          pauseBtn.type = 'button';
+          pauseBtn.className = 'btn btn-sm';
+          pauseBtn.textContent = isPaused ? 'Resume' : 'Pause';
+          pauseBtn.addEventListener('click', () => {
+            const action = isPaused ? 'resume_portal' : 'pause_portal';
+            sendControl(action, { site: p.key }, `${p.label} ${isPaused ? 'resume' : 'pause'} queued`)
+              .catch((err) => showToast(err.message));
+          });
+
+          actionsRow.append(shaPill, pauseBtn);
+          card.append(head, metricsDiv, actionsRow);
+          portalGrid.appendChild(card);
+        }
+
+        // Selector Drift Alerts
+        const driftList = Array.isArray(d.selector_drift) ? d.selector_drift : [];
+        const driftCard = el('selectorDriftCard');
+        const driftBody = el('selectorDriftTableBody');
+        driftBody.replaceChildren();
+        if (driftList.length > 0) {
+          driftCard.style.display = 'block';
+          el('selectorDriftCountPill').textContent = `${driftList.length} alert${driftList.length === 1 ? '' : 's'}`;
+          for (const item of [...driftList].reverse().slice(0, 15)) {
+            const tr = document.createElement('tr');
+            const tdSite = document.createElement('td');
+            tdSite.textContent = item.site || 'unknown';
+            const tdCtrl = document.createElement('td');
+            tdCtrl.className = 'mono';
+            tdCtrl.textContent = item.control || item.control_name || item.selector || 'control';
+            const tdTier = document.createElement('td');
+            const tierPill = document.createElement('span');
+            tierPill.className = 'pill pill-warning';
+            tierPill.textContent = String(
+              item.fallback_selector
+              || (item.tier_used != null ? `Tier ${item.tier_used}` : null)
+              || item.fallback_tier
+              || item.tier
+              || 'fallback',
+            );
+            tdTier.appendChild(tierPill);
+            const tdTime = document.createElement('td');
+            tdTime.style.fontSize = '12px';
+            tdTime.style.color = 'var(--text-subtle)';
+            tdTime.textContent = String(
+              item.last_seen_at || item.first_seen_at || item.recorded_at || item.timestamp || '',
+            ).replace('T', ' ').slice(0, 19);
+            tr.append(tdSite, tdCtrl, tdTier, tdTime);
+            driftBody.appendChild(tr);
+          }
+        } else {
+          driftCard.style.display = 'none';
+        }
+
+        // Assisted ATS Queue (Tier-2 Workday / Custom)
+        const assistedList = Array.isArray(d.assisted_ats_queue) ? d.assisted_ats_queue : [];
+        window.__assistedAtsQueue = assistedList;
+        const assistedCard = el('assistedAtsCard');
+        const assistedBody = el('assistedAtsTableBody');
+        assistedBody.replaceChildren();
+        const activeAssisted = assistedList.filter((item) => item && (item.status || 'manual_apply_recommended') === 'manual_apply_recommended');
+        const statusFilter = el('assistedAtsStatusFilter')?.value || 'manual_apply_recommended';
+        const filteredAssisted = assistedList.filter((item) => {
+          if (!item) return false;
+          if (statusFilter === 'all') return true;
+          return (item.status || 'manual_apply_recommended') === statusFilter;
+        });
+        const atsCounts = {};
+        for (const item of assistedList) {
+          if (!item) continue;
+          const atsName = item.ats || 'custom';
+          atsCounts[atsName] = (atsCounts[atsName] || 0) + 1;
+        }
+        el('assistedAtsSummary').textContent = Object.entries(atsCounts)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(' · ');
+        if (assistedList.length > 0) {
+          assistedCard.style.display = 'block';
+          el('assistedAtsCountPill').textContent = `${activeAssisted.length} queued`;
+          for (const item of [...filteredAssisted].reverse().slice(0, 20)) {
+            const tr = document.createElement('tr');
+            const tdRole = document.createElement('td');
+            const titleDiv = document.createElement('div');
+            titleDiv.style.fontWeight = '600';
+            titleDiv.textContent = item.title || item.key || 'External Posting';
+            const metaDiv = document.createElement('div');
+            metaDiv.style.fontSize = '12px';
+            metaDiv.style.color = 'var(--text-subtle)';
+            metaDiv.textContent = [item.company, item.location].filter(Boolean).join(' · ') || item.reason || '';
+            tdRole.append(titleDiv, metaDiv);
+
+            const tdAts = document.createElement('td');
+            const atsPill = document.createElement('span');
+            atsPill.className = 'pill pill-muted';
+            atsPill.textContent = item.ats || 'custom';
+            tdAts.appendChild(atsPill);
+
+            const tdStatus = document.createElement('td');
+            const stPill = document.createElement('span');
+            stPill.className = `pill ${item.status === 'applied_manual' ? 'pill-success' : item.status === 'dismissed' ? 'pill-muted' : 'pill-warning'}`;
+            stPill.textContent = item.status || 'manual_apply_recommended';
+            tdStatus.appendChild(stPill);
+
+            const tdAct = document.createElement('td');
+            const grp = document.createElement('div');
+            grp.className = 'action-btn-group';
+            if (item.apply_url && /^https?:\/\//i.test(item.apply_url)) {
+              const link = document.createElement('a');
+              link.href = item.apply_url;
+              link.target = '_blank';
+              link.rel = 'noopener noreferrer';
+              link.className = 'btn btn-sm';
+              link.textContent = 'Open Link';
+              grp.appendChild(link);
+            }
+            if (item.status !== 'applied_manual') {
+              const markBtn = document.createElement('button');
+              markBtn.type = 'button';
+              markBtn.className = 'btn btn-primary btn-sm';
+              markBtn.textContent = 'Mark Applied';
+              markBtn.addEventListener('click', async () => {
+                await api(`/api/assisted-ats/${encodeURIComponent(item.key)}/status`, {
+                  method: 'POST',
+                  body: JSON.stringify({ status: 'applied_manual' }),
+                });
+                showToast('Marked applied manually');
+                await loadState();
+              });
+              grp.appendChild(markBtn);
+            }
+            if (item.status !== 'dismissed') {
+              const disBtn = document.createElement('button');
+              disBtn.type = 'button';
+              disBtn.className = 'btn btn-sm';
+              disBtn.textContent = 'Dismiss';
+              disBtn.addEventListener('click', async () => {
+                await api(`/api/assisted-ats/${encodeURIComponent(item.key)}/status`, {
+                  method: 'POST',
+                  body: JSON.stringify({ status: 'dismissed' }),
+                });
+                showToast('Assisted ATS item dismissed');
+                await loadState();
+              });
+              grp.appendChild(disBtn);
+            }
+            tdAct.appendChild(grp);
+            tr.append(tdRole, tdAts, tdStatus, tdAct);
+            assistedBody.appendChild(tr);
+          }
+        } else {
+          assistedCard.style.display = 'none';
+        }
+
+        // Attempts table
+        const attempts = [...(d.attempts || [])].reverse();
+        el('attemptsCountPill').textContent = `${attempts.length} attempts`;
+        const tbody = el('attemptsTableBody');
+        tbody.replaceChildren();
+        if (attempts.length === 0) {
+          const tr = document.createElement('tr');
+          const td = document.createElement('td');
+          td.colSpan = 5;
+          td.className = 'empty-state';
+          td.textContent = 'No attempts recorded yet.';
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+        } else {
+          for (const att of attempts.slice(0, 15)) {
+            const tr = document.createElement('tr');
+            const tdKey = document.createElement('td');
+            tdKey.className = 'mono';
+            tdKey.textContent = att.key || att.id;
+
+            const tdSite = document.createElement('td');
+            tdSite.textContent = att.site || '';
+
+            const tdStatus = document.createElement('td');
+            const pill = document.createElement('span');
+            pill.className = `pill ${att.status === 'submitted' ? 'pill-success' : att.status === 'unconfirmed' ? 'pill-warning' : 'pill-muted'}`;
+            pill.textContent = att.status;
+            tdStatus.appendChild(pill);
+
+            const tdTime = document.createElement('td');
+            tdTime.style.fontSize = '12px';
+            tdTime.style.color = 'var(--text-subtle)';
+            tdTime.textContent = (att.updated_at || att.created_at || '').replace('T', ' ').slice(0, 19);
+
+            const tdAction = document.createElement('td');
+            if (att.status === 'unconfirmed') {
+              const group = document.createElement('div');
+              group.className = 'action-btn-group';
+
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'btn btn-sm';
+              btn.textContent = 'Reconcile';
+              btn.addEventListener('click', () => {
+                el('recAttemptId').value = att.id;
+                el('recKey').value = att.key;
+                el('recEvidencePath').value = att.evidence_path || '';
+                el('recNote').value = '';
+                el('reconcileModal').classList.add('open');
+              });
+
+              const autoBtn = document.createElement('button');
+              autoBtn.type = 'button';
+              autoBtn.className = 'btn btn-primary btn-sm btn-auto-reconcile';
+              autoBtn.textContent = 'Auto-Reconcile';
+              autoBtn.addEventListener('click', () => {
+                sendControl(
+                  'auto_reconcile',
+                  { attemptId: att.id, site: att.site, jobUrl: att.job_url || att.url || '' },
+                  `Auto-reconcile queued for ${att.key || att.id}`,
+                ).catch((err) => showToast(err.message));
+              });
+
+              group.append(btn, autoBtn);
+              tdAction.appendChild(group);
+            } else {
+              tdAction.textContent = '—';
+            }
+
+            tr.append(tdKey, tdSite, tdStatus, tdTime, tdAction);
+            tbody.appendChild(tr);
+          }
+        }
+      }
+
+      function renderInbox() {
+        const pending = state.data?.pending_handovers || [];
+        const container = el('handoverContainer');
+        container.replaceChildren();
+
+        if (pending.length === 0) {
+          const card = document.createElement('div');
+          card.className = 'card empty-state';
+          card.textContent = 'No pending human assistance requests. Automation is clear to proceed.';
+          container.appendChild(card);
+          return;
+        }
+
+        for (const h of pending) {
+          const isQuestion = h.kind === 'form_question';
+          const isDraftReview = h.kind === 'review_before_submit';
+          const card = document.createElement('div');
+          card.className = `handover-card ${isQuestion || isDraftReview ? '' : 'gate'}`;
+          card.dataset.token = h.token;
+
+          const head = document.createElement('div');
+          head.className = 'handover-head';
+
+          const left = document.createElement('div');
+          left.style.display = 'flex';
+          left.style.alignItems = 'center';
+          left.style.gap = '8px';
+
+          const sitePill = document.createElement('span');
+          sitePill.className = 'pill pill-primary';
+          sitePill.textContent = h.site || 'portal';
+
+          const kindPill = document.createElement('span');
+          kindPill.className = `pill ${isQuestion ? 'pill-muted' : 'pill-warning'}`;
+          kindPill.textContent = h.kind;
+
+          left.append(sitePill, kindPill);
+
+          const tokenSpan = document.createElement('span');
+          tokenSpan.className = 'mono';
+          tokenSpan.style.color = 'var(--text-subtle)';
+          tokenSpan.textContent = h.token.slice(0, 8);
+
+          head.append(left, tokenSpan);
+          card.appendChild(head);
+
+          if (h.observedUrl || h.jobUrl) {
+            const urlP = document.createElement('div');
+            urlP.className = 'mono';
+            urlP.style.marginBottom = '8px';
+            urlP.style.color = 'var(--text-muted)';
+            urlP.textContent = `URL: ${h.observedUrl || h.jobUrl}`;
+            card.appendChild(urlP);
+          }
+
+          if (isDraftReview) {
+            const titleDiv = document.createElement('div');
+            titleDiv.style.fontWeight = '600';
+            titleDiv.style.fontSize = '15px';
+            titleDiv.style.marginBottom = '6px';
+            titleDiv.textContent = `Draft Review Before Submit${h.expectedTitle ? ` — ${h.expectedTitle}` : ''}`;
+            card.appendChild(titleDiv);
+
+            if (h.resumeFileName) {
+              const resDiv = document.createElement('div');
+              resDiv.className = 'mono';
+              resDiv.style.marginBottom = '10px';
+              resDiv.style.color = 'var(--text-muted)';
+              resDiv.textContent = `Resume: ${h.resumeFileName}${h.resumeSha256 ? ` (SHA ${h.resumeSha256.slice(0, 10)}…)` : ''}`;
+              card.appendChild(resDiv);
+            }
+
+            if (Array.isArray(h.filledFields) && h.filledFields.length > 0) {
+              const wrap = document.createElement('div');
+              wrap.className = 'table-wrap';
+              wrap.style.marginBottom = '12px';
+              const tbl = document.createElement('table');
+              const thead = document.createElement('thead');
+              thead.innerHTML = '<tr><th>Field</th><th>Value</th><th>Source</th></tr>';
+              const tb = document.createElement('tbody');
+              for (const f of h.filledFields) {
+                const tr = document.createElement('tr');
+                const tdL = document.createElement('td');
+                tdL.textContent = f.label || '';
+                const tdV = document.createElement('td');
+                tdV.textContent = f.value_preview ?? '';
+                const tdS = document.createElement('td');
+                tdS.className = 'mono';
+                tdS.textContent = f.source || '';
+                tr.append(tdL, tdV, tdS);
+                tb.appendChild(tr);
+              }
+              tbl.append(thead, tb);
+              wrap.appendChild(tbl);
+              card.appendChild(wrap);
+            }
+
+            const actions = document.createElement('div');
+            actions.style.display = 'flex';
+            actions.style.gap = '10px';
+
+            const approveBtn = document.createElement('button');
+            approveBtn.type = 'button';
+            approveBtn.className = 'btn btn-primary';
+            approveBtn.textContent = 'Approve & Submit';
+            approveBtn.addEventListener('click', async () => {
+              try {
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({ action: 'approve', source: 'dashboard_ui' }),
+                });
+                showToast('Draft approved for submission');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
+            });
+
+            const abortBtn = document.createElement('button');
+            abortBtn.type = 'button';
+            abortBtn.className = 'btn btn-danger';
+            abortBtn.textContent = 'Abort Safely';
+            abortBtn.addEventListener('click', async () => {
+              try {
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({ action: 'abort', reason: 'draft_rejected_by_user', source: 'dashboard_ui' }),
+                });
+                showToast('Draft submission aborted');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
+            });
+
+            actions.append(approveBtn, abortBtn);
+            card.appendChild(actions);
+          } else if (!isQuestion) {
+            const instr = document.createElement('p');
+            instr.style.margin = '0 0 14px';
+            instr.textContent = h.instructions || h.reason || 'Complete this manually in Chrome, then click Resume.';
+            card.appendChild(instr);
+
+            const actions = document.createElement('div');
+            actions.style.display = 'flex';
+            actions.style.gap = '10px';
+
+            const resumeBtn = document.createElement('button');
+            resumeBtn.type = 'button';
+            resumeBtn.className = 'btn btn-primary';
+            resumeBtn.textContent = "I've Completed It — Resume";
+            resumeBtn.addEventListener('click', async () => {
+              try {
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({ action: 'resume', source: 'dashboard_ui' }),
+                });
+                showToast('Handover resumed');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
+            });
+
+            const abortBtn = document.createElement('button');
+            abortBtn.type = 'button';
+            abortBtn.className = 'btn btn-danger';
+            abortBtn.textContent = 'Abort Safely';
+            abortBtn.addEventListener('click', async () => {
+              try {
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({ action: 'abort', reason: 'aborted_by_user', source: 'dashboard_ui' }),
+                });
+                showToast('Handover aborted safely');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
+            });
+
+            actions.append(resumeBtn, abortBtn);
+            card.appendChild(actions);
+          } else {
+            const qTitle = document.createElement('div');
+            qTitle.style.fontWeight = '600';
+            qTitle.style.fontSize = '15px';
+            qTitle.style.marginBottom = '4px';
+            qTitle.textContent = h.questionText || 'Form Question';
+
+            const meta = document.createElement('div');
+            meta.style.fontSize = '12px';
+            meta.style.color = 'var(--text-subtle)';
+            meta.style.marginBottom = '10px';
+            meta.textContent = `Control type: ${h.controlType || 'text'}`;
+
+            card.append(qTitle, meta);
+
+            const answerInput = document.createElement('input');
+            answerInput.type = 'text';
+            answerInput.placeholder = 'Type your answer...';
+            answerInput.style.marginBottom = '10px';
+
+            if (Array.isArray(h.options) && h.options.length > 0) {
+              const isMulti = String(h.controlType || '').toLowerCase() === 'checkbox';
+              const chips = document.createElement('div');
+              chips.className = 'option-chips';
+              for (const opt of h.options) {
+                const chip = document.createElement('button');
+                chip.type = 'button';
+                chip.className = 'chip-btn';
+                chip.textContent = opt;
+                chip.addEventListener('click', () => {
+                  if (isMulti) {
+                    chip.classList.toggle('selected');
+                    const selected = [...chips.querySelectorAll('.chip-btn.selected')].map((c) => c.textContent);
+                    answerInput.value = selected.join(', ');
+                  } else {
+                    chips.querySelectorAll('.chip-btn').forEach((c) => c.classList.remove('selected'));
+                    chip.classList.add('selected');
+                    answerInput.value = opt;
+                  }
+                });
+                chips.appendChild(chip);
+              }
+              card.appendChild(chips);
+            }
+
+            card.appendChild(answerInput);
+
+            const saveWrap = document.createElement('label');
+            saveWrap.style.display = 'flex';
+            saveWrap.style.alignItems = 'center';
+            saveWrap.style.gap = '8px';
+            saveWrap.style.marginBottom = '12px';
+            saveWrap.style.fontSize = '13px';
+            const saveChk = document.createElement('input');
+            saveChk.type = 'checkbox';
+            saveChk.checked = true;
+            const saveTxt = document.createElement('span');
+            saveTxt.textContent = 'Save this answer to my Q&A Bank for future applications';
+            saveWrap.append(saveChk, saveTxt);
+            card.appendChild(saveWrap);
+
+            const actions = document.createElement('div');
+            actions.style.display = 'flex';
+            actions.style.gap = '10px';
+
+            const submitBtn = document.createElement('button');
+            submitBtn.type = 'button';
+            submitBtn.className = 'btn btn-primary';
+            submitBtn.textContent = 'Submit Answer & Continue';
+            submitBtn.addEventListener('click', async () => {
+              try {
+                const val = answerInput.value.trim();
+                if (!val) {
+                  showToast('Please enter or select an answer');
+                  return;
+                }
+                const isMulti = String(h.controlType || '').toLowerCase() === 'checkbox';
+                const vals = isMulti ? parseListString(val) : [val];
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    action: 'answer',
+                    value: vals.length === 1 ? vals[0] : val,
+                    values: vals,
+                    saveAnswer: saveChk.checked,
+                    source: 'dashboard_ui',
+                  }),
+                });
+                showToast('Answer submitted');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
+            });
+
+            const abortBtn = document.createElement('button');
+            abortBtn.type = 'button';
+            abortBtn.className = 'btn btn-danger';
+            abortBtn.textContent = 'Abort';
+            abortBtn.addEventListener('click', async () => {
+              try {
+                await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
+                  method: 'POST',
+                  body: JSON.stringify({ action: 'abort', reason: 'aborted_by_user', source: 'dashboard_ui' }),
+                });
+                showToast('Question aborted');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
+            });
+
+            actions.append(submitBtn, abortBtn);
+            card.appendChild(actions);
+          }
+
+          container.appendChild(card);
+        }
+      }
+
+      function renderPreferences() {
+        const d = state.data || {};
+        const f = d.candidate_facts || {};
+        const c = d.cutshort_preferences || {};
+
+        el('prefCandidate').value = d.candidate || '';
+        el('prefEmail').value = d.email || '';
+        el('prefCollege').value = f.college || '';
+        el('prefLinkedin').value = f.linkedin_url || '';
+        el('prefFirstName').value = f.first_name || '';
+        el('prefLastName').value = f.last_name || '';
+        el('prefCurrentCompany').value = f.current_company || '';
+        el('prefWorkAuth').value = f.work_authorization || '';
+        el('prefRequiresSponsorship').value = boolSelectValue(f.requires_sponsorship);
+        el('prefEeoDecline').value = f.eeo_default_decline === true ? 'true' : 'false';
+
+        el('prefCurrentCtc').value = f.current_ctc_lpa ?? '';
+        el('prefFixedCtc').value = f.fixed_ctc_lpa ?? '';
+        el('prefVariableCtc').value = f.variable_ctc_lpa ?? '';
+        el('prefExpectedCtc').value = f.expected_ctc_lpa ?? '';
+        el('prefCtcNegotiable').value = boolSelectValue(f.ctc_negotiable);
+
+        el('prefNoticeDays').value = f.notice_days ?? f.notice_period_days ?? c.notice_period_days ?? '';
+        el('prefNoticeLabel').value = f.notice_period_label || c.notice_period_label || '';
+        el('prefEmploymentStatus').value = f.employment_status || c.employment_status || '';
+        el('prefServingNotice').value = boolSelectValue(f.serving_notice);
+        el('prefLastWorkingDay').value = f.notice_end_date || f.last_working_day || c.notice_end_date || '';
+        el('prefNoticeNegotiable').value = boolSelectValue(f.notice_negotiable);
+
+        el('prefCity').value = f.city || c.current_city || '';
+        el('prefPreferredLocations').value = toListString(f.preferred_locations);
+        el('prefRelocationCities').value = toListString(f.relocation_cities);
+        el('prefWillingRelocate').value = boolSelectValue(f.willing_to_relocate);
+        el('prefWorkMode').value = f.work_mode || '';
+        el('prefShiftFlexible').value = boolSelectValue(f.shift_flexible);
+
+        el('prefTotalExp').value = f.experience_years ?? f.total_experience_years ?? '';
+        el('prefRelevantExp').value = f.relevant_experience_years ?? '';
+        el('prefAchievements').value = c.achievements || f.achievements || '';
+        el('prefIntroMessage').value = c.intro_message || f.intro_message || '';
+
+        const skillContainer = el('skillRowsContainer');
+        skillContainer.replaceChildren();
+        const skills = f.skill_experience_years && typeof f.skill_experience_years === 'object'
+          ? Object.entries(f.skill_experience_years)
+          : [];
+        if (skills.length === 0) {
+          skillContainer.appendChild(createSkillRow('', ''));
+        } else {
+          for (const [k, v] of skills) {
+            skillContainer.appendChild(createSkillRow(k, v));
+          }
+        }
+
+        const jf = d.job_filters || {};
+        el('prefRateProfile').value = d.rate_profile === 'conservative' ? 'conservative' : 'balanced';
+        el('prefExcludedCompanies').value = toListString(jf.excluded_companies);
+        el('prefExcludedKeywords').value = toListString(jf.excluded_title_keywords);
+        el('prefMinSalaryLpa').value = jf.min_salary_lpa ?? '';
+      }
+
+      function renderQaBank() {
+        const list = state.data?.saved_form_answers || [];
+        const query = el('qaSearchInput').value.trim().toLowerCase();
+        const portal = el('qaPortalFilter').value;
+
+        const filtered = list.filter((item) => {
+          if (portal !== 'all' && String(item.site || 'all').toLowerCase() !== portal) {
+            return false;
+          }
+          if (!query) return true;
+          const qText = String(item.question || '').toLowerCase();
+          const aText = Array.isArray(item.values) ? item.values.join(', ').toLowerCase() : String(item.answer || '').toLowerCase();
+          return qText.includes(query) || aText.includes(query);
+        });
+
+        const tbody = el('qaTableBody');
+        tbody.replaceChildren();
+        if (filtered.length === 0) {
+          const tr = document.createElement('tr');
+          const td = document.createElement('td');
+          td.colSpan = 6;
+          td.className = 'empty-state';
+          td.textContent = 'No saved Q&A rules match the current filter.';
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+
+        for (const item of filtered) {
+          const tr = document.createElement('tr');
+          const isEditing = state.editingQaId === item.id;
+          const ansDisplay = Array.isArray(item.values) && item.values.length > 0
+            ? item.values.join(', ')
+            : (item.answer || '');
+
+          const tdQ = document.createElement('td');
+          const tdA = document.createElement('td');
+          const tdSite = document.createElement('td');
+          const tdSource = document.createElement('td');
+          const tdUses = document.createElement('td');
+          const tdActions = document.createElement('td');
+          tdActions.style.whiteSpace = 'nowrap';
+
+          if (isEditing) {
+            const qIn = document.createElement('input');
+            qIn.type = 'text';
+            qIn.value = item.question || '';
+            tdQ.appendChild(qIn);
+
+            const aIn = document.createElement('input');
+            aIn.type = 'text';
+            aIn.value = ansDisplay;
+            tdA.appendChild(aIn);
+
+            const sSel = document.createElement('select');
+            for (const optVal of ['all', 'naukri', 'cutshort', 'hirist', 'instahyre', 'hiringcafe', 'greenhouse', 'lever', 'ashby']) {
+              const opt = document.createElement('option');
+              opt.value = optVal;
+              opt.textContent = optVal;
+              if ((item.site || 'all') === optVal) opt.selected = true;
+              sSel.appendChild(opt);
+            }
+            tdSite.appendChild(sSel);
+
+            tdSource.textContent = item.source || 'dashboard_ui';
+            tdUses.textContent = String(item.use_count ?? 0);
+
+            const saveBtn = document.createElement('button');
+            saveBtn.type = 'button';
+            saveBtn.className = 'btn btn-primary btn-sm';
+            saveBtn.textContent = 'Save';
+            saveBtn.style.marginRight = '6px';
+            saveBtn.addEventListener('click', async () => {
+              const vals = parseListString(aIn.value);
+              await api(`/api/saved-answers/${encodeURIComponent(item.id)}`, {
+                method: 'PUT',
+                body: JSON.stringify({
+                  question: qIn.value.trim(),
+                  answer: vals.length === 1 ? vals[0] : aIn.value.trim(),
+                  values: vals,
+                  site: sSel.value,
+                  source: item.source || 'dashboard_ui',
+                }),
+              });
+              state.editingQaId = null;
+              showToast('Saved answer updated');
+              await loadState();
+            });
+
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'btn btn-sm';
+            cancelBtn.textContent = 'Cancel';
+            cancelBtn.addEventListener('click', () => {
+              state.editingQaId = null;
+              renderQaBank();
+            });
+            tdActions.append(saveBtn, cancelBtn);
+          } else {
+            tdQ.textContent = item.question || '';
+            tdA.textContent = ansDisplay;
+
+            const sitePill = document.createElement('span');
+            sitePill.className = 'pill pill-muted';
+            sitePill.textContent = item.site || 'all';
+            tdSite.appendChild(sitePill);
+
+            tdSource.textContent = item.source || 'manual';
+            tdUses.textContent = String(item.use_count ?? 0);
+
+            const editBtn = document.createElement('button');
+            editBtn.type = 'button';
+            editBtn.className = 'btn btn-sm';
+            editBtn.textContent = 'Edit';
+            editBtn.style.marginRight = '6px';
+            editBtn.addEventListener('click', () => {
+              state.editingQaId = item.id;
+              renderQaBank();
+            });
+
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'btn btn-danger btn-sm';
+            delBtn.textContent = 'Delete';
+            delBtn.addEventListener('click', async () => {
+              await api(`/api/saved-answers/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+              showToast('Saved answer deleted');
+              await loadState();
+            });
+            tdActions.append(editBtn, delBtn);
+          }
+
+          tr.append(tdQ, tdA, tdSite, tdSource, tdUses, tdActions);
+          tbody.appendChild(tr);
+        }
+      }
+
+      function formatFactPreview(facts, factId) {
+        if (!factId) {
+          return 'Unmapped (negative cache)';
+        }
+        let val;
+        if (facts && Object.prototype.hasOwnProperty.call(facts, factId)) {
+          val = facts[factId];
+        } else if (facts && String(factId).includes('.')) {
+          val = String(factId).split('.').reduce((acc, part) => (
+            acc && typeof acc === 'object' ? acc[part] : undefined
+          ), facts);
+        }
+        if (val === undefined || val === null || val === '') {
+          return 'Live: (not set in candidate_facts)';
+        }
+        if (Array.isArray(val)) {
+          return `Live: ${val.join(', ')}`;
+        }
+        if (typeof val === 'object') {
+          return `Live: ${JSON.stringify(val)}`;
+        }
+        return `Live: ${String(val)}`;
+      }
+
+      function renderOpenRouterCache() {
+        const entries = Array.isArray(state.data?.openrouter_fact_map_cache)
+          ? state.data.openrouter_fact_map_cache
+          : [];
+        const stats = state.data?.openrouter_cache_stats || {};
+        const total = stats.total ?? entries.length;
+        const hitsSaved = stats.total_hits_saved ?? entries.reduce((sum, item) => sum + (Number(item?.hit_count) || 0), 0);
+        el('openrouterCacheSummaryPill').textContent = `${total} mappings · ${hitsSaved} LLM calls saved`;
+
+        const tbody = el('openrouterCacheTableBody');
+        tbody.replaceChildren();
+        if (entries.length === 0) {
+          const tr = document.createElement('tr');
+          const td = document.createElement('td');
+          td.colSpan = 4;
+          td.className = 'empty-state';
+          td.textContent = 'No learned OpenRouter fact mappings yet.';
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+
+        const facts = state.data?.candidate_facts || {};
+        const factKeys = Object.keys(facts);
+
+        for (const entry of entries) {
+          const tr = document.createElement('tr');
+          tr.dataset.cacheId = String(entry.id || '');
+
+          // 1. Question & Aliases
+          const tdQuestion = document.createElement('td');
+          const qMain = document.createElement('div');
+          qMain.style.fontWeight = '500';
+          qMain.textContent = entry.question_sample || entry.normalized_question || '(unknown question)';
+          tdQuestion.appendChild(qMain);
+
+          const metaRow = document.createElement('div');
+          metaRow.style.display = 'flex';
+          metaRow.style.flexWrap = 'wrap';
+          metaRow.style.gap = '6px';
+          metaRow.style.marginTop = '4px';
+
+          const aliases = Array.isArray(entry.aliases) ? entry.aliases : [];
+          if (aliases.length > 0) {
+            const aliasPill = document.createElement('span');
+            aliasPill.className = 'pill pill-primary';
+            aliasPill.textContent = `+${aliases.length} aliases`;
+            metaRow.appendChild(aliasPill);
+          }
+
+          const siteBadge = document.createElement('span');
+          siteBadge.className = 'pill pill-muted';
+          siteBadge.textContent = `${entry.site || 'all'} / ${entry.control_type || 'any'}`;
+          metaRow.appendChild(siteBadge);
+          tdQuestion.appendChild(metaRow);
+
+          // 2. Mapped Fact & Live Preview
+          const tdMapping = document.createElement('td');
+          const factSelect = document.createElement('select');
+          factSelect.className = 'openrouter-fact-select';
+          factSelect.style.marginBottom = '4px';
+
+          const unmappedOpt = document.createElement('option');
+          unmappedOpt.value = '';
+          unmappedOpt.textContent = '(unmapped / negative cache)';
+          factSelect.appendChild(unmappedOpt);
+
+          const optionKeys = [...factKeys];
+          if (entry.fact_id && !optionKeys.includes(entry.fact_id)) {
+            optionKeys.push(entry.fact_id);
+          }
+          for (const key of optionKeys) {
+            const opt = document.createElement('option');
+            opt.value = key;
+            opt.textContent = key;
+            factSelect.appendChild(opt);
+          }
+          factSelect.value = entry.fact_id || '';
+
+          const previewEl = document.createElement('div');
+          previewEl.className = 'mono openrouter-live-preview';
+          previewEl.style.color = 'var(--text-muted)';
+          previewEl.textContent = formatFactPreview(facts, factSelect.value || null);
+
+          factSelect.addEventListener('change', () => {
+            previewEl.textContent = formatFactPreview(facts, factSelect.value || null);
+          });
+
+          tdMapping.append(factSelect, previewEl);
+
+          // 3. Status & Hits
+          const tdStatus = document.createElement('td');
+          const statusWrap = document.createElement('div');
+          statusWrap.style.display = 'flex';
+          statusWrap.style.flexWrap = 'wrap';
+          statusWrap.style.gap = '6px';
+          statusWrap.style.alignItems = 'center';
+
+          if (entry.pinned) {
+            const pinnedPill = document.createElement('span');
+            pinnedPill.className = 'pill pill-success';
+            pinnedPill.textContent = 'Pinned';
+            statusWrap.appendChild(pinnedPill);
+          }
+          const hitsPill = document.createElement('span');
+          hitsPill.className = 'pill pill-muted';
+          hitsPill.textContent = `${Number(entry.hit_count) || 0} hits`;
+          statusWrap.appendChild(hitsPill);
+          tdStatus.appendChild(statusWrap);
+
+          // 4. Actions
+          const tdActions = document.createElement('td');
+          tdActions.style.whiteSpace = 'nowrap';
+          const btnGroup = document.createElement('div');
+          btnGroup.className = 'action-btn-group';
+
+          const pinBtn = document.createElement('button');
+          pinBtn.type = 'button';
+          pinBtn.className = 'btn btn-sm openrouter-pin-btn';
+          pinBtn.textContent = entry.pinned ? 'Unpin' : 'Pin';
+          pinBtn.addEventListener('click', async () => {
+            try {
+              await api(`/api/openrouter-cache/${encodeURIComponent(entry.id)}`, {
+                method: 'PUT',
+                body: JSON.stringify({
+                  factId: factSelect.value ? factSelect.value : null,
+                  pinned: !entry.pinned,
+                }),
+              });
+              showToast(entry.pinned ? 'Mapping unpinned' : 'Mapping pinned');
+              await loadState();
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
+
+          const saveBtn = document.createElement('button');
+          saveBtn.type = 'button';
+          saveBtn.className = 'btn btn-primary btn-sm openrouter-save-btn';
+          saveBtn.textContent = 'Save';
+          saveBtn.addEventListener('click', async () => {
+            try {
+              await api(`/api/openrouter-cache/${encodeURIComponent(entry.id)}`, {
+                method: 'PUT',
+                body: JSON.stringify({
+                  factId: factSelect.value ? factSelect.value : null,
+                }),
+              });
+              showToast('OpenRouter mapping saved');
+              await loadState();
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn btn-danger btn-sm openrouter-delete-btn';
+          delBtn.textContent = 'Delete';
+          delBtn.addEventListener('click', async () => {
+            try {
+              await api(`/api/openrouter-cache/${encodeURIComponent(entry.id)}`, {
+                method: 'DELETE',
+              });
+              showToast('OpenRouter mapping deleted');
+              await loadState();
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
+
+          btnGroup.append(pinBtn, saveBtn, delBtn);
+          tdActions.appendChild(btnGroup);
+
+          tr.append(tdQuestion, tdMapping, tdStatus, tdActions);
+          tbody.appendChild(tr);
+        }
+      }
+
+      async function loadState() {
+        state.data = await api('/api/state');
+        renderOverview();
+        renderInbox();
+        renderPreferences();
+        renderQaBank();
+        renderOpenRouterCache();
+      }
+
+      async function savePreferences(e) {
+        if (e) e.preventDefault();
+        const skillMap = {};
+        document.querySelectorAll('#skillRowsContainer .skill-row').forEach((row) => {
+          const k = row.querySelector('.skill-name-input')?.value?.trim();
+          const v = row.querySelector('.skill-years-input')?.value?.trim();
+          if (k && v !== undefined && v !== '') {
+            const num = Number(v);
+            skillMap[k] = Number.isFinite(num) ? num : v;
+          }
+        });
+
+        const noticeDaysRaw = el('prefNoticeDays').value.trim();
+        const body = {
+          candidate: el('prefCandidate').value.trim(),
+          email: el('prefEmail').value.trim(),
+          candidateFacts: {
+            college: el('prefCollege').value.trim(),
+            linkedin_url: el('prefLinkedin').value.trim(),
+            first_name: el('prefFirstName').value.trim(),
+            last_name: el('prefLastName').value.trim(),
+            current_company: el('prefCurrentCompany').value.trim(),
+            work_authorization: el('prefWorkAuth').value.trim(),
+            requires_sponsorship: el('prefRequiresSponsorship').value,
+            eeo_default_decline: el('prefEeoDecline').value === 'true',
+            current_ctc_lpa: el('prefCurrentCtc').value.trim(),
+            fixed_ctc_lpa: el('prefFixedCtc').value.trim(),
+            variable_ctc_lpa: el('prefVariableCtc').value.trim(),
+            expected_ctc_lpa: el('prefExpectedCtc').value.trim(),
+            ctc_negotiable: el('prefCtcNegotiable').value,
+            notice_days: noticeDaysRaw === '' ? '' : Number(noticeDaysRaw),
+            notice_period_label: el('prefNoticeLabel').value.trim(),
+            employment_status: el('prefEmploymentStatus').value.trim(),
+            serving_notice: el('prefServingNotice').value,
+            notice_end_date: el('prefLastWorkingDay').value,
+            notice_negotiable: el('prefNoticeNegotiable').value,
+            city: el('prefCity').value.trim(),
+            preferred_locations: parseListString(el('prefPreferredLocations').value),
+            relocation_cities: parseListString(el('prefRelocationCities').value),
+            willing_to_relocate: el('prefWillingRelocate').value,
+            work_mode: el('prefWorkMode').value,
+            shift_flexible: el('prefShiftFlexible').value,
+            experience_years: el('prefTotalExp').value.trim(),
+            relevant_experience_years: el('prefRelevantExp').value.trim(),
+            skill_experience_years: skillMap,
+          },
+          cutshortPreferences: {
+            achievements: el('prefAchievements').value.trim(),
+            intro_message: el('prefIntroMessage').value.trim(),
+          },
+          rateProfile: el('prefRateProfile').value || 'balanced',
+          jobFilters: {
+            excluded_companies: parseListString(el('prefExcludedCompanies').value),
+            excluded_title_keywords: parseListString(el('prefExcludedKeywords').value),
+            min_salary_lpa: el('prefMinSalaryLpa').value.trim() === ''
+              ? null
+              : Number(el('prefMinSalaryLpa').value.trim()),
+          },
+        };
+
+        await api('/api/preferences', { method: 'PUT', body: JSON.stringify(body) });
+        showToast('Preferences saved');
+        await loadState();
+      }
+
+      el('refreshBtn').addEventListener('click', () => loadState().then(() => showToast('Refreshed')));
+      el('btnDryRun').addEventListener('click', () => {
+        sendControl('dry_run', {}, 'Dry-run preflight queued').catch((err) => showToast(err.message));
+      });
+      el('btnRunBatch').addEventListener('click', () => {
+        sendControl('run_batch', {}, 'Authorized batch run queued').catch((err) => showToast(err.message));
+      });
+      el('btnDiscoverHiringCafe').addEventListener('click', () => {
+        sendControl('discover_hiringcafe', {}, 'HiringCafe discovery queued').catch((err) => showToast(err.message));
+      });
+      el('assistedAtsStatusFilter').addEventListener('change', () => {
+        renderOverview();
+      });
+      el('btnOpenNext5Assisted').addEventListener('click', () => {
+        const queue = Array.isArray(window.__assistedAtsQueue) ? window.__assistedAtsQueue : [];
+        const candidates = queue
+          .filter((item) => item && (item.status || 'manual_apply_recommended') === 'manual_apply_recommended' && item.apply_url && /^https?:\/\//i.test(item.apply_url))
+          .slice(0, 5);
+        if (candidates.length === 0) {
+          showToast('No pending assisted ATS links to open');
+          return;
+        }
+        for (const item of candidates) {
+          window.open(item.apply_url, '_blank', 'noopener,noreferrer');
+        }
+        showToast(`Opened ${candidates.length} assisted ATS tab(s)`);
+      });
+      el('btnCopySimplifySync').addEventListener('click', async () => {
+        try {
+          const summary = await api('/api/simplify-sync-summary');
+          const text = summary?.formatted_text || JSON.stringify(summary, null, 2);
+          let copied = false;
+          if (navigator.clipboard?.writeText) {
+            try {
+              await navigator.clipboard.writeText(text);
+              copied = true;
+            } catch {
+              copied = false;
+            }
+          }
+          if (!copied) {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+          }
+          showToast('Copied Simplify sync summary');
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+      el('btnPauseAll').addEventListener('click', () => {
+        sendControl('pause_portal', { site: 'all' }, 'Pause all portals queued').catch((err) => showToast(err.message));
+      });
+
+      async function handleExportProfile() {
+        const res = await fetch('/api/export/profile');
+        if (!res.ok) throw new Error(`Export failed: HTTP ${res.status}`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'autoapply-profile-export.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showToast('Sanitized profile exported');
+      }
+
+      async function handleImportProfile(file) {
+        if (!file) return;
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        const summary = await api('/api/import/profile', {
+          method: 'POST',
+          body: JSON.stringify(parsed),
+        });
+        const importedQa = summary.imported_answers ?? summary.saved_form_answers_count ?? 0;
+        const importedMappings = summary.imported_openrouter_mappings ?? 0;
+        const mappingNote = importedMappings > 0 ? `, ${importedMappings} OpenRouter mappings` : '';
+        showToast(`Imported profile (${importedQa} Q&A rules${mappingNote})`);
+        await loadState();
+      }
+
+      el('exportProfileBtn').addEventListener('click', () => {
+        handleExportProfile().catch((err) => showToast(err.message));
+      });
+      el('exportQaProfileBtn').addEventListener('click', () => {
+        handleExportProfile().catch((err) => showToast(err.message));
+      });
+      el('importProfileBtn').addEventListener('click', () => el('importProfileFile').click());
+      el('importQaProfileBtn').addEventListener('click', () => el('importProfileFile').click());
+      el('importProfileFile').addEventListener('change', (e) => {
+        const file = e.target.files?.[0];
+        handleImportProfile(file)
+          .catch((err) => showToast(err.message))
+          .finally(() => {
+            e.target.value = '';
+          });
+      });
+      el('addSkillRowBtn').addEventListener('click', () => {
+        el('skillRowsContainer').appendChild(createSkillRow('', ''));
+      });
+      el('preferencesForm').addEventListener('submit', (e) => {
+        savePreferences(e).catch((err) => showToast(err.message));
+      });
+      el('savePrefsTopBtn').addEventListener('click', () => {
+        savePreferences().catch((err) => showToast(err.message));
+      });
+
+      el('rotateBatchForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const limits = {
+            hirist: Number(el('limitHirist').value || 0),
+            naukri: Number(el('limitNaukri').value || 0),
+            cutshort: Number(el('limitCutshort').value || 0),
+            instahyre: Number(el('limitInstahyre').value || 0),
+          };
+          for (const [atsKey, inputId] of [
+            ['greenhouse', 'limitGreenhouse'],
+            ['lever', 'limitLever'],
+            ['ashby', 'limitAshby'],
+            ['workday', 'limitWorkday'],
+          ]) {
+            const val = Number(el(inputId)?.value || 0);
+            if (val > 0) limits[atsKey] = val;
+          }
+          const deferred = parseListString(el('batchDeferredInput').value);
+          await api('/api/batch/advance', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: el('batchIdInput').value.trim(),
+              limits,
+              deferred,
+              authorization: el('batchAuthInput').value.trim(),
+            }),
+          });
+          el('batchIdInput').value = '';
+          showToast('Batch rotated');
+          await loadState();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      el('addQaForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const question = el('qaQuestionInput').value.trim();
+          const rawAnswer = el('qaAnswerInput').value.trim();
+          const values = parseListString(rawAnswer);
+          await api('/api/saved-answers', {
+            method: 'POST',
+            body: JSON.stringify({
+              question,
+              answer: values.length === 1 ? values[0] : rawAnswer,
+              values,
+              site: el('qaSiteInput').value,
+              source: 'dashboard_ui',
+            }),
+          });
+          el('qaQuestionInput').value = '';
+          el('qaAnswerInput').value = '';
+          showToast('Saved answer added');
+          await loadState();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      el('qaSearchInput').addEventListener('input', renderQaBank);
+      el('qaPortalFilter').addEventListener('change', renderQaBank);
+      el('clearUnpinnedCacheBtn').addEventListener('click', async () => {
+        try {
+          await api('/api/openrouter-cache/clear', {
+            method: 'POST',
+            body: JSON.stringify({ preservePinned: true }),
+          });
+          showToast('Cleared unpinned OpenRouter mappings');
+          await loadState();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      el('closeReconcileModalBtn').addEventListener('click', () => {
+        el('reconcileModal').classList.remove('open');
+      });
+      el('reconcileForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          await api('/api/reconcile', {
+            method: 'POST',
+            body: JSON.stringify({
+              attemptId: el('recAttemptId').value,
+              key: el('recKey').value,
+              statusObserved: el('recStatusObserved').value,
+              evidencePath: el('recEvidencePath').value.trim(),
+              note: el('recNote').value.trim() || undefined,
+            }),
+          });
+          el('reconcileModal').classList.remove('open');
+          showToast('Attempt reconciled');
+          await loadState();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      // Live SSE stream
+      try {
+        const es = new EventSource('/api/events');
+        es.onopen = () => {
+          el('sseDot').classList.remove('offline');
+          el('sseStatus').textContent = 'Live SSE connected';
+        };
+        es.onerror = () => {
+          el('sseDot').classList.add('offline');
+          el('sseStatus').textContent = 'Reconnecting SSE...';
+        };
+        const onEvent = () => loadState().catch(() => null);
+        es.addEventListener('state_changed', onEvent);
+        es.addEventListener('handover_created', (ev) => {
+          try {
+            triggerHandoverAlert(JSON.parse(ev.data || '{}'));
+          } catch {
+            triggerHandoverAlert({});
+          }
+          onEvent();
+        });
+        es.addEventListener('handover_resolved', onEvent);
+        es.addEventListener('control_queued', onEvent);
+        es.addEventListener('rate_updated', (ev) => {
+          try {
+            const payload = JSON.parse(ev.data || '{}');
+            if (payload.portals && state.data) {
+              state.data.rate_telemetry = payload.portals;
+              renderOverview();
+              return;
+            }
+          } catch {}
+          onEvent();
+        });
+      } catch {}
+
+      loadState().catch((err) => showToast(`Failed to load state: ${err.message}`));
+    })();
+  </script>
+</body>
+</html>

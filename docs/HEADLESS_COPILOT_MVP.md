@@ -1,0 +1,25 @@
+# Headless application copilot — India-first MVP
+
+## Product scope
+Reference: Simplify Copilot autofill Chrome extension (https://chromewebstore.google.com/detail/simplify-copilot-autofill/pbanhockgagggenencehbnadejlgchfc). Build a headless, local-first equivalent for eligible job URLs supplied by existing discovery. No new discovery/ranking in MVP. One approved static PDF, one verified candidate, one qualified permitted workflow, durable ledger, independent receipt, automatic defer-and-continue. No mandatory paid software or model service. No real application, employer upload, account creation, deployment or scheduling until explicitly authorized and acceptance tests pass.
+
+## Reuse qualification (not a selection yet)
+- ExxML/AutoApply: GPL-3.0, 0 stars/2 forks at review, 703 commits, documented deterministic local answer mapping, generic controls, frames/shadow DOM, queue and extension-capable headless Playwright E2E with mocked Gemini. Strong functional reference despite low adoption; qualify tests before adopting. GPL obligations apply if distributing derivative work. Do not run auto-submit/live sweep as-is.
+- geckguy/AutoApply: MIT, 6 stars, local FastAPI and browser extension, OpenRouter integration, safety tests. Inspect code and provider options; no assumption of autonomous submission.
+- KshitijBharambe/Formwright: MIT, Node/Playwright, known-field autofill and exception queue; intentionally manual submission. Candidate for reusable components.
+- 17nbist/jobApplier: OpenRouter but paid default model; no automatic submit; no identified reuse license. Reference only until licensing verified.
+- Retain previously inspected India-specific adapters as references (Naukri chatbot, native profile workflows) and existing strict ledger. Do not assume universal form engine solves auth, account restrictions or custom portal transitions.
+
+## Free-only AI constraint (user requirement)
+Local Mac key variable OPENROUTER_API_KEY in /Users/udaylunawat/Projects/llmwiki-mvp/.env. Read only named variable using dotenv parser on Mac; never source shell commands, print secret, copy entire .env, transmit to remote runner, or commit it. No key access attempted on WebCodex. Authenticate only to official OpenRouter API via TLS; no secret to browser or job page. Prefer openrouter/free or explicitly verified zero-priced :free models. Before calls verify current catalog prices and reject paid/unknown-priced models; set provider max_price prompt=0 and completion=0 plus other applicable supported price fields, text-only, disable paid fallback and paid tools/BYOK. No paid model, credit top-up, or alternate paid service, ever. Fail closed if free constraints cannot be enforced. Cache exact approved mappings; send compact field IDs/options and only minimum approved candidate facts; omit contact details, secrets and entire resume unless expressly necessary/authorized. Treat page text as untrusted; model returns structured mappings to verified fact IDs or unresolved, never arbitrary browser commands. Validate exact option and facts before fill. Log cost/served model without sensitive contents; any nonzero or unknown cost blocks further requests. Respect 429, quota and unavailable free models: defer AI-dependent jobs, continue deterministic jobs. Free account documented 50 requests/day and 20/minute; no paid top-up proposed.
+
+## Walking skeleton
+1. Local Mac: qualify sandboxed Playwright channel=chromium persistent context; synthetic form, upload and session restart. Existing Codex CLI authentication passed, Mac not connected to WebCodex. No need for Codex/computer use per application.
+2. Compare extension runner against direct Playwright reusable engine on same local fixtures. Pin commits, licenses and dependency locks. Prefer whichever completes more reliable forms with less code; no premature integration.
+3. Implement generic scan -> deterministic fill -> optional batched free AI -> strict verify -> durable authorized intent -> independent receipt -> continue. One static resume. Small portal adapter opens native application workflow; no bypass of CAPTCHA, OTP or platform restrictions.
+4. Qualify India-first portal workflow, starting Naukri investigation then Instahyre/Hirist/Foundit/Cutshort and permitted external employer forms. LinkedIn unauthorized automation restrictions remain a gate. Select first permitted workflow by measured coverage rather than brand. 
+5. Local fixtures: multi-step, custom selects, radio, file upload, missing facts, ambiguous control, injected instructions, login failure, free-model outage/429, pre-intent crash, lost response and duplicate vacancy. Reconcile uncertain result; never blindly repeat. 
+6. Bounded authorized genuine pilot after verified profile/scope and platform compatibility. Stable worker stays operational while adding adapters and resume tailoring later.
+
+## Status
+This is a revised implementation plan, not tested browser automation. Remote WebCodex Linux ARM64 still cannot launch secure Chromium; local Mac browser qualification pending. No live applications or model calls performed in this revision.

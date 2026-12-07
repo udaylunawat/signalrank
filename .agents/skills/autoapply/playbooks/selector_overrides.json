@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-08T00:00:00Z",
+  "portals": {
+    "hirist": {
+      "apply_button": [
+        {
+          "name": "role-button-Apply-exact",
+          "strategy": "role",
+          "role": "button",
+          "accessible_name": "Apply",
+          "exact": true
+        },
+        {
+          "name": "button-hasText-Apply",
+          "strategy": "css_text",
+          "selector": "button, [role=\"button\"]",
+          "text_regex": "^Apply$",
+          "flags": "i"
+        },
+        {
+          "name": "button-hasText-ApplyNow",
+          "strategy": "css_text",
+          "selector": "button, [role=\"button\"]",
+          "text_regex": "^Apply(?:\\s*Now)?$",
+          "flags": "i"
+        }
+      ]
+    },
+    "greenhouse": {
+      "submit_button": [
+        {
+          "name": "role-button-SubmitApplication-exact",
+          "strategy": "role",
+          "role": "button",
+          "accessible_name": "Submit Application",
+          "exact": true
+        },
+        {
+          "name": "input-submit-button",
+          "strategy": "css",
+          "selector": "button[type=\"submit\"], input[type=\"submit\"]"
+        }
+      ]
+    },
+    "naukri": {
+      "apply_button": [
+        {
+          "name": "naukri-apply-id",
+          "strategy": "css",
+          "selector": "#apply-button"
+        },
+        {
+          "name": "role-button-Apply-exact",
+          "strategy": "role",
+          "role": "button",
+          "accessible_name": "Apply",
+          "exact": true
+        }
+      ]
+    }
+  }
+}

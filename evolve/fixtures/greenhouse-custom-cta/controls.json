@@ -1,0 +1,24 @@
+[
+  {
+    "tag": "button",
+    "type": "button",
+    "role": "button",
+    "id": null,
+    "testid": "cancel-btn",
+    "aria_controls": null,
+    "accessible_name": "Cancel",
+    "text": "Cancel",
+    "classes": []
+  },
+  {
+    "tag": "button",
+    "type": "button",
+    "role": "button",
+    "id": null,
+    "testid": "gh-submit-app",
+    "aria_controls": null,
+    "accessible_name": "Send Application",
+    "text": "Send Application",
+    "classes": ["gh-btn-send"]
+  }
+]

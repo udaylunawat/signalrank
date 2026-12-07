@@ -1,0 +1,17 @@
+# Continuation checkpoint — 2 December 2026
+
+## Environment and recovered material
+Connected runner: Linux aarch64, /workspace/projects/autoapply_2027. Existing source includes the newer generic autofill, Naukri session/recon and observer modules. Upstream Career-Ops pinned at 3a8f03f34e6a5140743451e83db59264fc2b05c4. Private prior Mac lab evidence and archives are present. This verifies file availability, not byte-for-byte identity with the latest Mac workspace. No ZIP extraction or overwrite of the Mac workspace performed.
+
+Node v22.23.2; package declares >=26. Focused tests ran with --experimental-strip-types. OPENROUTER_API_KEY absent from runner environment. A private auth-state file is present, permission 0600; its contents and current validity were not inspected. System Chrome, Chromium and Xvfb absent; previously downloaded Playwright Chromium exists; unshare user namespace still denied. No browser launch or authenticated headless request attempted; prior headless Mac 403 remains an unresolved platform boundary. No credentials transferred, paid calls, live account actions, profile saves or submissions.
+
+## Actual saved Naukri editor evidence
+Inspected structural metadata only from private/career-ops-lab/portal-observation-erLI9K/{structure.json,dom.html}. Work status Fresher and Experienced inputs have distinct native names, but both are contained in the same fieldset[role=radiogroup]. Current location India/Outside India inputs also have distinct native names within a second explicit radiogroup; the location suggestor text input is a separate control. Existing extractForm groups by native name, yielding four single-option radio fields, plus a text field with the same location label. Do not merge by label or assume native radio mutual exclusion when names differ.
+
+## Changes and validation
+Added autoapply/radio_group_inspection.mjs (read-only structural group descriptions from live data-co-field/data-co-option markers), tests/radio_group_inspection.test.mjs (five cases derived from saved structural schema), and integrated split_radio_groups metadata into autoapply/portal_observer.mjs. Only merge evidence within explicit ARIA radiogroup when every distinct member is a one-option radio with consistent label, unique matching option and known extracted field. Separate same-label controls stay visible as conflicts. No live DOM retagging, filling or submission authority added. Existing generic filler remains loopback-only and blocks duplicate labels. Future capture still needs live verification of the new DOM read path and portal-specific select/readback semantics.
+
+node --experimental-strip-types --test tests/radio_group_inspection.test.mjs tests/portal_observer.test.mjs tests/generic_autofill.test.mjs: 26 passed, 0 failed, 0 skipped. Five new grouping tests; 21 existing relevant tests. Unit/mocked-model tests, not real browser acceptance. No claim that radio filling or autocomplete is implemented.
+
+## Next
+Reconnect authorized Mac runner or use a supported browser host. Validate the observed radio-group metadata on a controlled browser and then, where permitted, read-only real editor. Qualify location autocomplete and mutual exclusion through controlled reproduction/readback before any write. Actual Naukri state replay, native Apply semantics, authorized genuine candidate pilot, and independent receipt remain pending. Do not repeat rejected headless access or try to conceal automation. Keep SignalRank out of this experiment; no paid services, no fake employer applications.

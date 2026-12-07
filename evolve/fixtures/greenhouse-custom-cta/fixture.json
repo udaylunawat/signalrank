@@ -1,0 +1,13 @@
+{
+  "id": "greenhouse-custom-cta",
+  "synthetic": true,
+  "site": "greenhouse",
+  "host": "boards.greenhouse.io",
+  "path": "/exampleco/jobs/4000001",
+  "control_name": "submit_button",
+  "expected_role": "button",
+  "expected_control_testid": "gh-submit-app",
+  "expected_control_text": "Send Application",
+  "failure_note": "Custom Greenhouse board renders a non-type-submit button labeled 'Send Application', missing baseline Submit Application tiers.",
+  "captured_at": "2026-12-08T00:00:00Z"
+}

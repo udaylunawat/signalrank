@@ -1,0 +1,13 @@
+{
+  "id": "hirist-apply-drift",
+  "synthetic": true,
+  "site": "hirist",
+  "host": "www.hirist.com",
+  "path": "/j/staff-sdet-synthetic-900001",
+  "control_name": "apply_button",
+  "expected_role": "button",
+  "expected_control_testid": "hirist-apply-cta",
+  "expected_control_text": "Apply Now",
+  "failure_note": "Hirist updated CTA label from 'Apply' to 'Apply Now', causing Tier-2 fallback drift on baseline overrides.",
+  "captured_at": "2026-12-08T00:00:00Z"
+}

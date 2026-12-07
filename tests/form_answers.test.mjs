@@ -1,0 +1,713 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  findSavedFormAnswer,
+  hasPastInterviewDate,
+  matchOptionValue,
+  matchValuesToOptions,
+  matchesJobFilters,
+  normalizeQuestionKey,
+  normalizeSavedAnswerValues,
+  parseExperienceRangeFromText,
+  parseSalaryLpaFromText,
+  resolveExtendedDeterministicFact,
+  resolveExtendedOptionSelection,
+} from '../autoapply/form_answers.mjs';
+import {
+  deleteSavedFormAnswer,
+  recordSavedFormAnswerUse,
+  updateCandidatePreferences,
+  upsertSavedFormAnswer,
+} from '../autoapply/pilot_guard.mjs';
+
+function makeLedgerFixture(t, initialLedger = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'form-answers-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify(initialLedger, null, 2));
+  return { dir, ledgerPath };
+}
+
+test('normalizeQuestionKey strips filler words, quotes, and punctuation while preserving tech tokens', () => {
+  assert.equal(
+    normalizeQuestionKey('  Please enter your "Current CTC" (in LPA)?  '),
+    'current ctc in lpa',
+  );
+  assert.equal(
+    normalizeQuestionKey('Kindly share your C++ / Node.js experience %'),
+    'c++ / node.js experience %',
+  );
+});
+
+test('normalizeSavedAnswerValues normalizes arrays and scalar answers', () => {
+  assert.deepEqual(normalizeSavedAnswerValues('ignored', [' Bengaluru ', '', 'Pune ']), ['Bengaluru', 'Pune']);
+  assert.deepEqual(normalizeSavedAnswerValues([' Java ', ' Playwright ']), ['Java', 'Playwright']);
+  assert.deepEqual(normalizeSavedAnswerValues('  60 days  '), ['60 days']);
+  assert.deepEqual(normalizeSavedAnswerValues('   ', []), []);
+  assert.deepEqual(normalizeSavedAnswerValues(null, undefined), []);
+});
+
+test('findSavedFormAnswer prioritizes site-specific and most-recent entries and matches control types', () => {
+  const savedAnswers = [
+    {
+      id: 'qa-all-old',
+      question: 'Current CTC',
+      normalized_question: 'current ctc',
+      answer: '18 LPA',
+      values: ['18 LPA'],
+      site: 'all',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'qa-naukri',
+      question: 'Please enter your current CTC',
+      normalized_question: 'current ctc',
+      answer: '20 LPA',
+      values: ['20 LPA'],
+      site: 'naukri',
+      updated_at: '2026-01-02T00:00:00.000Z',
+    },
+    {
+      id: 'qa-cutshort-only',
+      question: 'Desired work mode',
+      normalized_question: 'desired work mode',
+      answer: 'Remote',
+      values: ['Remote'],
+      site: 'cutshort',
+      updated_at: '2026-01-03T00:00:00.000Z',
+    },
+    {
+      id: 'qa-locations',
+      question: 'Preferred work locations',
+      normalized_question: 'preferred work locations',
+      answer: 'Bengaluru, Pune',
+      values: ['Bengaluru', 'Pune'],
+      site: 'all',
+      updated_at: '2026-01-04T00:00:00.000Z',
+    },
+    {
+      id: 'qa-short',
+      question: 'City',
+      normalized_question: 'city',
+      answer: 'Pune',
+      values: ['Pune'],
+      site: 'all',
+      updated_at: '2026-01-05T00:00:00.000Z',
+    },
+  ];
+
+  const naukriHit = findSavedFormAnswer(savedAnswers, 'Current CTC', {
+    site: 'naukri',
+    controlType: 'text',
+  });
+  assert.equal(naukriHit.id, 'qa-naukri');
+  assert.deepEqual(naukriHit.values, ['20 LPA']);
+  assert.equal(naukriHit.source, 'saved_qa');
+
+  const hiristHit = findSavedFormAnswer(savedAnswers, 'Current CTC', {
+    site: 'hirist',
+    controlType: 'text',
+  });
+  assert.equal(hiristHit.id, 'qa-all-old');
+
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Desired work mode', { site: 'naukri', controlType: 'text' }),
+    null,
+  );
+
+  // Containment match when >= 8 chars
+  const containmentHit = findSavedFormAnswer(savedAnswers, 'What are your preferred work locations in India?', {
+    site: 'naukri',
+    controlType: 'checkbox',
+    optionLabels: ['Mumbai', 'Bengaluru (BLR)', 'Pune', 'Hyderabad'],
+  });
+  assert.equal(containmentHit.id, 'qa-locations');
+  assert.deepEqual(containmentHit.values, ['Bengaluru (BLR)', 'Pune']);
+
+  // Radio returns single matched option
+  const radioHit = findSavedFormAnswer(savedAnswers, 'Preferred work locations', {
+    site: 'naukri',
+    controlType: 'radio',
+    optionLabels: ['Bengaluru', 'Pune'],
+  });
+  assert.deepEqual(radioHit.values, ['Bengaluru']);
+
+  // Short keys (< 8 chars) do not trigger containment false positives
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Current city of residence', { site: 'all', controlType: 'text' }),
+    null,
+  );
+});
+
+test('resolveExtendedDeterministicFact and resolveExtendedOptionSelection resolve extended facts', () => {
+  const facts = {
+    fixed_ctc_lpa: 18,
+    variable_ctc_lpa: 2.5,
+    notice_end_date: '2026-05-31',
+    serving_notice: 'Yes',
+    work_mode: 'Hybrid',
+    shift_flexible: 'No',
+    relevant_experience_years: 7,
+    preferred_locations: ['Bengaluru', 'Pune'],
+    linkedin_url: 'https://linkedin.com/in/synthetic-candidate',
+    college: 'Synthetic Institute of Technology',
+  };
+
+  assert.equal(resolveExtendedDeterministicFact('What is your variable CTC component in LPA?', facts), '2.5');
+  assert.equal(resolveExtendedDeterministicFact('Fixed CTC in LPA', facts), '18');
+  assert.equal(resolveExtendedDeterministicFact('Last working day', facts), '2026-05-31');
+  assert.equal(resolveExtendedDeterministicFact('Are you currently serving notice?', facts), 'Yes');
+  assert.equal(resolveExtendedDeterministicFact('Preferred work mode', facts), 'Hybrid');
+  assert.equal(resolveExtendedDeterministicFact('Are you flexible with rotational shift?', facts), 'No');
+  assert.equal(resolveExtendedDeterministicFact('Relevant work experience in years', facts), '7');
+  assert.equal(resolveExtendedDeterministicFact('Preferred work locations', facts), 'Bengaluru, Pune');
+  assert.equal(resolveExtendedDeterministicFact('LinkedIn profile URL', facts), 'https://linkedin.com/in/synthetic-candidate');
+  assert.equal(resolveExtendedDeterministicFact('College / University name', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Unrelated question', facts), null);
+
+  assert.deepEqual(
+    resolveExtendedOptionSelection('Are you currently serving notice?', ['Yes', 'No'], facts),
+    ['Yes'],
+  );
+  assert.deepEqual(
+    resolveExtendedOptionSelection('Flexible with night shift?', ['Yes', 'No'], facts),
+    ['No'],
+  );
+  assert.deepEqual(
+    resolveExtendedOptionSelection('Preferred work arrangement', ['Remote', 'Hybrid (3 days)', 'Onsite'], facts),
+    ['Hybrid (3 days)'],
+  );
+});
+
+test('updateCandidatePreferences updates facts, preserves historical fields, and syncs cutshort safely', t => {
+  const { ledgerPath } = makeLedgerFixture(t, {
+    candidate: 'Old Name',
+    email: 'old@synthetic.test',
+    playwright_batch: { id: 'batch-1', limits: { naukri: 1 }, deferred: ['instahyre'] },
+    playwright_batch_history: [{ id: 'batch-0', limits: { hirist: 1 }, deferred: [] }],
+    playwright_attempts: [{ id: 'att-1', batch_id: 'batch-1', site: 'naukri', key: 'naukri:123', status: 'submitted' }],
+    reconciliations: [{ attempt_id: 'att-1', key: 'naukri:123', status_observed: 'submitted_observed' }],
+    candidate_facts: {
+      stale_field: 'keep-until-cleared',
+      city: 'Mumbai',
+    },
+    sites: {
+      cutshort: {
+        uploaded_resume_sha256: 'a'.repeat(64),
+        uploaded_resume_account_hash: 'b'.repeat(64),
+        pending: ['college selection'],
+        status: 'submitted_and_history_verified',
+      },
+    },
+  });
+
+  const res = updateCandidatePreferences(ledgerPath, {
+    candidate: '  Synthetic Candidate  ',
+    email: '  candidate@synthetic.test  ',
+    candidateFacts: {
+      stale_field: '',
+      city: ' Bengaluru ',
+      current_ctc_lpa: ' 22.5 ',
+      fixed_ctc_lpa: 20,
+      variable_ctc_lpa: '2.5',
+      expected_ctc_lpa: '30',
+      notice_days: '60',
+      experience_years: '8',
+      relevant_experience_years: 6.5,
+      relocation_cities: [' Bengaluru ', '', 'Pune '],
+      preferred_locations: 'Bengaluru, Hyderabad, ',
+      skill_experience_years: { ' Playwright ': '4', Java: 7, empty: '' },
+      linkedin_url: ' https://linkedin.com/in/synthetic ',
+    },
+    cutshortPreferences: {
+      achievements: ' Built synthetic test harness ',
+      intro_message: ' Hello from synthetic candidate ',
+      employment_status: 'On notice period',
+      uploaded_resume_sha256: 'c'.repeat(64),
+      status: 'should_not_overwrite',
+    },
+    now: '2026-12-03T10:00:00.000Z',
+  });
+
+  assert.equal(res.candidate, 'Synthetic Candidate');
+  assert.equal(res.email, 'candidate@synthetic.test');
+  assert.equal(res.candidate_facts.stale_field, undefined);
+  assert.equal(res.candidate_facts.city, 'Bengaluru');
+  assert.equal(res.candidate_facts.current_ctc_lpa, 22.5);
+  assert.equal(res.candidate_facts.notice_days, 60);
+  assert.deepEqual(res.candidate_facts.relocation_cities, ['Bengaluru', 'Pune']);
+  assert.deepEqual(res.candidate_facts.preferred_locations, ['Bengaluru', 'Hyderabad']);
+  assert.deepEqual(res.candidate_facts.skill_experience_years, { Playwright: 4, Java: 7 });
+
+  assert.equal(res.cutshort.current_city, 'Bengaluru');
+  assert.equal(res.cutshort.current_salary_lpa, 22.5);
+  assert.equal(res.cutshort.desired_salary_lpa, 30);
+  assert.equal(res.cutshort.notice_period_days, 60);
+  assert.equal(res.cutshort.linkedin_url, 'https://linkedin.com/in/synthetic');
+  assert.equal(res.cutshort.achievements, 'Built synthetic test harness');
+  assert.equal(res.cutshort.intro_message, 'Hello from synthetic candidate');
+  assert.equal(res.cutshort.employment_status, 'On notice period');
+
+  // Protected fields must remain untouched
+  assert.equal(res.cutshort.uploaded_resume_sha256, 'a'.repeat(64));
+  assert.equal(res.cutshort.uploaded_resume_account_hash, 'b'.repeat(64));
+  assert.deepEqual(res.cutshort.pending, ['college selection']);
+  assert.equal(res.cutshort.status, 'submitted_and_history_verified');
+
+  const persisted = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(persisted.preferences_updated_at, '2026-12-03T10:00:00.000Z');
+  assert.equal(persisted.playwright_attempts.length, 1);
+  assert.equal(persisted.reconciliations.length, 1);
+  assert.equal(persisted.playwright_batch.id, 'batch-1');
+  assert.equal(persisted.playwright_batch_history.length, 1);
+});
+
+test('updateCandidatePreferences does not create sites.cutshort when absent and cutshortPreferences omitted', t => {
+  const { ledgerPath } = makeLedgerFixture(t, { sites: {} });
+  const res = updateCandidatePreferences(ledgerPath, {
+    candidateFacts: { city: 'Pune' },
+  });
+  assert.equal(res.cutshort, null);
+  const persisted = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(persisted.sites.cutshort, undefined);
+});
+
+test('upsertSavedFormAnswer, recordSavedFormAnswerUse, and deleteSavedFormAnswer manage Q&A lifecycle', t => {
+  const { ledgerPath } = makeLedgerFixture(t, {});
+
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { question: '  ', answer: 'Yes' }), /Question/);
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { question: 'Relocate?', answer: ' ' }), /Answer/);
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { question: 'Relocate?', answer: 'Yes', site: 'invalid' }), /site/);
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { question: 'Relocate?', answer: 'Yes', controlType: 'dropdown' }), /controlType/);
+
+  const created = upsertSavedFormAnswer(ledgerPath, {
+    question: 'Please specify your preferred locations',
+    values: ['Bengaluru', 'Pune'],
+    site: 'all',
+    controlType: 'checkbox',
+    source: 'manual',
+    now: '2026-12-03T10:00:00.000Z',
+  });
+  assert.ok(created.id);
+  assert.equal(created.normalized_question, 'preferred locations');
+  assert.equal(created.answer, 'Bengaluru, Pune');
+  assert.deepEqual(created.values, ['Bengaluru', 'Pune']);
+  assert.equal(created.use_count, 0);
+  assert.equal(created.last_used_at, null);
+
+  // Record use twice
+  const used1 = recordSavedFormAnswerUse(ledgerPath, created.id, { now: '2026-12-03T11:00:00.000Z' });
+  assert.equal(used1.use_count, 1);
+  assert.equal(used1.last_used_at, '2026-12-03T11:00:00.000Z');
+  assert.equal(recordSavedFormAnswerUse(ledgerPath, 'missing-id'), null);
+
+  // Deduplicate by (normalized_question, site) and preserve id/use_count/created_at/last_used_at
+  const deduped = upsertSavedFormAnswer(ledgerPath, {
+    question: 'Select your preferred locations',
+    values: ['Bengaluru', 'Hyderabad'],
+    site: 'all',
+    controlType: 'checkbox',
+    now: '2026-12-03T12:00:00.000Z',
+  });
+  assert.equal(deduped.id, created.id);
+  assert.equal(deduped.use_count, 1);
+  assert.equal(deduped.created_at, '2026-12-03T10:00:00.000Z');
+  assert.equal(deduped.last_used_at, '2026-12-03T11:00:00.000Z');
+  assert.deepEqual(deduped.values, ['Bengaluru', 'Hyderabad']);
+
+  // Different site creates distinct entry
+  const naukriOnly = upsertSavedFormAnswer(ledgerPath, {
+    question: 'Preferred locations',
+    answer: 'Remote',
+    site: 'naukri',
+    controlType: 'radio',
+    now: '2026-12-03T12:05:00.000Z',
+  });
+  assert.notEqual(naukriOnly.id, created.id);
+
+  // Update by id
+  const updatedById = upsertSavedFormAnswer(ledgerPath, {
+    id: naukriOnly.id,
+    question: 'Preferred locations',
+    answer: 'Hybrid',
+    site: 'naukri',
+    controlType: 'radio',
+    now: '2026-12-03T12:10:00.000Z',
+  });
+  assert.equal(updatedById.answer, 'Hybrid');
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { id: 'nonexistent', question: 'Q', answer: 'A' }), /Unknown saved form answer/);
+
+  // Delete
+  assert.deepEqual(deleteSavedFormAnswer(ledgerPath, created.id), { deleted: true, id: created.id });
+  assert.throws(() => deleteSavedFormAnswer(ledgerPath, created.id), /Unknown saved form answer/);
+
+  const persisted = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(persisted.saved_form_answers.length, 1);
+  assert.equal(persisted.saved_form_answers[0].id, naukriOnly.id);
+});
+
+test('preference and saved-answer mutations respect ledger lock without deleting it', t => {
+  const { ledgerPath } = makeLedgerFixture(t, {});
+  const lockPath = `${ledgerPath}.lock`;
+  writeFileSync(lockPath, 'locked');
+
+  assert.throws(() => updateCandidatePreferences(ledgerPath, { candidate: 'Test' }), /locked/);
+  assert.throws(() => upsertSavedFormAnswer(ledgerPath, { question: 'Notice?', answer: '30' }), /locked/);
+  assert.equal(existsSync(lockPath), true);
+});
+
+test('findSavedFormAnswer Pass 3 fuzzy synonym Jaccard matching and aliases', () => {
+  const savedAnswers = [
+    {
+      id: 'qa-ctc',
+      question: 'Current CTC in LPA',
+      normalized_question: 'current ctc in lpa',
+      answer: '24 LPA',
+      values: ['24 LPA'],
+      site: 'all',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'qa-exp',
+      question: 'Total experience years',
+      normalized_question: 'total experience years',
+      aliases: ['Overall work tenure'],
+      answer: '8',
+      values: ['8'],
+      site: 'all',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'qa-short-city',
+      question: 'City',
+      normalized_question: 'city',
+      answer: 'Pune',
+      values: ['Pune'],
+      site: 'all',
+      updated_at: '2026-12-02T00:00:00.000Z',
+    },
+  ];
+
+  // Synonym match: compensation -> salary <- ctc
+  const ctcHit = findSavedFormAnswer(savedAnswers, 'What is your current compensation in LPA?', {
+    site: 'naukri',
+    controlType: 'text',
+  });
+  assert.equal(ctcHit.id, 'qa-ctc');
+  assert.deepEqual(ctcHit.values, ['24 LPA']);
+
+  // Synonym match: exp / yrs -> experience / years
+  const expHit = findSavedFormAnswer(savedAnswers, 'Total exp yrs', {
+    site: 'hirist',
+    controlType: 'text',
+  });
+  assert.equal(expHit.id, 'qa-exp');
+  assert.deepEqual(expHit.values, ['8']);
+
+  // Alias match
+  const aliasHit = findSavedFormAnswer(savedAnswers, 'Overall work tenure', {
+    site: 'cutshort',
+    controlType: 'text',
+  });
+  assert.equal(aliasHit.id, 'qa-exp');
+
+  // Unrelated short string must NOT match
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Preferred location for vacation', { site: 'all', controlType: 'text' }),
+    null,
+  );
+});
+
+test('matchesJobFilters checks excluded_companies, excluded_title_keywords, and min_salary_lpa', () => {
+  const filters = {
+    excluded_companies: ['Acme', 'LegacySoft'],
+    excluded_title_keywords: ['Intern', 'Trainee'],
+    min_salary_lpa: 20,
+  };
+
+  assert.deepEqual(
+    matchesJobFilters({ company: 'TechNova', title: 'Senior SDET', max_salary_lpa: 28 }, filters),
+    { allowed: true, reason: null },
+  );
+  assert.deepEqual(
+    matchesJobFilters({ company: 'Acme Corp India', title: 'QA Lead', max_salary_lpa: 30 }, filters),
+    { allowed: false, reason: 'excluded_company:Acme' },
+  );
+  assert.deepEqual(
+    matchesJobFilters({ company: 'TechNova', title: 'QA Intern', max_salary_lpa: 25 }, filters),
+    { allowed: false, reason: 'excluded_title_keyword:Intern' },
+  );
+  assert.deepEqual(
+    matchesJobFilters({ company: 'TechNova', title: 'QA Engineer', salary_lpa: 15 }, filters),
+    { allowed: false, reason: 'below_min_salary_lpa:15<20' },
+  );
+  // Missing salary does not fail min_salary_lpa filter
+  assert.deepEqual(
+    matchesJobFilters({ company: 'TechNova', title: 'QA Engineer' }, filters),
+    { allowed: true, reason: null },
+  );
+});
+
+test('relevant years of experience resolves distinctly from total and skill-specific experience', () => {
+  const facts = {
+    experience_years: '8',
+    relevant_experience_years: '6',
+    skill_experience_years: { playwright: 4 },
+  };
+  assert.equal(resolveExtendedDeterministicFact('What is your relevant years of experience?', facts), '6');
+  assert.equal(resolveExtendedDeterministicFact('Years of relevant work experience?', facts), '6');
+  // Skill-specific relevant experience defers to skill_experience_years matcher
+  assert.equal(resolveExtendedDeterministicFact('How many years of relevant experience do you have in Playwright?', facts), null);
+});
+
+test('suitability engine parses salary/experience/past-dates and enforces >=30 LPA + role fit', () => {
+  assert.deepEqual(parseSalaryLpaFromText('₹20L - ₹25L / yr · 8 - 10 years'), { salary_lpa: 20, max_salary_lpa: 25 });
+  assert.deepEqual(parseSalaryLpaFromText('18 - 32 LPA'), { salary_lpa: 18, max_salary_lpa: 32 });
+  assert.deepEqual(parseSalaryLpaFromText('8-18 Lacs P.A.'), { salary_lpa: 8, max_salary_lpa: 18 });
+  assert.deepEqual(parseSalaryLpaFromText('₹30,00,000 - ₹45,00,000'), { salary_lpa: 30, max_salary_lpa: 45 });
+  assert.deepEqual(parseExperienceRangeFromText('5 - 10 years'), { min_exp_years: 5, max_exp_years: 10 });
+  assert.equal(hasPastInterviewDate('Virtual interview on 28th Nov 2026', Date.parse('2026-12-06T00:00:00Z')), true);
+  assert.equal(hasPastInterviewDate('Virtual interview on 20th Dec 2026', Date.parse('2026-12-06T00:00:00Z')), false);
+
+  const strict = {
+    min_salary_lpa: 30,
+    allow_undisclosed_salary: true,
+    excluded_companies: ['CurrentEmployerCorp'],
+    required_title_keywords: ['sdet', 'qa', 'quality', 'test', 'automation'],
+    exclude_contract: true,
+    min_job_max_exp_years: 7,
+    preferred_locations: ['Pune', 'Mumbai', 'Bengaluru', 'Bangalore', 'Remote'],
+    enforce_location_filter: true,
+    skip_past_interview_dates: true,
+  };
+  assert.equal(matchesJobFilters({ title: 'Staff QA Engineer', location: 'Remote', bodySnippet: '9 - 15 yrs · Best in industry' }, strict).allowed, true);
+  assert.match(matchesJobFilters({ title: 'SDET', location: 'Pune', bodySnippet: '₹20L - ₹25L / yr · 8 - 10 years' }, strict).reason, /below_min_salary_lpa/);
+  assert.match(matchesJobFilters({ title: 'SDET (Contract)', location: 'Bengaluru', bodySnippet: '8 - 10 years' }, strict).reason, /excluded_contract/);
+  assert.match(matchesJobFilters({ title: 'SDET', location: 'Bengaluru', bodySnippet: '3 - 5 years' }, strict).reason, /underleveled_exp_band/);
+  assert.match(matchesJobFilters({ title: 'SDET', location: 'Chennai', bodySnippet: '8 - 10 years' }, strict).reason, /location_not_preferred/);
+  assert.match(matchesJobFilters({ title: 'Senior QA Engineer', company: 'CurrentEmployerCorp', location: 'Pune', bodySnippet: '8 - 10 years' }, strict).reason, /excluded_company/);
+});
+
+test('P0-11: matchOptionValue / matchValuesToOptions enforce exact, Yes/No prefix, and word-bounded non-negated unique matching', () => {
+  // Exact match
+  assert.equal(matchOptionValue('Hybrid', ['Remote', 'Hybrid', 'Onsite']), 'Hybrid');
+
+  // Yes/No polarity prefix
+  assert.equal(matchOptionValue('Yes', ['Yes, I am authorized', 'No, I need sponsorship']), 'Yes, I am authorized');
+  assert.equal(matchOptionValue('No', ['Yes, available now', 'No, serving notice']), 'No, serving notice');
+  // Reject "No" matching "now"
+  assert.equal(matchOptionValue('No', ['Available now', 'In 30 days']), null);
+
+  // Reject negation inversions and substring collisions
+  assert.equal(matchOptionValue('Agree', ['Strongly Disagree', 'Disagree']), null);
+  assert.equal(matchOptionValue('Authorized', ['Not authorized to work']), null);
+  assert.equal(matchOptionValue('Remote', ['Non-remote only', 'Onsite']), null);
+  assert.equal(matchOptionValue('Male', ['Female', 'Non-binary']), null);
+  assert.equal(matchOptionValue('India', ['Outside India', 'Europe']), null);
+  assert.equal(matchOptionValue('5', ['15 days', '30 days']), null);
+
+  // Ambiguous multiple hits return null
+  assert.equal(matchOptionValue('Remote', ['Remote (India)', 'Remote (Global)']), null);
+
+  // Unique word-bounded non-negated match succeeds
+  assert.equal(matchOptionValue('Bengaluru', ['Mumbai', 'Bengaluru (BLR)', 'Outside Bengaluru']), 'Bengaluru (BLR)');
+  assert.deepEqual(matchValuesToOptions(['Remote'], ['Non-remote', 'Onsite']), null);
+});
+
+test('P0-12: findSavedFormAnswer enforces control_type, sensitive exact-only, forward-only containment, polarity, and alias-exact-only', () => {
+  const savedAnswers = [
+    {
+      id: 'qa-radio-only',
+      question: 'Willing to relocate',
+      normalized_question: 'willing to relocate',
+      answer: 'Yes',
+      values: ['Yes'],
+      site: 'all',
+      control_type: 'radio',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'qa-visa',
+      question: 'Do you require visa sponsorship in the US?',
+      normalized_question: 'do you require visa sponsorship in the us',
+      answer: 'No',
+      values: ['No'],
+      site: 'all',
+      control_type: 'radio',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'qa-long-saved',
+      question: 'Current annual compensation package in INR LPA',
+      normalized_question: 'current annual compensation package in inr lpa',
+      aliases: ['Auto learned alias for salary'],
+      answer: '24 LPA',
+      values: ['24 LPA'],
+      site: 'all',
+      control_type: 'text',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+
+  // Control type mismatch: radio entry cannot fill text control
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Willing to relocate', { controlType: 'text' }),
+    null,
+  );
+  // Text-like control (textarea) matches text entry
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Current annual compensation package in INR LPA', { controlType: 'textarea' })?.id,
+    'qa-long-saved',
+  );
+
+  // Sensitive visa question: exact matches, containment/fuzzy blocked
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Do you require visa sponsorship in the US?', {
+      controlType: 'radio',
+      optionLabels: ['Yes', 'No'],
+    })?.id,
+    'qa-visa',
+  );
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Do you require visa sponsorship in the US now or in the future?', {
+      controlType: 'radio',
+      optionLabels: ['Yes', 'No'],
+    }),
+    null,
+  );
+
+  // Reverse containment dropped: short incoming question must not match longer saved question
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Current annual compensation', { controlType: 'text' }),
+    null,
+  );
+
+  // Polarity / currency conflict blocks Pass 2/3
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Expected annual compensation package in INR LPA', { controlType: 'text' }),
+    null,
+  );
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Current annual compensation package in USD', { controlType: 'text' }),
+    null,
+  );
+
+  // Aliases work in Pass 1 exact only, NOT Pass 2 containment
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'Auto learned alias for salary', { controlType: 'text' })?.id,
+    'qa-long-saved',
+  );
+  assert.equal(
+    findSavedFormAnswer(savedAnswers, 'What is your auto learned alias for salary today?', { controlType: 'text' }),
+    null,
+  );
+});
+
+test('P0-13: resolveExtendedDeterministicFact rejects unknown skills and non-LPA / expected / yes-no CTC questions', () => {
+  const facts = {
+    fixed_ctc_lpa: 18,
+    variable_ctc_lpa: 2.5,
+    relevant_experience_years: 7,
+    skill_experience_years: { playwright: 4 },
+  };
+
+  // Unknown specific skill/topic returns null
+  assert.equal(resolveExtendedDeterministicFact('Relevant experience with Kubernetes?', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Relevant experience in Rust', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Relevant experience using Terraform', facts), null);
+  // Generic QA/testing phrase still resolves
+  assert.equal(resolveExtendedDeterministicFact('Relevant experience in QA testing', facts), '7');
+
+  // Expected/desired/target, non-LPA units, and Yes/No CTC questions return null
+  assert.equal(resolveExtendedDeterministicFact('Expected fixed CTC in LPA', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Desired variable bonus in LPA', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('What is your variable bonus %?', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Fixed salary in USD', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Fixed monthly salary', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Do you have a variable component in your CTC?', facts), null);
+  assert.equal(resolveExtendedDeterministicFact('Is there a bonus component?', facts), null);
+});
+
+test('P1-27: parseSalaryLpaFromText uses matchAll, scales monthly x12, enforces bounds, and rejects non-comp Lakhs nouns', () => {
+  // Reject non-compensation Lakhs nouns and continue to real salary via matchAll
+  assert.deepEqual(
+    parseSalaryLpaFromText('Serving 50 Lakhs users worldwide · Compensation: 25 - 35 LPA'),
+    { salary_lpa: 25, max_salary_lpa: 35 },
+  );
+  assert.deepEqual(parseSalaryLpaFromText('Over 10 Lakhs downloads and 5 Lakhs customers'), { salary_lpa: null, max_salary_lpa: null });
+  assert.deepEqual(parseSalaryLpaFromText('Processes 20 Lakhs rows and 15 Lakhs records'), { salary_lpa: null, max_salary_lpa: null });
+
+  // Monthly scaling x12
+  assert.deepEqual(parseSalaryLpaFromText('₹2L / month'), { salary_lpa: 24, max_salary_lpa: 24 });
+  assert.deepEqual(parseSalaryLpaFromText('₹2,00,000 - ₹3,00,000 per month'), { salary_lpa: 24, max_salary_lpa: 36 });
+
+  // Em-dash and "to" separator
+  assert.deepEqual(parseSalaryLpaFromText('18 to 28 LPA'), { salary_lpa: 18, max_salary_lpa: 28 });
+  assert.deepEqual(parseSalaryLpaFromText('18 — 28 LPA'), { salary_lpa: 18, max_salary_lpa: 28 });
+
+  // Bounds check: low > high or > 300 rejected
+  assert.deepEqual(parseSalaryLpaFromText('40 - 20 LPA'), { salary_lpa: null, max_salary_lpa: null });
+  assert.deepEqual(parseSalaryLpaFromText('500 LPA'), { salary_lpa: null, max_salary_lpa: null });
+});
+
+test('P1-28: parseExperienceRangeFromText decimals and matchesJobFilters word boundaries, <=0 salary, empty title', () => {
+  assert.deepEqual(parseExperienceRangeFromText('1.5+ years'), { min_exp_years: 1.5, max_exp_years: null });
+  assert.deepEqual(parseExperienceRangeFromText('2.5 - 4.5 yrs'), { min_exp_years: 2.5, max_exp_years: 4.5 });
+
+  // Excluded title keyword uses word boundaries: Intern must NOT reject Internal
+  assert.deepEqual(
+    matchesJobFilters(
+      { company: 'TechNova', title: 'Senior Internal Tools QA Engineer', max_salary_lpa: 30 },
+      { excluded_title_keywords: ['Intern'] },
+    ),
+    { allowed: true, reason: null },
+  );
+
+  // salary <= 0 treated as undisclosed (null)
+  assert.deepEqual(
+    matchesJobFilters(
+      { company: 'TechNova', title: 'SDET', salary_lpa: 0, max_salary_lpa: 0 },
+      { min_salary_lpa: 25, allow_undisclosed_salary: true },
+    ),
+    { allowed: true, reason: null },
+  );
+  assert.deepEqual(
+    matchesJobFilters(
+      { company: 'TechNova', title: 'SDET', salary_lpa: 0, max_salary_lpa: -1 },
+      { min_salary_lpa: 25, allow_undisclosed_salary: false },
+    ),
+    { allowed: false, reason: 'undisclosed_salary_rejected' },
+  );
+
+  // Empty title fails closed when required_title_keywords is set
+  assert.equal(
+    matchesJobFilters({ company: 'TechNova', title: '' }, { required_title_keywords: ['sdet'] }).allowed,
+    false,
+  );
+});
+
+test('P1-29: resolveExtendedOptionSelection explicit Yes/No, narrowed shift regex, and word-bounded work_mode', () => {
+  // Boolean true must map to Yes, never silently inverted to No
+  assert.deepEqual(
+    resolveExtendedOptionSelection('Are you serving notice?', ['Yes', 'No'], { serving_notice: true }),
+    ['Yes'],
+  );
+  // Descriptive non-boolean text must return null, never silently inverted to No
+  assert.equal(
+    resolveExtendedOptionSelection('Flexible with rotational shift?', ['Yes', 'No'], { shift_flexible: 'Day shifts only' }),
+    null,
+  );
+  // Narrowed shift regex: generic "shift" (e.g. "shift left testing") must not match
+  assert.equal(
+    resolveExtendedOptionSelection('Do you practice shift left testing?', ['Yes', 'No'], { shift_flexible: 'No' }),
+    null,
+  );
+  // Work mode rejects negated option
+  assert.equal(
+    resolveExtendedOptionSelection('Work mode preference', ['Non-remote', 'Onsite'], { work_mode: 'Remote' }),
+    null,
+  );
+});

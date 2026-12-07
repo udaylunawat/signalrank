@@ -1,0 +1,236 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { findSavedFormAnswer } from '../autoapply/form_answers.mjs';
+import { initPilotWorkspace, runCli, runDoctor } from '../.agents/skills/autoapply/bin/apply.mjs';
+import { appendQueueItems, pickNextJobs } from '../.agents/skills/autoapply/scripts/queue.mjs';
+import { sanitizeHtmlForFixture, scanFilesForPii, scanTextForPii } from '../.agents/skills/autoapply/scripts/sanitizer.mjs';
+import { captureUrlToSanitizedFixture } from '../.agents/skills/autoapply/scripts/snapshot_dom.mjs';
+import { DEFAULT_OVERRIDES_PATH } from '../.agents/skills/autoapply/scripts/selector_runtime.mjs';
+import { runEvolution } from '../evolve/harness2_runner.mjs';
+import { createEvolutionPr } from '../evolve/create_pr.mjs';
+import { parseExperienceMarkdown } from '../evolve/schema.mjs';
+
+const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+function makeTempDir(t, prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('init, queue decoupling, deduplication, learn answer, and doctor work cleanly', async t => {
+  const dir = makeTempDir(t, 'skill-cli-');
+  const resumeSrc = join(dir, 'source-resume.pdf');
+  writeFileSync(resumeSrc, Buffer.from('%PDF-1.4\nsynthetic test resume\n'));
+
+  const pilotDir = join(dir, 'pilot');
+  const initRes = initPilotWorkspace({ pilotDir, resumeSource: resumeSrc });
+  assert.equal(initRes.status, 'initialized');
+  assert.equal(initRes.created_ledger, true);
+  assert.match(initRes.resume_sha256, /^[a-f0-9]{64}$/);
+  assert.ok(existsSync(initRes.queue_path));
+
+  // Decoupled jobs.jsonl queue: site auto-inference, dedupe, score priority
+  const ledger = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
+  const added = appendQueueItems(initRes.queue_path, [
+    { url: 'https://www.hirist.com/j/staff-sdet-100001?utm_source=signalrank', title: 'Staff SDET', score: 85, source: 'signalrank' },
+    { url: 'https://www.hirist.com/j/staff-sdet-100001', title: 'Duplicate SDET', score: 99 },
+    { url: 'https://boards.greenhouse.io/exampleco/jobs/4000001', title: 'QA Lead', score: 94, source: 'signalrank' },
+  ], { ledger });
+  assert.equal(added.added.length, 2);
+  assert.equal(added.skipped.length, 1);
+  assert.equal(added.skipped[0].reason, 'duplicate_in_queue');
+
+  const nextJobs = pickNextJobs(initRes.queue_path, { limit: 2, ledger });
+  assert.equal(nextJobs[0].site, 'greenhouse');
+  assert.equal(nextJobs[0].score, 94);
+  assert.equal(nextJobs[1].site, 'hirist');
+
+  // Online Q&A learning via CLI persists into pilot-ledger.json and resolves deterministically
+  const learnExit = await runCli([
+    'learn', 'answer',
+    '--pilot-dir', pilotDir,
+    '--site', 'naukri',
+    '--question', 'Are you willing to relocate to Bengaluru?',
+    '--answer', 'Yes',
+    '--control', 'radio',
+  ]);
+  assert.equal(learnExit, 0);
+
+  const updatedLedger = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
+  const found = findSavedFormAnswer(
+    updatedLedger.saved_form_answers,
+    'Are you willing to relocate to Bengaluru?',
+    { site: 'naukri', controlType: 'radio' },
+  );
+  assert.ok(found);
+  assert.deepEqual(found.values, ['Yes']);
+
+  const doctor = await runDoctor({
+    pilotDir,
+    ledgerPath: initRes.ledger_path,
+    queuePath: initRes.queue_path,
+    cdpUrl: 'ws://127.0.0.1:1/devtools/browser',
+  });
+  assert.equal(doctor.status, 'ok');
+  assert.equal(doctor.queue_queued, 2);
+  assert.equal(doctor.saved_form_answers_count, 1);
+  assert.equal(doctor.cdp.reachable, false);
+});
+
+test('sanitizer strips PII, secrets, scripts, and hidden tokens while scanFilesForPii gates private paths', t => {
+  const dir = makeTempDir(t, 'sanitizer-');
+  const dirtyHtml = `<!doctype html>
+    <html><body>
+      <script>window.__TOKEN__ = "sk-or-v1-abcdefghijklmnopqrstuvwxyz123456";</script>
+      <p>Candidate: Priya Real (priya.real@corp.org, +91 98765 43210)</p>
+      <input type="hidden" name="csrf" value="super-secret-csrf-token" />
+      <button onclick="track()">Apply Now</button>
+    </body></html>`;
+
+  const cleanHtml = sanitizeHtmlForFixture(dirtyHtml, { sensitiveStrings: ['Priya Real'] });
+  assert.doesNotMatch(cleanHtml, /<script/i);
+  assert.doesNotMatch(cleanHtml, /onclick=/i);
+  assert.doesNotMatch(cleanHtml, /priya\.real@corp\.org/i);
+  assert.doesNotMatch(cleanHtml, /98765/);
+  assert.doesNotMatch(cleanHtml, /super-secret-csrf-token/);
+  assert.match(cleanHtml, /alex\.example@example\.invalid/);
+  assert.equal(scanTextForPii(cleanHtml).length, 0);
+
+  // Confirm scanner catches leaks and private/ paths
+  const leakFile = join(dir, 'leak.txt');
+  writeFileSync(leakFile, 'Contact real.person@gmail.com with key sk-or-v1-1234567890abcdef123456');
+  const leakScan = scanFilesForPii([leakFile], { repoRoot: dir });
+  assert.equal(leakScan.clean, false);
+  assert.ok(leakScan.findings.some(f => f.kind === 'non_synthetic_email'));
+  assert.ok(leakScan.findings.some(f => f.kind === 'openrouter_key'));
+
+  const privScan = scanFilesForPii(['private/pilot-ledger.json'], { repoRoot: REPO_ROOT });
+  assert.equal(privScan.clean, false);
+  assert.equal(privScan.findings[0].kind, 'forbidden_private_path');
+});
+
+test('snapshot_dom captures compact ARIA snapshot and PII-scrubbed loopback fixture', async t => {
+  const dir = makeTempDir(t, 'snapshot-');
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><body>
+      <script>console.log("strip me")</script>
+      <h1>Staff Engineer</h1>
+      <p>Signed in as real.user@realdomain.com (+91-98111-22233)</p>
+      <button type="button" data-testid="apply-btn">Apply Instantly</button>
+    </body></html>`);
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => server.close(() => r())));
+
+  const outDir = join(dir, 'captured-case');
+  const result = await captureUrlToSanitizedFixture({
+    url: `http://127.0.0.1:${server.address().port}/job/1`,
+    site: 'hirist',
+    controlName: 'apply_button',
+    outDir,
+  });
+
+  assert.equal(result.status, 'captured');
+  assert.equal(result.manifest.synthetic, true);
+  assert.ok(result.controls_count >= 1);
+  assert.ok(existsSync(join(outDir, 'aria_snapshot.yaml')));
+  assert.ok(existsSync(join(outDir, 'controls.json')));
+
+  const scan = scanFilesForPii([
+    join(outDir, 'page.html'),
+    join(outDir, 'aria_snapshot.yaml'),
+    join(outDir, 'controls.json'),
+    join(outDir, 'fixture.json'),
+  ], { repoRoot: dir });
+  assert.equal(scan.clean, true, `Unexpected PII findings: ${JSON.stringify(scan.findings)}`);
+});
+
+test('Harness² offline Propose-Probe-Compose evolves drifted/failing loopback fixtures, updates EXPERIENCE.md, and passes Draft PR gates', async t => {
+  const dir = makeTempDir(t, 'harness2-evolve-');
+  const tmpOverrides = join(dir, 'selector_overrides.json');
+  const tmpExp = join(dir, 'EXPERIENCE.md');
+  const tmpRuns = join(dir, 'runs');
+
+  copyFileSync(DEFAULT_OVERRIDES_PATH, tmpOverrides);
+  copyFileSync(join(REPO_ROOT, '.agents/skills/autoapply/EXPERIENCE.md'), tmpExp);
+
+  // Pass 1: Evolve from baseline (hirist drifts at Tier 2, greenhouse fails -> both promoted to Tier 0)
+  const report = await runEvolution({
+    fixturesDir: join(REPO_ROOT, 'evolve/fixtures'),
+    overridesPath: tmpOverrides,
+    experiencePath: tmpExp,
+    runsDir: tmpRuns,
+    k: 3,
+    apply: true,
+  });
+
+  assert.equal(report.status, 'evolved_and_applied');
+  assert.equal(report.baseline.total_fixtures, 2);
+  assert.equal(report.baseline.passed_count, 1);
+  assert.equal(report.baseline.drift_count, 1);
+  assert.equal(report.baseline.failed_count, 1);
+  assert.ok(report.winner);
+  assert.equal(report.winner.probe.passed_count, 2);
+  assert.equal(report.winner.probe.tier0_count, 2);
+  assert.equal(report.winner.probe.drift_count, 0);
+  assert.equal(report.winner.probe.false_submits, 0);
+  assert.equal(report.winner.probe.pii_clean, true);
+  assert.equal(report.experience_update?.appended, true);
+  assert.equal(report.experience_update?.entry?.id, 'EXP-005');
+
+  const updatedEntries = parseExperienceMarkdown(readFileSync(tmpExp, 'utf8'));
+  assert.equal(updatedEntries.length, 5);
+
+  // Pass 2: Re-running after evolution reports already_optimal and does not duplicate EXPERIENCE.md
+  const secondRun = await runEvolution({
+    fixturesDir: join(REPO_ROOT, 'evolve/fixtures'),
+    overridesPath: tmpOverrides,
+    experiencePath: tmpExp,
+    runsDir: tmpRuns,
+    k: 3,
+    apply: true,
+  });
+  assert.equal(secondRun.status, 'already_optimal');
+  assert.equal(secondRun.baseline.passed_count, 2);
+  assert.equal(secondRun.baseline.tier0_count, 2);
+  assert.equal(parseExperienceMarkdown(readFileSync(tmpExp, 'utf8')).length, 5);
+
+  // Draft PR dry-run gate verification
+  const prPreview = await createEvolutionPr({
+    repoRoot: REPO_ROOT,
+    slug: 'hirist-greenhouse-tier0',
+    reportPath: report.report_path,
+    fixturesDir: join(REPO_ROOT, 'evolve/fixtures'),
+    overridesPath: tmpOverrides,
+    dryRun: true,
+    skipTests: true,
+  });
+  assert.equal(prPreview.dry_run, true);
+  assert.equal(prPreview.gates_passed, true, `PR gates failed: ${JSON.stringify(prPreview.gates)} ${JSON.stringify(prPreview.pii_scan)}`);
+  assert.equal(prPreview.gates.loopback_probe_passed, true);
+  assert.equal(prPreview.gates.pii_clean, true);
+  assert.match(prPreview.body, /Contrastive Propose–Probe–Compose Delta/);
+  assert.match(prPreview.body, /EXP-005/);
+});
+
+test('Python harness2_bridge.py exports sanitized Harness² task bundle cleanly', () => {
+  const proc = spawnSync('python3', ['evolve/harness2_bridge.py', 'export-tasks'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  assert.equal(proc.status, 0, proc.stderr);
+  const bundle = JSON.parse(proc.stdout);
+  assert.equal(bundle.framework, 'google-research/harness2');
+  assert.equal(bundle.tasks.length, 2);
+  assert.ok(bundle.tasks.some(task => task.task_id === 'hirist-apply-drift'));
+  assert.ok(bundle.tasks.some(task => task.task_id === 'greenhouse-custom-cta'));
+});
