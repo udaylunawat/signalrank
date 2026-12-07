@@ -482,6 +482,13 @@ export default function OnboardingPage() {
                   setDragActive(false);
                   const droppedFile = event.dataTransfer.files?.[0] ?? null;
                   if (!droppedFile) return;
+                  const acceptedExts = RESUME_ACCEPT.split(",").map((ext) => ext.trim().toLowerCase());
+                  const lowerName = droppedFile.name.toLowerCase();
+                  if (!acceptedExts.some((ext) => lowerName.endsWith(ext))) {
+                    setFile(null);
+                    setError(`Unsupported file type. Please choose a ${RESUME_ACCEPT_LABEL} file.`);
+                    return;
+                  }
                   setFile(droppedFile);
                   setError(
                     droppedFile.size > MAX_RESUME_SIZE

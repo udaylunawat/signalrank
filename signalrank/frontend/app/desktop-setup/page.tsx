@@ -350,6 +350,13 @@ export default function DesktopSetupPage() {
                     setDragActive(false);
                     const dropped = event.dataTransfer.files?.[0] ?? null;
                     if (!dropped) return;
+                    const acceptedExts = RESUME_ACCEPT.split(",").map((ext) => ext.trim().toLowerCase());
+                    const lowerName = dropped.name.toLowerCase();
+                    if (!acceptedExts.some((ext) => lowerName.endsWith(ext))) {
+                      setResume(null);
+                      setError(`Unsupported file type. Please choose a ${RESUME_ACCEPT_LABEL} file.`);
+                      return;
+                    }
                     setResume(dropped);
                     setError(
                       dropped.size > MAX_RESUME_SIZE

@@ -469,15 +469,29 @@ export default function SettingsPage() {
                   ["all", "All companies"],
                   ["top_reputed", "Top reputed employers"],
                   ["selected_tiers", "Choose reputation tiers"],
-                ] as const).map(([mode, label]) => (
+                ] as const).map(([mode, label], index, modes) => (
                   <button
                     key={mode}
                     type="button"
                     role="radio"
                     aria-checked={companyFilterMode === mode}
+                    tabIndex={companyFilterMode === mode ? 0 : -1}
                     onClick={() => {
                       markEdited();
                       setCompanyFilterMode(mode);
+                    }}
+                    onKeyDown={(event) => {
+                      if (!["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(event.key)) {
+                        return;
+                      }
+                      event.preventDefault();
+                      const delta = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+                      const nextIndex = (index + delta + modes.length) % modes.length;
+                      const nextMode = modes[nextIndex][0];
+                      markEdited();
+                      setCompanyFilterMode(nextMode);
+                      const buttons = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                      buttons?.[nextIndex]?.focus();
                     }}
                     className={cn(
                       "rounded-xl border px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
@@ -584,7 +598,7 @@ export default function SettingsPage() {
                     ) : (
                       <RefreshCw className="size-3.5" data-icon="inline-start" />
                     )}
-                    {triggering ? "Starting…" : "Re-rank now?"}
+                    {triggering ? "Starting…" : "Re-rank now"}
                   </Button>
                 </div>
               )}
