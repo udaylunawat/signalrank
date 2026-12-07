@@ -49,7 +49,42 @@ JOBSPY_RETRY_BACKOFF = 2.0
 JOBSPY_MAX_ATTEMPTS = 2
 JOBSPY_REQUEST_TIMEOUT_SECONDS = 15.0
 JOBSPY_REFRESH_TIMEOUT_SECONDS = 90.0
+DEFAULT_SCAN_HOURS_OLD = 72
+DEEP_SEARCH_HOURS_OLD = 360
+DEFAULT_RESULTS_WANTED = 50
+DEEP_SEARCH_RESULTS_WANTED = 100
+DEEP_SEARCH_REFRESH_TIMEOUT_SECONDS = 180.0
 SOURCE_QUERY_CACHE_TTL_SECONDS = 45 * 60
+
+
+def resolve_scan_budget(
+    deep_search: bool = False, hours_old: int | None = None
+) -> tuple[int, int, float]:
+    """Return (hours_old, results_wanted, refresh_timeout_seconds) for normal vs 15-day deep search."""
+    is_deep = bool(deep_search) or (
+        hours_old is not None and hours_old >= DEEP_SEARCH_HOURS_OLD
+    )
+    if is_deep:
+        effective_hours_old = (
+            int(hours_old)
+            if hours_old is not None and hours_old >= DEEP_SEARCH_HOURS_OLD
+            else DEEP_SEARCH_HOURS_OLD
+        )
+        return (
+            effective_hours_old,
+            DEEP_SEARCH_RESULTS_WANTED,
+            DEEP_SEARCH_REFRESH_TIMEOUT_SECONDS,
+        )
+    effective_hours_old = (
+        int(hours_old)
+        if hours_old is not None and hours_old > 0
+        else DEFAULT_SCAN_HOURS_OLD
+    )
+    return (
+        effective_hours_old,
+        DEFAULT_RESULTS_WANTED,
+        JOBSPY_REFRESH_TIMEOUT_SECONDS,
+    )
 UPSERT_BATCH_SIZE = 100
 _JOB_FIELD_LIMITS = {
     "title": 500,
@@ -453,6 +488,8 @@ def _scrape_site_lane(
     max_attempts: int,
     request_timeout_seconds: float,
     deadline: float,
+    results_wanted: int = DEFAULT_RESULTS_WANTED,
+    hours_old: int = DEFAULT_SCAN_HOURS_OLD,
 ) -> tuple[list[dict], list[SourceReport]]:
     rows: list[dict] = []
     reports: list[SourceReport] = []
@@ -482,8 +519,8 @@ def _scrape_site_lane(
                     search_term=request.query,
                     location=request.location,
                     country_indeed="India",
-                    results_wanted=50,
-                    hours_old=24 * 30,
+                    results_wanted=results_wanted,
+                    hours_old=hours_old,
                 )
                 normalized = [
                     normalize_jobspy_job(job) for job in frame.to_dict("records")
@@ -534,6 +571,8 @@ def scrape_jobspy_jobs(
     request_timeout_seconds: float = JOBSPY_REQUEST_TIMEOUT_SECONDS,
     refresh_timeout_seconds: float = JOBSPY_REFRESH_TIMEOUT_SECONDS,
     site_plans: dict[str, list[SearchRequest]] | None = None,
+    results_wanted: int = DEFAULT_RESULTS_WANTED,
+    hours_old: int = DEFAULT_SCAN_HOURS_OLD,
 ) -> tuple[list[dict], list[SourceReport]]:
     sites = ("indeed",)
     plans_by_site = (
@@ -557,6 +596,8 @@ def scrape_jobspy_jobs(
             max_attempts=max_attempts,
             request_timeout_seconds=request_timeout_seconds,
             deadline=deadline,
+            results_wanted=results_wanted,
+            hours_old=hours_old,
         )
     else:
         with concurrent.futures.ThreadPoolExecutor(
@@ -726,8 +767,12 @@ async def _fetch_free_sources(
     queries: list[str],
     *,
     skip_keys: set[tuple[str, str, str]] | None = None,
+    hours_old: int = DEFAULT_SCAN_HOURS_OLD,
+    deep_search: bool = False,
 ) -> tuple[list[dict], list[SourceReport]]:
     skipped = skip_keys or set()
+    remotive_limit = 300 if deep_search else 200
+    remote_query_limit = 100 if deep_search else 50
     tasks: list[Awaitable[tuple[list[dict], SourceReport]]] = []
     async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
         if _cache_key("remotive", None, "Remote") not in skipped:
@@ -736,7 +781,7 @@ async def _fetch_free_sources(
                     client,
                     "remotive",
                     REMOTIVE_URL,
-                    {"category": "software-dev", "limit": 200},
+                    {"category": "software-dev", "limit": remotive_limit},
                     None,
                     normalize_remotive_job,
                 )
@@ -748,7 +793,7 @@ async def _fetch_free_sources(
                         client,
                         "himalayas",
                         HIMALAYAS_URL,
-                        {"q": query, "limit": 50, "offset": 0},
+                        {"q": query, "limit": remote_query_limit, "offset": 0},
                         query,
                         normalize_himalayas_job,
                     )
@@ -759,7 +804,7 @@ async def _fetch_free_sources(
                         client,
                         "jobicy",
                         JOBICY_URL,
-                        {"count": 50, "tag": query},
+                        {"count": remote_query_limit, "tag": query},
                         query,
                         normalize_jobicy_job,
                     )
@@ -767,7 +812,13 @@ async def _fetch_free_sources(
         if not tasks:
             return [], []
         results = await asyncio.gather(*tasks)
-    rows = [row for result_rows, _ in results for row in result_rows]
+    cutoff = datetime.now(UTC) - timedelta(hours=max(1, hours_old))
+    rows = [
+        row
+        for result_rows, _ in results
+        for row in result_rows
+        if row.get("date_posted") is None or row["date_posted"] >= cutoff
+    ]
     reports = [report for _, report in results]
     return rows, reports
 
@@ -805,7 +856,13 @@ async def refresh_job_catalog(
     force_refresh: bool = False,
     cache_ttl_seconds: int = SOURCE_QUERY_CACHE_TTL_SECONDS,
     pre_embed: bool = False,
+    deep_search: bool = False,
+    hours_old: int | None = None,
 ) -> IngestResult:
+    effective_hours_old, results_wanted, refresh_timeout_seconds = resolve_scan_budget(
+        deep_search=deep_search, hours_old=hours_old
+    )
+    is_deep = effective_hours_old >= DEEP_SEARCH_HOURS_OLD
     plan = query_plan or build_query_plan(
         roles,
         locations=locations,
@@ -887,24 +944,30 @@ async def refresh_job_catalog(
     async def _run_free() -> tuple[list[dict], Sequence[SourceReport]]:
         if not need_free_fetch:
             return [], ()
-        if (
-            skip_free_keys
-            and "skip_keys" in inspect.signature(_fetch_free_sources).parameters
-        ):
-            return await _fetch_free_sources(free_queries, skip_keys=skip_free_keys)
-        return await _fetch_free_sources(free_queries)
+        free_params = inspect.signature(_fetch_free_sources).parameters
+        free_kwargs: dict[str, Any] = {}
+        if skip_free_keys and "skip_keys" in free_params:
+            free_kwargs["skip_keys"] = skip_free_keys
+        if "hours_old" in free_params:
+            free_kwargs["hours_old"] = effective_hours_old
+        if "deep_search" in free_params:
+            free_kwargs["deep_search"] = is_deep
+        return await _fetch_free_sources(free_queries, **free_kwargs)
 
     async def _run_jobspy() -> tuple[list[dict], Sequence[SourceReport]]:
         if not need_jobspy_fetch:
             return [], ()
-        if (
-            fresh_cache
-            and "site_plans" in inspect.signature(scrape_jobspy_jobs).parameters
-        ):
-            return await asyncio.to_thread(
-                scrape_jobspy_jobs, plan, site_plans=site_plans
-            )
-        return await asyncio.to_thread(scrape_jobspy_jobs, plan)
+        jobspy_params = inspect.signature(scrape_jobspy_jobs).parameters
+        jobspy_kwargs: dict[str, Any] = {}
+        if fresh_cache and "site_plans" in jobspy_params:
+            jobspy_kwargs["site_plans"] = site_plans
+        if "results_wanted" in jobspy_params:
+            jobspy_kwargs["results_wanted"] = results_wanted
+        if "hours_old" in jobspy_params:
+            jobspy_kwargs["hours_old"] = effective_hours_old
+        if "refresh_timeout_seconds" in jobspy_params:
+            jobspy_kwargs["refresh_timeout_seconds"] = refresh_timeout_seconds
+        return await asyncio.to_thread(scrape_jobspy_jobs, plan, **jobspy_kwargs)
 
     free_result, jobspy_result = await asyncio.gather(_run_free(), _run_jobspy())
     free_rows, free_reports = free_result

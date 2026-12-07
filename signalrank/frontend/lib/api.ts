@@ -235,8 +235,8 @@ export const api = {
 
   profile: {
     get: (token: string) =>
-      request<ProfileResponse>("/api/profile", { token }),
-    patch: (token: string, data: Partial<Profile>) =>
+      request<ProfileResponse & { profile: Profile & { deep_search?: boolean } }>("/api/profile", { token }),
+    patch: (token: string, data: Partial<Profile> & { deep_search?: boolean }) =>
       request<{ status: string }>("/api/profile", {
         method: "PATCH",
         token,

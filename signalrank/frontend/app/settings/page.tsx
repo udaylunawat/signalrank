@@ -37,6 +37,7 @@ interface FormSnapshot {
   excludedTitles: string[];
   companyTiers: string[];
   companyFilterMode: "all" | "top_reputed" | "selected_tiers";
+  deepSearch: boolean;
 }
 
 function serializeSnapshot(snapshot: FormSnapshot) {
@@ -60,6 +61,7 @@ export default function SettingsPage() {
   const [companyFilterMode, setCompanyFilterMode] = useState<
     "all" | "top_reputed" | "selected_tiers"
   >("all");
+  const [deepSearch, setDeepSearch] = useState<boolean>(false);
   const [initialSerialized, setInitialSerialized] = useState<string>("");
 
   const [hasResume, setHasResume] = useState(false);
@@ -100,6 +102,7 @@ export default function SettingsPage() {
         const nextCompanyTiers = nextConfig.company_preferences?.tiers ?? [];
         const nextCompanyFilterMode =
           nextConfig.company_preferences?.filter_mode ?? "all";
+        const nextDeepSearch = profile?.deep_search ?? false;
 
         setConfig(nextConfig);
         setRoles(nextRoles);
@@ -109,6 +112,7 @@ export default function SettingsPage() {
         setExcludedTitles(titleExclusions);
         setCompanyTiers(nextCompanyTiers);
         setCompanyFilterMode(nextCompanyFilterMode);
+        setDeepSearch(nextDeepSearch);
         setHasResume(Boolean(profile?.resume_text || profile?.distilled_text));
         setExtraction(
           (profile as { extracted?: ResumeExtraction } | null)?.extracted ?? null,
@@ -122,6 +126,7 @@ export default function SettingsPage() {
             excludedTitles: titleExclusions,
             companyTiers: nextCompanyTiers,
             companyFilterMode: nextCompanyFilterMode,
+            deepSearch: nextDeepSearch,
           }),
         );
       })
@@ -144,6 +149,7 @@ export default function SettingsPage() {
         excludedTitles,
         companyTiers,
         companyFilterMode,
+        deepSearch,
       }),
     [
       roles,
@@ -153,6 +159,7 @@ export default function SettingsPage() {
       excludedTitles,
       companyTiers,
       companyFilterMode,
+      deepSearch,
     ],
   );
 
@@ -269,6 +276,7 @@ export default function SettingsPage() {
         target_roles: roles,
         preferred_locations: locations,
         config_overrides: nextConfig,
+        deep_search: deepSearch,
       });
       setConfig(nextConfig);
       setInitialSerialized(currentSerialized);
@@ -574,6 +582,65 @@ export default function SettingsPage() {
                 {error}
               </p>
             )}
+
+            <section className="surface-panel p-5 sm:p-6">
+              <div className="mb-4">
+                <h2 className="font-semibold tracking-[-0.02em]">Search depth</h2>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Choose how far back SignalRank scans job sources when refreshing your feed.
+                </p>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => setDeepSearch(false)}
+                  aria-pressed={!deepSearch}
+                  className={`rounded-xl border p-4 text-left transition-colors ${
+                    !deepSearch
+                      ? "border-primary bg-primary/10 text-foreground"
+                      : "border-border bg-background/60 text-muted-foreground hover:border-border/80 hover:text-foreground"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-foreground">
+                      Standard scan (Last 3 days)
+                    </span>
+                    <span
+                      className={`size-2.5 rounded-full ${
+                        !deepSearch ? "bg-primary" : "bg-muted-foreground/30"
+                      }`}
+                    />
+                  </div>
+                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                    Fast refresh focused on the newest postings.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDeepSearch(true)}
+                  aria-pressed={deepSearch}
+                  className={`rounded-xl border p-4 text-left transition-colors ${
+                    deepSearch
+                      ? "border-primary bg-primary/10 text-foreground"
+                      : "border-border bg-background/60 text-muted-foreground hover:border-border/80 hover:text-foreground"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-foreground">
+                      Deep search (Last 15 days)
+                    </span>
+                    <span
+                      className={`size-2.5 rounded-full ${
+                        deepSearch ? "bg-primary" : "bg-muted-foreground/30"
+                      }`}
+                    />
+                  </div>
+                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                    Scans up to 15 days back (360h) across job sources for broader coverage (takes slightly longer).
+                  </p>
+                </button>
+              </div>
+            </section>
 
             <div className="flex flex-wrap items-center justify-end gap-3">
               {saved && (

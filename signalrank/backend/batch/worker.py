@@ -413,6 +413,8 @@ async def _run_catalog_refresh(
     roles: Any,
     locations: Any,
     force_refresh: bool,
+    deep_search: bool = False,
+    hours_old: int | None = None,
 ) -> tuple[Any, str | None, datetime]:
     ingest_started_at = _now()
     ingestion_error = None
@@ -425,6 +427,10 @@ async def _run_catalog_refresh(
             kwargs["force_refresh"] = force_refresh
         if "pre_embed" in params:
             kwargs["pre_embed"] = True
+        if "deep_search" in params:
+            kwargs["deep_search"] = deep_search
+        if "hours_old" in params and hours_old is not None:
+            kwargs["hours_old"] = hours_old
         catalog_result = await refresh_job_catalog(db, **kwargs)
         logger.info("Refreshed job catalog: %d jobs", _catalog_count(catalog_result))
     except Exception as exc:
@@ -753,6 +759,21 @@ async def _execute_claimed_run(
                 locations = profile.preferred_locations
             if profile and profile.max_yoe is not None:
                 overrides.setdefault("experience", {})["max_yoe"] = profile.max_yoe
+            scraping_overrides = overrides.get("scraping", {})
+            raw_hours_old = (
+                scraping_overrides.get("hours_old")
+                if isinstance(scraping_overrides, dict)
+                else None
+            )
+            scan_hours_old = (
+                int(raw_hours_old)
+                if isinstance(raw_hours_old, (int, float))
+                and not isinstance(raw_hours_old, bool)
+                else None
+            )
+            deep_search = bool(overrides.get("deep_search", False)) or (
+                scan_hours_old is not None and scan_hours_old >= 360
+            )
 
             active_catalog_count = (
                 await db.execute(
@@ -819,6 +840,8 @@ async def _execute_claimed_run(
                         roles=roles,
                         locations=locations,
                         force_refresh=force_refresh,
+                        deep_search=deep_search,
+                        hours_old=scan_hours_old,
                     )
                 )
                 reports = await _persist_source_telemetry(
@@ -884,6 +907,8 @@ async def _execute_claimed_run(
                         roles=roles,
                         locations=locations,
                         force_refresh=force_refresh,
+                        deep_search=deep_search,
+                        hours_old=scan_hours_old,
                     )
                 )
                 reports = await _persist_source_telemetry(

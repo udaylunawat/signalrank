@@ -12,6 +12,36 @@ from api.models import Profile, User
 router = APIRouter(prefix="/api", tags=["profile"])
 
 
+DEFAULT_SCAN_HOURS_OLD = 72
+DEEP_SEARCH_HOURS_OLD = 360
+
+
+def extract_deep_search(config_overrides: dict | None) -> bool:
+    """Resolve whether deep search (15-day lookback) is enabled in config_overrides."""
+    if not isinstance(config_overrides, dict):
+        return False
+    if "deep_search" in config_overrides:
+        return bool(config_overrides["deep_search"])
+    hours_old = config_overrides.get("scraping", {}).get("hours_old")
+    if isinstance(hours_old, (int, float)) and hours_old >= DEEP_SEARCH_HOURS_OLD:
+        return True
+    return False
+
+
+def apply_deep_search_to_overrides(
+    config_overrides: dict | None, deep_search: bool
+) -> dict:
+    """Persist deep_search and scraping.hours_old inside config_overrides without clobbering other keys."""
+    overrides = deepcopy(config_overrides or {})
+    enabled = bool(deep_search)
+    overrides["deep_search"] = enabled
+    scraping = overrides.setdefault("scraping", {})
+    scraping["hours_old"] = (
+        DEEP_SEARCH_HOURS_OLD if enabled else DEFAULT_SCAN_HOURS_OLD
+    )
+    return overrides
+
+
 class ProfileUpdate(BaseModel):
     resume_text: str | None = None
     distilled_text: str | None = None
@@ -23,6 +53,7 @@ class ProfileUpdate(BaseModel):
     target_companies: list[str] | None = None
     preferred_locations: list[str] | None = None
     config_overrides: dict | None = None
+    deep_search: bool | None = None
     onboarding_complete: bool | None = None
 
     @field_validator("config_overrides")
@@ -79,6 +110,9 @@ async def get_profile(
                 "target_companies": profile.target_companies if profile else None,
                 "preferred_locations": profile.preferred_locations if profile else None,
                 "config_overrides": profile.config_overrides if profile else None,
+                "deep_search": extract_deep_search(profile.config_overrides)
+                if profile
+                else False,
                 "onboarding_draft": profile.onboarding_draft if profile else None,
                 "resume_parse_status": profile.resume_parse_status if profile else None,
                 "resume_parse_error": profile.resume_parse_error if profile else None,
@@ -109,6 +143,7 @@ async def update_profile(
         db.add(profile)
 
     updates = body.model_dump(exclude_unset=True)
+    deep_search_update = updates.pop("deep_search", None)
     for field, value in updates.items():
         setattr(profile, field, value)
 
@@ -124,7 +159,13 @@ async def update_profile(
             overrides.setdefault("location_scoring", {})[
                 "preferred_locations"
             ] = locations
+        if deep_search_update is not None:
+            overrides = apply_deep_search_to_overrides(overrides, deep_search_update)
         profile.config_overrides = overrides
+    elif deep_search_update is not None:
+        profile.config_overrides = apply_deep_search_to_overrides(
+            profile.config_overrides, deep_search_update
+        )
 
     await db.commit()
     return {"status": "updated"}
