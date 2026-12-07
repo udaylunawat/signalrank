@@ -307,6 +307,11 @@ async def bench_embeddings(cold_jobs: int = 500, warm_1k: int = 1000, warm_5k: i
     cfg = ctx.config
     cfg_fp = ctx.config_fp
 
+    # Prewarm EmbeddingEngine so cold_500_ms measures 500-job inference throughput
+    from domain.embeddings import EmbeddingEngine
+
+    EmbeddingEngine(cfg)
+
     # Cold: 500 net-new jobs (cache miss -> EmbeddingEngine)
     eng_cold, fac_cold = await _create_sqlite_session_factory()
     async with fac_cold() as db:
@@ -447,7 +452,7 @@ async def bench_api_jobs(n_jobs: int = 5000) -> dict[str, Any]:
         run = Run(
             id=uuid.uuid4(),
             user_id=user.id,
-            status="completed",
+            status="success",
         )
         db.add_all([user, run])
 
@@ -514,7 +519,9 @@ async def bench_api_jobs(n_jobs: int = 5000) -> dict[str, Any]:
                 "/api/jobs?page=5&limit=50&sort=company",
             ]
             # Warmup
-            await client.get(queries[0], headers=headers)
+            warm_resp = await client.get(queries[0], headers=headers)
+            assert warm_resp.status_code == 200
+            assert len(warm_resp.json()["jobs"]) > 0, "Expected populated /api/jobs response"
 
             for _ in range(4):
                 for url in queries:
