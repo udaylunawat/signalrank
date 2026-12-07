@@ -1033,6 +1033,21 @@ def _order_ranked_jobs(
     return df.sort_values("final_score", ascending=False)
 
 
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    """Return *value* as a finite float, or *default* if NaN/Inf/None."""
+    if value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _safe_round(value: Any, ndigits: int = 1, default: float = 0.0) -> float:
+    return round(_finite_float(value, default=default), ndigits)
+
+
 def _build_explanation(row: pd.Series | dict[str, Any]) -> dict:
     concerns: list[str] = []
     if row.get("match_lane") == "broader":
@@ -1059,7 +1074,7 @@ def _build_explanation(row: pd.Series | dict[str, Any]) -> dict:
     return {
         "role_fit": {
             "lane": str(row.get("match_lane", "primary")),
-            "title_similarity": round(float(row.get("target_role_score", 1.0)), 3),
+            "title_similarity": _safe_round(row.get("target_role_score", 1.0), 3, default=1.0),
             "matched_target": row.get("matched_target_role"),
             "method": str(row.get("role_match_method", "none")),
         },
@@ -1081,19 +1096,19 @@ def _build_explanation(row: pd.Series | dict[str, Any]) -> dict:
                     else None
                 ),
                 "ratio": (
-                    round(float(row["required_skill_coverage"]), 3)
+                    _safe_round(row["required_skill_coverage"], 3)
                     if pd.notna(row.get("required_skill_coverage"))
                     else None
                 ),
             },
         },
         "scores": {
-            "semantic": round(float(row.get("semantic_score", 0)) * 100, 1),
-            "skills": round(float(row.get("skills_score", 0)), 1),
-            "company": round(float(row.get("company_score", 0)), 1),
-            "seniority": round(float(row.get("seniority_score_dim", 0)), 1),
-            "location": round(float(row.get("location_score", 0)), 1),
-            "recency": round(float(row.get("recency_score", 0)), 1),
+            "semantic": round(_finite_float(row.get("semantic_score", 0)) * 100, 1),
+            "skills": _safe_round(row.get("skills_score", 0), 1),
+            "company": _safe_round(row.get("company_score", 0), 1),
+            "seniority": _safe_round(row.get("seniority_score_dim", 0), 1),
+            "location": _safe_round(row.get("location_score", 0), 1),
+            "recency": _safe_round(row.get("recency_score", 0), 1),
         },
         "concerns": concerns,
         "experience": {
@@ -1109,11 +1124,11 @@ def _build_explanation(row: pd.Series | dict[str, Any]) -> dict:
         },
         "listing_quality": {
             "status": str(row.get("coherence_status") or "unassessed"),
-            "confidence": round(float(row.get("coherence_confidence") or 0), 3),
+            "confidence": _safe_round(row.get("coherence_confidence"), 3),
             "reason": row.get("coherence_reason"),
             "assessment_status": str(row.get("enrichment_status") or "pending"),
-            "score_multiplier": round(
-                float(row.get("listing_quality_multiplier") or 1.0), 3
+            "score_multiplier": _safe_round(
+                row.get("listing_quality_multiplier"), 3, default=1.0
             ),
         },
     }

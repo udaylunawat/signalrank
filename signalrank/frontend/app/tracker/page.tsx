@@ -43,6 +43,9 @@ export default function TrackerPage() {
   const [applications, setApplications] = useState<Application[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [savingNoteId, setSavingNoteId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!token) return;
@@ -103,6 +106,38 @@ export default function TrackerPage() {
     }
   }
 
+  function toggleNoteEditor(application: Application) {
+    if (editingNoteId === application.id) {
+      setEditingNoteId(null);
+      setNoteDraft("");
+      return;
+    }
+    setEditingNoteId(application.id);
+    setNoteDraft(application.notes ?? "");
+  }
+
+  async function saveNote(id: string) {
+    const nextNotes = noteDraft.trim() || null;
+    const previous = applications;
+    setSavingNoteId(id);
+    setError("");
+    setApplications((current) =>
+      current.map((application) =>
+        application.id === id ? { ...application, notes: nextNotes } : application
+      )
+    );
+    try {
+      await api.applications.update(token, id, { notes: nextNotes });
+      setEditingNoteId(null);
+      setNoteDraft("");
+    } catch {
+      setApplications(previous);
+      setError("Your note didn’t save. Please try again.");
+    } finally {
+      setSavingNoteId(null);
+    }
+  }
+
   async function openApplicationLink(application: Application) {
     if (!application.job_url) return;
     setError("");
@@ -140,7 +175,7 @@ export default function TrackerPage() {
       {loading ? (
         <div className="mt-8 grid gap-4 md:grid-cols-3 xl:grid-cols-5">
           {Array.from({ length: 5 }).map((_, index) => (
-            <div key={index} className="h-64 animate-pulse rounded-2xl border border-border/70 bg-white/60" />
+            <div key={index} className="h-64 animate-pulse rounded-2xl border border-border/70 bg-card/60" />
           ))}
         </div>
       ) : applications.length === 0 ? (
@@ -161,7 +196,7 @@ export default function TrackerPage() {
           <section className="-mx-4 mt-8 overflow-x-auto px-4 pb-4 sm:-mx-6 sm:px-6 lg:-mx-10 lg:px-10">
             <div className="grid min-w-[1080px] grid-cols-5 gap-3">
               {columns.map((column) => (
-                <div key={column.status} className="rounded-2xl bg-white/52 p-2 ring-1 ring-border/65">
+                <div key={column.status} className="rounded-2xl bg-muted/40 p-2 ring-1 ring-border/65">
                   <div className="px-2 py-2">
                     <div className="flex items-center gap-2">
                       <span className={`size-2 rounded-full ${column.dot}`} />
@@ -177,7 +212,7 @@ export default function TrackerPage() {
                     {byStatus[column.status].map((application) => (
                       <article
                         key={application.id}
-                        className="rounded-xl border border-border/70 bg-white p-3 shadow-[0_1px_2px_rgba(20,20,35,0.04)]"
+                        className="rounded-xl border border-border/70 bg-card p-3 shadow-[0_1px_2px_rgba(20,20,35,0.04)]"
                       >
                         <div className="flex items-start gap-2">
                           <div className="min-w-0 flex-1">
@@ -195,37 +230,62 @@ export default function TrackerPage() {
                               </p>
                             )}
                           </div>
-                          <MoreHorizontal className="size-4 shrink-0 text-muted-foreground/60" />
+                          <button
+                            type="button"
+                            onClick={() => toggleNoteEditor(application)}
+                            aria-label={`Notes for ${application.title}`}
+                            aria-expanded={editingNoteId === application.id}
+                            className="grid size-7 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                          >
+                            <MoreHorizontal className="size-4" />
+                          </button>
                         </div>
-                        <div className="mt-3 flex items-center gap-1.5">
-                          {application.job_url && (
-                            <button
-                              type="button"
-                              onClick={() => openApplicationLink(application)}
-                              aria-label={`Open ${application.title}`}
-                              className="grid size-7 shrink-0 place-items-center rounded-lg border border-border text-muted-foreground transition-colors hover:text-foreground"
-                            >
-                              <ExternalLink className="size-3.5" />
-                            </button>
-                          )}
-                          {application.job_id && (
-                            <ApplicationKit
-                              iconOnly
-                              token={token}
-                              target={{
-                                jobId: application.job_id,
-                                title: application.title,
-                                company: application.company,
-                              }}
+                        {editingNoteId === application.id ? (
+                          <div className="mt-2.5 space-y-2">
+                            <textarea
+                              aria-label={`Edit notes for ${application.title}`}
+                              rows={3}
+                              value={noteDraft}
+                              onChange={(event) => setNoteDraft(event.target.value)}
+                              placeholder="Add interview notes, referral contacts, or next steps…"
+                              className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-ring"
                             />
-                          )}
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingNoteId(null);
+                                  setNoteDraft("");
+                                }}
+                                className="rounded-md px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingNoteId === application.id}
+                                onClick={() => saveNote(application.id)}
+                                className="rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+                              >
+                                {savingNoteId === application.id ? "Saving…" : "Save"}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          application.notes && (
+                            <p className="mt-2 line-clamp-2 rounded-lg bg-muted/50 px-2.5 py-1.5 text-xs text-muted-foreground">
+                              {application.notes}
+                            </p>
+                          )
+                        )}
+                        <div className="mt-3 space-y-2">
                           <select
                             aria-label={`Status for ${application.title}`}
                             value={application.status}
                             onChange={(event) =>
                               updateStatus(application.id, event.target.value as ApplicationStatus)
                             }
-                            className="min-w-0 flex-1 rounded-lg border border-border bg-muted/45 px-2 py-1.5 text-[11px] font-medium outline-none focus:border-ring"
+                            className="w-full whitespace-nowrap rounded-lg border border-border bg-muted/45 px-2.5 py-1.5 text-[11px] font-medium text-foreground outline-none focus:border-ring"
                           >
                             {[...columns.map((item) => item.status), ...secondaryStatuses].map((status) => (
                               <option key={status} value={status}>
@@ -233,14 +293,37 @@ export default function TrackerPage() {
                               </option>
                             ))}
                           </select>
-                          <button
-                            type="button"
-                            aria-label={`Remove ${application.title}`}
-                            onClick={() => deleteApplication(application.id)}
-                            className="grid size-7 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-destructive/8 hover:text-destructive"
-                          >
-                            <Trash2 className="size-3.5" />
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            {application.job_url && (
+                              <button
+                                type="button"
+                                onClick={() => openApplicationLink(application)}
+                                aria-label={`Open ${application.title}`}
+                                className="grid size-7 shrink-0 place-items-center rounded-lg border border-border text-muted-foreground transition-colors hover:text-foreground"
+                              >
+                                <ExternalLink className="size-3.5" />
+                              </button>
+                            )}
+                            {application.job_id && (
+                              <ApplicationKit
+                                iconOnly
+                                token={token}
+                                target={{
+                                  jobId: application.job_id,
+                                  title: application.title,
+                                  company: application.company,
+                                }}
+                              />
+                            )}
+                            <button
+                              type="button"
+                              aria-label={`Remove ${application.title}`}
+                              onClick={() => deleteApplication(application.id)}
+                              className="ml-auto grid size-7 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-destructive/8 hover:text-destructive"
+                            >
+                              <Trash2 className="size-3.5" />
+                            </button>
+                          </div>
                         </div>
                       </article>
                     ))}

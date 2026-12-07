@@ -100,7 +100,7 @@ def load_openrouter_key() -> str:
     global _session_openrouter_key
     if _session_openrouter_key:
         return _session_openrouter_key
-    key = _load_keyring_key()
+    key = (_load_keyring_key() or "").strip()
     if key:
         _session_openrouter_key = key
         settings.openrouter_api_key = key
@@ -162,7 +162,7 @@ async def ensure_desktop_user(db: AsyncSession) -> User:
 @router.get("/status", dependencies=[Depends(require_desktop_bootstrap)])
 async def desktop_status(db: AsyncSession = Depends(get_db)):
     user = await ensure_desktop_user(db)
-    provider_key = await load_openrouter_key_async()
+    provider_key = (await load_openrouter_key_async() or settings.openrouter_api_key or "").strip()
     profile = (
         await db.execute(select(Profile).where(Profile.user_id == user.id))
     ).scalar_one()

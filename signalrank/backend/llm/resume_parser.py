@@ -363,8 +363,14 @@ def _validate_extraction(data: dict, resume_text: str = "") -> ResumeParseResult
     }:
         seniority_band = "unknown"
 
-    skills = to_list(data.get("skills"))
-    recent_titles = to_list(data.get("recent_titles"))
+    skills = _dedupe(
+        [_clean_skill_token(s) for s in to_list(data.get("skills")) if _clean_skill_token(s)],
+        limit=60,
+    )
+    recent_titles = _dedupe(
+        [_clean_role_title(t) for t in to_list(data.get("recent_titles")) if _clean_role_title(t)],
+        limit=12,
+    )
     declared_years = to_int(data.get("declared_years_of_experience"))
     computed_years = _computed_years(experiences)
     provided_years = to_int(data.get("years_of_experience"))
@@ -687,6 +693,16 @@ def _heuristic_role_aliases(titles: list[str], skills: list[str]) -> list[str]:
     return _dedupe(aliases, limit=8)
 
 
+def _clean_role_title(title: str) -> str:
+    """Strip inline company/domain suffixes like '| Company (Domain)' from role titles."""
+    return re.sub(r"\s*\|\s*[^|]+$", "", title or "").strip()
+
+
+def _clean_skill_token(skill: str) -> str:
+    """Strip stray trailing punctuation (e.g. '.,', ':,', trailing '.') from skill tokens."""
+    return (skill or "").strip().strip(",:;").rstrip(".").strip()
+
+
 def _heuristic_parse(resume_text: str) -> ResumeParseResult:
     resume_text = normalize_resume_text(resume_text)
     experiences = _heuristic_experiences(resume_text)
@@ -707,10 +723,20 @@ def _heuristic_parse(resume_text: str) -> ResumeParseResult:
             s for s in common_skills
             if re.search(rf"(?<!\w){re.escape(s)}(?!\w)", resume_text, re.I)
         ][:30]
+    skills = _dedupe(
+        [_clean_skill_token(s) for s in skills if _clean_skill_token(s)],
+        limit=60,
+    )
     titles = (
-        _dedupe([e["title"] for e in experiences if e.get("title")], limit=6)
+        _dedupe(
+            [_clean_role_title(e["title"]) for e in experiences if e.get("title") and _clean_role_title(e["title"])],
+            limit=6,
+        )
         if experiences
-        else _heuristic_titles(resume_text)
+        else _dedupe(
+            [_clean_role_title(t) for t in _heuristic_titles(resume_text) if _clean_role_title(t)],
+            limit=6,
+        )
     )
     education, certifications = _heuristic_education_and_certifications(resume_text)
     role_aliases = _heuristic_role_aliases(titles, skills)

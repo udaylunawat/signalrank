@@ -84,18 +84,21 @@ export default function DashboardPage() {
     if (!token) return;
     let active = true;
     Promise.all([
-      api.jobs.list(token, { page: 1, limit: 10, sort: "match" }),
+      api.jobs.list(token, { page: 1, limit: 10, sort: "match" }).catch(() => null),
       api.runs.latest(token).catch(() => null),
       api.onboarding.status(token).catch(() => null),
     ])
       .then(([jobsResponse, latestRun, onboardingStatus]) => {
         if (!active) return;
-        setJobs(jobsResponse.jobs);
-        setJobsMeta(jobsResponse);
+        if (jobsResponse) {
+          setJobs(jobsResponse.jobs);
+          setJobsMeta(jobsResponse);
+        } else {
+          setError("We couldn’t load your latest matches.");
+        }
         setRun(latestRun);
         setOnboarding(onboardingStatus);
       })
-      .catch(() => active && setError("We couldn’t load your latest matches."))
       .finally(() => active && setLoading(false));
     return () => {
       active = false;
@@ -348,7 +351,13 @@ export default function DashboardPage() {
           </div>
           <p className="mt-2 flex items-center gap-1 text-xs text-muted-foreground">
             <Clock3 className="size-3" />
-            {jobsMeta?.completed_at ? `Completed ${new Date(jobsMeta.completed_at).toLocaleString()}` : "Ready when you are"}
+            {isRunActive
+              ? run?.stage
+                ? `Running: ${run.stage}…`
+                : "Scanning job boards…"
+              : jobsMeta?.completed_at
+                ? `Completed ${new Date(jobsMeta.completed_at).toLocaleString()}`
+                : "Ready when you are"}
           </p>
         </div>
       </section>
@@ -365,12 +374,23 @@ export default function DashboardPage() {
               const degraded = stat.status === "partial";
               const cached = stat.status === "cached" || stat.cached;
               const count = stat.jobs_persisted ?? stat.deduped_count ?? stat.normalized_count ?? stat.jobs_found ?? stat.raw_count;
+              const empty = !failed && !degraded && !cached && (count ?? 0) === 0;
               return (
                 <div key={`${sourceName(stat)}-${index}`} className="rounded-xl border border-border/70 bg-muted/30 px-3 py-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate text-xs font-semibold capitalize">{sourceName(stat)}</span>
-                    <span className={failed ? "text-[11px] font-medium text-destructive" : degraded || cached ? "text-[11px] font-medium text-amber-700" : "text-[11px] font-medium text-emerald-700"}>
-                      {failed ? "Failed" : degraded ? "Degraded" : cached ? "Cached" : "Healthy"}
+                    <span
+                      className={
+                        failed
+                          ? "text-[11px] font-medium text-destructive"
+                          : degraded || cached
+                            ? "text-[11px] font-medium text-amber-700 dark:text-amber-400"
+                            : empty
+                              ? "text-[11px] font-medium text-muted-foreground"
+                              : "text-[11px] font-medium text-emerald-700 dark:text-emerald-400"
+                      }
+                    >
+                      {failed ? "Failed" : degraded ? "Degraded" : cached ? "Cached" : empty ? "No matches" : "Healthy"}
                     </span>
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">
@@ -397,7 +417,7 @@ export default function DashboardPage() {
 
         <div className="space-y-3">
           {loading && Array.from({ length: 3 }).map((_, index) => (
-            <div key={index} className="h-40 animate-pulse rounded-2xl border border-border/70 bg-white/60" />
+            <div key={index} className="h-40 animate-pulse rounded-2xl border border-border/70 bg-white/60 dark:bg-card/60" />
           ))}
           {!loading && jobs.slice(0, 5).map((job) => (
             <JobCard key={job.id} job={job} compact token={token} />

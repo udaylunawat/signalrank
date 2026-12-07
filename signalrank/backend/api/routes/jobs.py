@@ -1,5 +1,6 @@
 import csv
 import json
+import math
 from io import StringIO
 from typing import Any, Literal
 from uuid import UUID
@@ -15,6 +16,18 @@ from api.deps import get_current_user
 from api.models import JobFeedback, JobRaw, JobResult, Run, User
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_json_value(v) for v in value)
+    return value
 
 CSV_COLUMNS = (
     "run_id",
@@ -175,7 +188,10 @@ async def list_jobs(
     if sort == "newest":
         ordering = (JobRaw.date_posted.desc().nullslast(), JobResult.final_score.desc())
     elif sort == "company":
-        ordering = (JobRaw.company.asc().nullslast(), JobResult.final_score.desc())
+        ordering = (
+            func.nullif(func.trim(JobRaw.company), "").asc().nullslast(),
+            JobResult.final_score.desc(),
+        )
     else:
         ordering = (JobResult.final_score.desc(), JobRaw.date_posted.desc().nullslast())
 
@@ -285,7 +301,7 @@ async def list_jobs(
         for result, job, fb_value, fb_reason, _ in rows
     ]
 
-    return {
+    return _sanitize_json_value({
         "jobs": jobs,
         "total": total,
         "page": page,
@@ -294,7 +310,7 @@ async def list_jobs(
         "completed_at": str(run.finished_at) if run.finished_at else None,
         "strong_count": strong_count,
         "source_counts": source_counts,
-    }
+    })
 
 
 @router.get("/export.csv")
@@ -336,19 +352,21 @@ async def export_jobs_csv(
                     job.job_url,
                     job.date_posted.isoformat() if job.date_posted else "",
                     job.description,
-                    result.final_score,
-                    result.semantic_score,
-                    result.skills_score,
-                    result.company_score,
-                    result.seniority_score,
-                    result.location_score,
-                    result.recency_score,
+                    _sanitize_json_value(result.final_score),
+                    _sanitize_json_value(result.semantic_score),
+                    _sanitize_json_value(result.skills_score),
+                    _sanitize_json_value(result.company_score),
+                    _sanitize_json_value(result.seniority_score),
+                    _sanitize_json_value(result.location_score),
+                    _sanitize_json_value(result.recency_score),
                     result.company_tier,
-                    result.company_reputation_confidence,
+                    _sanitize_json_value(result.company_reputation_confidence),
                     result.company_reputation_rationale,
                     (
                         json.dumps(
-                            result.explanation, ensure_ascii=False, sort_keys=True
+                            _sanitize_json_value(result.explanation),
+                            ensure_ascii=False,
+                            sort_keys=True,
                         )
                         if result.explanation
                         else ""
@@ -405,12 +423,15 @@ async def get_job(
     feedback_payload = (
         {"value": feedback.value, "reason": feedback.reason} if feedback else None
     )
-    return _job_payload(
-        job_result,
-        job,
-        feedback_payload,
-        include_description=True,
-    ) | {
-        "run_id": run.id,
-        "completed_at": str(run.finished_at) if run.finished_at else None,
-    }
+    return _sanitize_json_value(
+        _job_payload(
+            job_result,
+            job,
+            feedback_payload,
+            include_description=True,
+        )
+        | {
+            "run_id": run.id,
+            "completed_at": str(run.finished_at) if run.finished_at else None,
+        }
+    )

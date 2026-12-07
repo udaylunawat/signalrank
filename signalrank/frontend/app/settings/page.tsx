@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSession } from "next-auth/react";
-import { Check, LoaderCircle, Save, Settings2 } from "lucide-react";
+import { Check, LoaderCircle, Plus, Save, Settings2, Upload, X } from "lucide-react";
 import AppShell from "@/components/app-shell";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -31,7 +31,8 @@ export default function SettingsPage() {
   const { data: session } = useSession();
   const token = (session as { accessToken?: string })?.accessToken ?? "";
   const [config, setConfig] = useState<ProfileConfig>({});
-  const [roles, setRoles] = useState("");
+  const [roles, setRoles] = useState<string[]>([]);
+  const [roleInput, setRoleInput] = useState("");
   const [locations, setLocations] = useState("");
   const [preferredCompanies, setPreferredCompanies] = useState("");
   const [excludedCompanies, setExcludedCompanies] = useState("");
@@ -41,6 +42,9 @@ export default function SettingsPage() {
     "all" | "top_reputed" | "selected_tiers"
   >("all");
   const [hasResume, setHasResume] = useState(false);
+  const [uploadingResume, setUploadingResume] = useState(false);
+  const [resumeUpdated, setResumeUpdated] = useState(false);
+  const resumeInputRef = useRef<HTMLInputElement>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -55,7 +59,7 @@ export default function SettingsPage() {
         const profile = response.profile;
         const nextConfig = profile?.config_overrides ?? {};
         setConfig(nextConfig);
-        setRoles(asText(nextConfig.profile_intent?.roles));
+        setRoles(nextConfig.profile_intent?.roles ?? []);
         setLocations(asText(nextConfig.location_scoring?.preferred_locations ?? nextConfig.scraping?.locations));
         setPreferredCompanies(asText(nextConfig.company_preferences?.preferred_companies));
         const titleExclusions = nextConfig.title_blocklist ?? [];
@@ -76,6 +80,42 @@ export default function SettingsPage() {
     };
   }, [token]);
 
+  function addRoleChip(raw: string) {
+    const candidates = raw
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (candidates.length === 0) return;
+    setRoles((current) => {
+      const existing = new Set(current.map((item) => item.toLowerCase()));
+      const additions = candidates.filter((item) => !existing.has(item.toLowerCase()));
+      return additions.length > 0 ? [...current, ...additions] : current;
+    });
+    setRoleInput("");
+  }
+
+  function removeRoleChip(roleToRemove: string) {
+    setRoles((current) => current.filter((role) => role !== roleToRemove));
+  }
+
+  async function handleResumeUpload(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !token) return;
+    setUploadingResume(true);
+    setResumeUpdated(false);
+    setError("");
+    try {
+      await api.onboarding.uploadResume(token, file);
+      setHasResume(true);
+      setResumeUpdated(true);
+    } catch {
+      setError("We couldn’t upload that resume. Please try a PDF, DOCX, or TXT file.");
+    } finally {
+      setUploadingResume(false);
+    }
+  }
+
   function toggleTier(tier: string) {
     setCompanyFilterMode("selected_tiers");
     setCompanyTiers((current) => {
@@ -92,7 +132,16 @@ export default function SettingsPage() {
     setSaved(false);
     setError("");
     const preferredLocations = asList(locations);
-    const targetRoles = asList(roles);
+    const pendingRoles = asList(roleInput);
+    const existingRoles = new Set(roles.map((item) => item.toLowerCase()));
+    const targetRoles = [
+      ...roles,
+      ...pendingRoles.filter((item) => !existingRoles.has(item.toLowerCase())),
+    ];
+    if (pendingRoles.length > 0) {
+      setRoles(targetRoles);
+      setRoleInput("");
+    }
     const excludedCompanyValues = asList(excludedCompanies);
     const excludedTitleValues = asList(excludedTitles);
     const profileIntent = {
@@ -158,35 +207,101 @@ export default function SettingsPage() {
       {loading ? (
         <div className="mt-8 space-y-3" role="status" aria-label="Loading preferences">
           {Array.from({ length: 3 }).map((_, index) => (
-            <div key={index} className="h-36 animate-pulse rounded-2xl border border-border/70 bg-white/60" />
+            <div key={index} className="h-36 animate-pulse rounded-2xl border border-border/70 bg-card/60" />
           ))}
         </div>
       ) : (
         <form onSubmit={savePreferences} className="mt-8 space-y-5">
           <DesktopProviderSettings token={token} />
           <section className="surface-panel p-5 sm:p-6">
-            <div className="flex items-start justify-between gap-4">
+            <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
                 <h2 className="font-semibold tracking-[-0.02em]">Roles and search intent</h2>
                 <p className="mt-1 text-sm text-muted-foreground">Include adjacent titles you would seriously consider.</p>
               </div>
-              <span className={cn(
-                "rounded-full px-2.5 py-1 text-[11px] font-medium",
-                hasResume ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800"
-              )}>
-                {hasResume ? "Resume on file" : "Resume missing"}
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={cn(
+                  "rounded-full px-2.5 py-1 text-[11px] font-medium",
+                  hasResume
+                    ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                    : "bg-amber-500/10 text-amber-800 dark:text-amber-400"
+                )}>
+                  {resumeUpdated ? "Resume updated" : hasResume ? "Resume on file" : "Resume missing"}
+                </span>
+                <input
+                  ref={resumeInputRef}
+                  type="file"
+                  accept=".pdf,.doc,.docx,.txt,.md"
+                  onChange={handleResumeUpload}
+                  className="hidden"
+                  aria-label="Upload replacement resume"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={uploadingResume || !token}
+                  onClick={() => resumeInputRef.current?.click()}
+                  className="h-7 rounded-full px-2.5 text-[11px]"
+                >
+                  {uploadingResume ? (
+                    <LoaderCircle className="size-3 animate-spin" data-icon="inline-start" />
+                  ) : (
+                    <Upload className="size-3" data-icon="inline-start" />
+                  )}
+                  {uploadingResume ? "Uploading…" : hasResume ? "Replace resume" : "Upload resume"}
+                </Button>
+              </div>
             </div>
             <div className="mt-5 max-w-2xl">
               <div className="space-y-2">
                 <Label htmlFor="roles">Target roles</Label>
-                <Input
-                  id="roles"
-                  value={roles}
-                  onChange={(event) => setRoles(event.target.value)}
-                  placeholder="QA Engineer, Product Designer, Financial Analyst"
-                  className="h-10 rounded-xl bg-white"
-                />
+                {roles.length > 0 && (
+                  <div className="flex flex-wrap gap-2" role="list" aria-label="Selected target roles">
+                    {roles.map((role) => (
+                      <span
+                        key={role}
+                        role="listitem"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/60 px-3 py-1 text-xs font-medium text-foreground"
+                      >
+                        <span>{role}</span>
+                        <button
+                          type="button"
+                          onClick={() => removeRoleChip(role)}
+                          aria-label={`Remove ${role}`}
+                          className="grid size-4 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                        >
+                          <X className="size-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="flex gap-2">
+                  <Input
+                    id="roles"
+                    value={roleInput}
+                    onChange={(event) => setRoleInput(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === ",") {
+                        event.preventDefault();
+                        addRoleChip(roleInput);
+                      }
+                    }}
+                    placeholder="Add a role and press Enter (e.g. QA Engineer)"
+                    className="h-10 rounded-xl bg-background"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => addRoleChip(roleInput)}
+                    disabled={!roleInput.trim()}
+                    className="h-10 shrink-0 rounded-xl px-3"
+                  >
+                    <Plus className="size-4" data-icon="inline-start" />
+                    Add
+                  </Button>
+                </div>
               </div>
             </div>
           </section>
@@ -202,7 +317,7 @@ export default function SettingsPage() {
                   value={locations}
                   onChange={(event) => setLocations(event.target.value)}
                   placeholder="Bengaluru, Remote, India"
-                  className="h-10 rounded-xl bg-white"
+                  className="h-10 rounded-xl bg-background"
                 />
               </div>
             </div>
@@ -228,7 +343,7 @@ export default function SettingsPage() {
                     "rounded-xl border px-3 py-2 text-sm font-medium transition-colors",
                     companyFilterMode === mode
                       ? "border-primary/25 bg-primary/8 text-primary"
-                      : "border-border bg-white text-muted-foreground hover:border-primary/20 hover:text-foreground",
+                      : "border-border bg-background text-muted-foreground hover:border-primary/20 hover:text-foreground",
                   )}
                 >
                   {label}
@@ -251,7 +366,7 @@ export default function SettingsPage() {
                         "rounded-xl border px-3 py-2 text-sm font-medium transition-colors",
                         selected
                           ? "border-primary/25 bg-primary/8 text-primary"
-                          : "border-border bg-white text-muted-foreground hover:border-primary/20 hover:text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:border-primary/20 hover:text-foreground"
                       )}
                     >
                       {selected && <Check className="mr-1 inline size-3.5" />}
@@ -269,7 +384,7 @@ export default function SettingsPage() {
                   value={preferredCompanies}
                   onChange={(event) => setPreferredCompanies(event.target.value)}
                   placeholder="OpenAI, Anthropic, Google"
-                  className="h-10 rounded-xl bg-white"
+                  className="h-10 rounded-xl bg-background"
                 />
               </div>
               <div className="space-y-2">
@@ -279,7 +394,7 @@ export default function SettingsPage() {
                   value={excludedCompanies}
                   onChange={(event) => setExcludedCompanies(event.target.value)}
                   placeholder="Deloitte, staffing agency"
-                  className="h-10 rounded-xl bg-white"
+                  className="h-10 rounded-xl bg-background"
                 />
               </div>
               <div className="space-y-2">
@@ -289,7 +404,7 @@ export default function SettingsPage() {
                   value={excludedTitles}
                   onChange={(event) => setExcludedTitles(event.target.value)}
                   placeholder="Titles or work you do not want"
-                  className="h-10 rounded-xl bg-white"
+                  className="h-10 rounded-xl bg-background"
                 />
               </div>
             </div>

@@ -165,7 +165,7 @@ function JobsPageContent() {
       .catch((err) => {
         if (!active || controller.signal.aborted) return;
         if (err instanceof DOMException && err.name === "AbortError") return;
-        setError("We couldn’t load these matches. Check your connection and try again.");
+        setError("We couldn’t load these matches from the server. Please try again.");
       })
       .finally(() => {
         if (active && !controller.signal.aborted) setLoading(false);
@@ -211,7 +211,7 @@ function JobsPageContent() {
       .catch((err) => {
         if (!active || controller.signal.aborted) return;
         if (err instanceof DOMException && err.name === "AbortError") return;
-        setError("We couldn’t load these matches. Check your connection and try again.");
+        setError("We couldn’t load these matches from the server. Please try again.");
       })
       .finally(() => {
         if (active && !controller.signal.aborted) setLoading(false);
@@ -283,9 +283,15 @@ function JobsPageContent() {
     setFeedbackId(job.id);
     setError("");
     try {
-      const feedback = await api.jobs.feedback(token, job.id, value, reason);
+      const isUntoggle = job.feedback?.value === value;
+      if (isUntoggle) {
+        await api.jobs.clearFeedback(token, job.id);
+      }
+      const nextFeedback = isUntoggle
+        ? null
+        : await api.jobs.feedback(token, job.id, value, reason);
       const applyFeedback = (items: Job[]) =>
-        items.map((item) => (item.id === job.id ? { ...item, feedback } : item));
+        items.map((item) => (item.id === job.id ? { ...item, feedback: nextFeedback } : item));
       setJobs(applyFeedback);
       setAllJobsRun((current) => {
         if (!current) return current;
@@ -294,9 +300,18 @@ function JobsPageContent() {
         if (updated.run_id) jobsRunCache.set(`${token}:${updated.run_id}`, updated);
         return updated;
       });
-      if (value === "not_relevant") {
+      if (!isUntoggle && value === "not_relevant") {
         setHiddenJobIds((current) => new Set(current).add(job.id));
         setHiddenJob(job);
+      } else if (isUntoggle && value === "not_relevant") {
+        setHiddenJobIds((current) => {
+          const next = new Set(current);
+          next.delete(job.id);
+          return next;
+        });
+        if (hiddenJob?.id === job.id) {
+          setHiddenJob(null);
+        }
       }
     } catch {
       setError("We couldn’t save that match feedback.");
@@ -380,8 +395,10 @@ function JobsPageContent() {
         return (b.final_score ?? 0) - (a.final_score ?? 0);
       }
       if (sort === "company") {
-        const ca = (a.company ?? "").toLowerCase();
-        const cb = (b.company ?? "").toLowerCase();
+        const ca = (a.company ?? "").trim().toLowerCase();
+        const cb = (b.company ?? "").trim().toLowerCase();
+        if (!ca && cb) return 1;
+        if (ca && !cb) return -1;
         if (ca !== cb) return ca.localeCompare(cb);
         return (b.final_score ?? 0) - (a.final_score ?? 0);
       }
@@ -428,7 +445,7 @@ function JobsPageContent() {
                 aria-pressed={density === value}
                 onClick={() => updateParams({ density: value === "comfortable" ? undefined : value }, false)}
                 className={density === value
-                  ? "min-h-9 rounded-lg bg-white px-3 text-xs font-medium text-foreground shadow-sm"
+                  ? "min-h-9 rounded-lg bg-white px-3 text-xs font-medium text-foreground shadow-sm dark:bg-card"
                   : "min-h-9 rounded-lg px-3 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"}
               >
                 {label}
@@ -457,7 +474,7 @@ function JobsPageContent() {
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="Search every role, company, or location"
-              className="h-10 rounded-xl border-transparent bg-muted/70 pl-9 shadow-none focus-visible:bg-white"
+              className="h-10 rounded-xl border-transparent bg-muted/70 pl-9 shadow-none focus-visible:bg-white dark:focus-visible:bg-card"
             />
           </label>
 
@@ -474,7 +491,7 @@ function JobsPageContent() {
                   onClick={() => updateParams({ min_score: scoreFromFilter(value) })}
                   aria-pressed={scoreFilter === value}
                   className={scoreFilter === value
-                    ? "min-h-10 rounded-lg bg-white px-3 text-xs font-medium text-foreground shadow-sm"
+                    ? "min-h-10 rounded-lg bg-white px-3 text-xs font-medium text-foreground shadow-sm dark:bg-card"
                     : "min-h-10 rounded-lg px-3 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"}
                 >
                   {label}
@@ -482,12 +499,12 @@ function JobsPageContent() {
               ))}
             </div>
             {sourceOptions.length > 1 && (
-              <label className="flex min-h-10 items-center gap-2 rounded-xl border border-border/80 bg-white px-3 py-2 text-xs font-medium text-muted-foreground">
+              <label className="flex h-10 items-center gap-2 rounded-xl border border-border/80 bg-white px-3 text-xs font-medium text-muted-foreground dark:bg-card">
                 <span className="sr-only">Source</span>
                 <select
                   value={source}
                   onChange={(event) => updateParams({ source: event.target.value })}
-                  className="max-w-32 bg-transparent text-foreground outline-none"
+                  className="h-full max-w-32 bg-transparent py-0 leading-none text-foreground outline-none"
                 >
                   <option value="">All sources</option>
                   {sourceOptions.map(([name, count]) => (
@@ -496,13 +513,13 @@ function JobsPageContent() {
                 </select>
               </label>
             )}
-            <label className="flex min-h-10 items-center gap-2 rounded-xl border border-border/80 bg-white px-3 py-2 text-xs font-medium text-muted-foreground">
-              <SlidersHorizontal className="size-3.5" />
-              <span className="sr-only sm:not-sr-only">Sort</span>
+            <label className="flex h-10 items-center gap-2 rounded-xl border border-border/80 bg-white px-3 text-xs font-medium text-muted-foreground dark:bg-card">
+              <SlidersHorizontal className="size-3.5 shrink-0" />
+              <span className="sr-only leading-none sm:not-sr-only">Sort</span>
               <select
                 value={sort}
                 onChange={(event) => updateParams({ sort: event.target.value === "match" ? undefined : event.target.value })}
-                className="bg-transparent text-foreground outline-none"
+                className="h-full bg-transparent py-0 leading-none text-foreground outline-none"
               >
                 <option value="match">Best match</option>
                 <option value="newest">Newest</option>
@@ -539,7 +556,7 @@ function JobsPageContent() {
 
       <section className="mt-5 space-y-3" aria-live="polite" aria-busy={loading}>
         {loading && Array.from({ length: 5 }).map((_, index) => (
-          <div key={index} className="h-48 animate-pulse rounded-2xl border border-border/70 bg-white/60" />
+          <div key={index} className="h-48 animate-pulse rounded-2xl border border-border/70 bg-white/60 dark:bg-card/60" />
         ))}
         {!loading && visibleJobs.map((job) => (
           <div

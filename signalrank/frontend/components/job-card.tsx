@@ -60,14 +60,118 @@ function formatDate(value: string | null) {
 }
 
 function scoreRows(job: Job) {
+  const semanticScore =
+    job.semantic_score != null
+      ? Math.round(job.semantic_score <= 1 ? job.semantic_score * 100 : job.semantic_score)
+      : null;
   return [
-    ["Role relevance", job.semantic_score],
+    ["Role relevance", semanticScore],
     ["Skills", job.skills_score],
     ["Company", job.company_score],
     ["Seniority", job.seniority_score],
     ["Location", job.location_score],
     ["Recency", job.recency_score],
   ].filter(([, score]) => score != null) as Array<[string, number]>;
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const tokens = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g);
+  return tokens.map((token, idx) => {
+    if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
+      return <strong key={idx} className="font-semibold text-foreground">{token.slice(2, -2)}</strong>;
+    }
+    if (token.startsWith("*") && token.endsWith("*") && token.length > 2) {
+      return <em key={idx}>{token.slice(1, -1)}</em>;
+    }
+    if (token.startsWith("`") && token.endsWith("`") && token.length > 2) {
+      return <code key={idx} className="rounded bg-muted px-1 py-0.5 text-xs font-mono text-foreground">{token.slice(1, -1)}</code>;
+    }
+    return token;
+  });
+}
+
+function MarkdownDescription({ text }: { text: string }) {
+  const lines = text.split(/\r?\n/);
+  const blocks: React.ReactNode[] = [];
+  let listItems: { ordered: boolean; items: string[] } | null = null;
+  let paragraphLines: string[] = [];
+
+  const flushParagraph = () => {
+    if (paragraphLines.length > 0) {
+      blocks.push(
+        <p key={`p-${blocks.length}`} className="leading-6">
+          {renderInlineMarkdown(paragraphLines.join(" "))}
+        </p>
+      );
+      paragraphLines = [];
+    }
+  };
+
+  const flushList = () => {
+    if (listItems) {
+      const Tag = listItems.ordered ? "ol" : "ul";
+      blocks.push(
+        <Tag
+          key={`list-${blocks.length}`}
+          className={listItems.ordered ? "list-decimal space-y-1 pl-5" : "list-disc space-y-1 pl-5"}
+        >
+          {listItems.items.map((item, idx) => (
+            <li key={idx} className="leading-6">
+              {renderInlineMarkdown(item)}
+            </li>
+          ))}
+        </Tag>
+      );
+      listItems = null;
+    }
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+
+    const headingMatch = line.match(/^#{1,4}\s+(.+)$/);
+    if (headingMatch) {
+      flushParagraph();
+      flushList();
+      blocks.push(
+        <h6 key={`h-${blocks.length}`} className="pt-1 text-sm font-semibold text-foreground">
+          {renderInlineMarkdown(headingMatch[1])}
+        </h6>
+      );
+      continue;
+    }
+
+    const bulletMatch = line.match(/^(?:[-*•])\s+(.+)$/);
+    if (bulletMatch) {
+      flushParagraph();
+      if (listItems && listItems.ordered) flushList();
+      if (!listItems) listItems = { ordered: false, items: [] };
+      listItems.items.push(bulletMatch[1]);
+      continue;
+    }
+
+    const orderedMatch = line.match(/^\d+\.\s+(.+)$/);
+    if (orderedMatch) {
+      flushParagraph();
+      if (listItems && !listItems.ordered) flushList();
+      if (!listItems) listItems = { ordered: true, items: [] };
+      listItems.items.push(orderedMatch[1]);
+      continue;
+    }
+
+    flushList();
+    paragraphLines.push(line);
+  }
+
+  flushParagraph();
+  flushList();
+
+  return <div className="mt-2 max-h-72 space-y-2.5 overflow-y-auto text-sm text-muted-foreground">{blocks}</div>;
 }
 
 function JobCard({
@@ -131,7 +235,7 @@ function JobCard({
 
   return (
     <article className={cn(
-      "group rounded-2xl border border-border/75 bg-white/90 shadow-[0_1px_2px_rgba(20,20,35,0.03)] transition-all hover:-translate-y-0.5 hover:border-primary/25 hover:shadow-[0_16px_38px_rgba(58,48,120,0.09)]",
+      "group rounded-2xl border border-border/75 bg-white/90 shadow-[0_1px_2px_rgba(20,20,35,0.03)] transition-all hover:-translate-y-0.5 hover:border-primary/25 hover:shadow-[0_16px_38px_rgba(58,48,120,0.09)] dark:bg-card/90",
       dense ? "p-3 sm:p-4" : "p-4 sm:p-5",
     )}>
       <div className="flex items-start gap-3 sm:gap-4">
@@ -245,8 +349,12 @@ function JobCard({
                   variant={feedback === "relevant" ? "default" : "outline"}
                   size="sm"
                   className="min-h-10 rounded-xl"
+                  aria-pressed={feedback === "relevant"}
                   disabled={feedbacking}
-                  onClick={() => onFeedback(job, "relevant")}
+                  onClick={() => {
+                    setShowFeedbackReasons(false);
+                    onFeedback(job, "relevant");
+                  }}
                 >
                   <ThumbsUp data-icon="inline-start" />
                   Good match
@@ -256,8 +364,16 @@ function JobCard({
                   variant={feedback === "not_relevant" ? "default" : "outline"}
                   size="sm"
                   className="min-h-10 rounded-xl"
+                  aria-pressed={feedback === "not_relevant"}
                   disabled={feedbacking}
-                  onClick={() => setShowFeedbackReasons((current) => !current)}
+                  onClick={() => {
+                    if (feedback === "not_relevant") {
+                      setShowFeedbackReasons(false);
+                      onFeedback(job, "not_relevant");
+                    } else {
+                      setShowFeedbackReasons((current) => !current);
+                    }
+                  }}
                 >
                   <ThumbsDown data-icon="inline-start" />
                   Not a fit
@@ -316,7 +432,7 @@ function JobCard({
 
                   <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                     {scoreRows(detailJob).map(([label, value]) => (
-                      <div key={label} className="rounded-lg border border-border/70 bg-white/75 px-3 py-2">
+                      <div key={label} className="rounded-lg border border-border/70 bg-white/75 px-3 py-2 dark:bg-card/75">
                         <p className="text-xs text-muted-foreground">{label}</p>
                         <p className="mt-0.5 text-sm font-semibold tabular-nums">{Math.round(value)}</p>
                       </div>
@@ -358,9 +474,9 @@ function JobCard({
 
                   <div>
                     <h5 className="text-sm font-medium">Role details</h5>
-                    <p className="mt-2 max-h-72 overflow-y-auto whitespace-pre-wrap text-sm leading-6 text-muted-foreground">
-                      {detailJob.description || "A job description was not available from this source."}
-                    </p>
+                    <MarkdownDescription
+                      text={detailJob.description || "A job description was not available from this source."}
+                    />
                   </div>
                 </div>
               ) : null}

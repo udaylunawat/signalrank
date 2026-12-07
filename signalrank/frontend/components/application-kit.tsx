@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Check,
   Copy,
@@ -132,7 +133,7 @@ export default function ApplicationKit({
         {!iconOnly && "Application kit"}
       </Button>
 
-      {open && (
+      {open && typeof document !== "undefined" && createPortal(
         <div
           className="fixed inset-0 z-[100] grid place-items-center bg-slate-950/35 p-4 backdrop-blur-sm"
           onMouseDown={(event) => {
@@ -275,7 +276,8 @@ export default function ApplicationKit({
               </div>
             )}
           </section>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );
