@@ -6,9 +6,11 @@ The active SignalRank application lives in [`signalrank/`](signalrank/). Histori
 
 ## Demo Walkthrough & SignalRank Autofill Chrome Extension
 
-[![Watch the SignalRank & AutoApply 2-minute walkthrough](docs/media/signalrank_explainer_preview.jpg)](docs/media/signalrank_explainer_video.mp4)
+[![Watch the SignalRank & AutoApply 2-minute walkthrough with voiceover](docs/media/signalrank_explainer_preview.gif)](https://cdn.jsdelivr.net/gh/udaylunawat/signalrank@feat/autoapply-2027/docs/media/signalrank_explainer_video.mp4)
 
-Watch the full walkthrough: [docs/media/signalrank_explainer_video.mp4](docs/media/signalrank_explainer_video.mp4) (`2m 20s`, 100% synthetic demo with voiceover, stick-figure guide, and live SignalRank UI covering resume upload, ranked matches, tracking, tailored one-page resumes, and one-click application autofill).
+**▶ [Watch full 2m 20s walkthrough with voiceover & music (HD MP4)](https://cdn.jsdelivr.net/gh/udaylunawat/signalrank@feat/autoapply-2027/docs/media/signalrank_explainer_video.mp4)** · [Download raw MP4](docs/media/signalrank_explainer_video.mp4?raw=true)
+
+100% synthetic demo with voiceover, stick-figure guide, and live SignalRank UI covering resume upload, ranked matches, tracking, tailored one-page resumes, and one-click application autofill.
 
 The SignalRank Autofill Copilot (`signalrank/extension/`) is a lightweight Chrome MV3 extension that pairs with either SignalRank Desktop or Web. It fills application fields from your verified facts and saved Q&A bank, attaches your pre-warmed one-page tailored resume, keeps personal/EEO fields and robot checks untouched, and syncs applied jobs back to your tracker without auto-submitting.
 
