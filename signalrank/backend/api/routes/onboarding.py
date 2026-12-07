@@ -15,7 +15,7 @@ from api.deps_llm import get_llm_client
 from api.models import Profile, User
 from llm.onboarding import generate_onboarding_questions
 from llm.openrouter import OpenRouterClient
-from llm.resume_parser import RESUME_PARSER_VERSION, parse_resume
+from llm.resume_parser import RESUME_PARSER_VERSION, normalize_resume_text, parse_resume
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,7 @@ def _extracted_payload(parsed) -> dict:
         "recent_titles": parsed.recent_titles,
         "industries": parsed.industries,
         "education": parsed.education,
+        "certifications": parsed.certifications,
         "skill_evidence": parsed.skill_evidence,
         "experiences": parsed.experiences,
         "declared_years_of_experience": parsed.declared_years_of_experience,
@@ -46,29 +47,52 @@ def _extracted_payload(parsed) -> dict:
 
 def _apply_parsed_profile(profile: Profile, parsed) -> None:
     profile.skills = parsed.skills
-    if parsed.years_of_experience is not None and profile.max_yoe is None:
-        profile.max_yoe = parsed.years_of_experience
+    resolved_yoe = next(
+        (
+            v
+            for v in (
+                parsed.years_of_experience,
+                parsed.declared_years_of_experience,
+                parsed.computed_years_of_experience,
+            )
+            if v is not None
+        ),
+        None,
+    )
+    if resolved_yoe is not None and profile.max_yoe is None:
+        profile.max_yoe = resolved_yoe
     profile.resume_parse_status = parsed.status
     profile.resume_parse_error = parsed.error
     profile.resume_parse_confidence = parsed.confidence
     profile.resume_parser_model = parsed.model
-    if parsed.skills or parsed.recent_titles or parsed.years_of_experience:
+    if parsed.skills or parsed.recent_titles or resolved_yoe is not None:
         parts = []
         if parsed.recent_titles:
             parts.append("Recent roles: " + ", ".join(parsed.recent_titles))
         if parsed.skills:
             parts.append("Skills: " + ", ".join(parsed.skills))
-        if parsed.years_of_experience:
-            parts.append(f"Experience: {parsed.years_of_experience} years")
+        if resolved_yoe is not None:
+            parts.append(f"Experience: {resolved_yoe} years")
         profile.distilled_text = "\n".join(parts)
 
 
 def _extract_text_from_pdf(content: bytes) -> str:
     try:
+        import pymupdf
+
+        with pymupdf.open(stream=content, filetype="pdf") as doc:
+            raw = "\n".join(page.get_text("text") or "" for page in doc)
+        if raw.strip():
+            return normalize_resume_text(raw)
+    except Exception as e:
+        logger.warning("PyMuPDF extraction failed, falling back to pypdf: %s", e)
+
+    try:
         import pypdf
 
         reader = pypdf.PdfReader(io.BytesIO(content))
-        return "\n".join(p.extract_text() or "" for p in reader.pages)
+        raw = "\n".join(p.extract_text() or "" for p in reader.pages)
+        return normalize_resume_text(raw)
     except Exception as e:
         logger.warning("PDF extraction failed: %s", e)
         return ""
@@ -79,7 +103,8 @@ def _extract_text_from_docx(content: bytes) -> str:
         import docx
 
         doc = docx.Document(io.BytesIO(content))
-        return "\n".join(p.text for p in doc.paragraphs)
+        raw = "\n".join(p.text for p in doc.paragraphs)
+        return normalize_resume_text(raw)
     except Exception as e:
         logger.warning("DOCX extraction failed: %s", e)
         return ""

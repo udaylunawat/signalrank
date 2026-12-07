@@ -213,3 +213,188 @@ def test_jobspy_timeout_is_reported_without_blocking_refresh(monkeypatch):
         ("linkedin", "error"),
     ]
     assert all("exceeded" in (report.error_summary or "") for report in reports)
+
+
+def test_jobspy_parallel_lanes_run_concurrently_with_politeness_delays(monkeypatch):
+    import threading
+
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    delays: list[float] = []
+
+    def fake_scrape_jobs(*, site_name, search_term, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.03)
+        with lock:
+            active -= 1
+        return pd.DataFrame(
+            [
+                {
+                    "site": site_name[0],
+                    "job_url": f"https://example.com/{site_name[0]}/{search_term}",
+                    "title": search_term,
+                }
+            ]
+        )
+
+    monkeypatch.setattr(ingest, "scrape_jobs", fake_scrape_jobs)
+    rows, reports = scrape_jobspy_jobs(
+        [
+            SearchRequest("AI Engineer", "India"),
+            SearchRequest("ML Engineer", "India"),
+        ],
+        sleep_fn=delays.append,
+    )
+    assert len(rows) == 4
+    assert len(reports) == 4
+    assert peak == 2
+    assert ingest.JOBSPY_INTER_QUERY_DELAY in delays
+    assert ingest.JOBSPY_LINKEDIN_INTER_QUERY_DELAY in delays
+
+
+async def test_refresh_job_catalog_query_cache_chunked_upserts_and_preembed(monkeypatch):
+    from api.database import Base
+    from api.models import JobRaw
+    from sqlalchemy import func, select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    free_calls = 0
+    jobspy_calls = 0
+    preembedded_batches: list[int] = []
+
+    async def fake_free_sources(queries, *, skip_keys=None):
+        nonlocal free_calls
+        free_calls += 1
+        rows = [
+            {
+                "job_url": f"https://example.com/free/{idx}",
+                "title": f"AI Engineer {idx}",
+                "company": "Acme",
+                "description": "Build ML systems",
+                "location": "Remote",
+                "site": "remotive",
+                "date_posted": None,
+            }
+            for idx in range(150)
+        ]
+        reports = [
+            ingest.SourceReport(
+                source="remotive",
+                query=None,
+                location="Remote",
+                status="success",
+                jobs_found=len(rows),
+                duration_ms=5,
+            )
+        ]
+        for query in queries[:3]:
+            reports.append(
+                ingest.SourceReport(
+                    source="himalayas",
+                    query=query,
+                    location="Remote",
+                    status="empty",
+                    jobs_found=0,
+                    duration_ms=1,
+                )
+            )
+            reports.append(
+                ingest.SourceReport(
+                    source="jobicy",
+                    query=query,
+                    location="Remote",
+                    status="empty",
+                    jobs_found=0,
+                    duration_ms=1,
+                )
+            )
+        return rows, reports
+
+    def fake_jobspy(plan, *, site_plans=None):
+        nonlocal jobspy_calls
+        jobspy_calls += 1
+        rows = [
+            {
+                "job_url": f"https://example.com/jobspy/{idx}",
+                "title": f"ML Engineer {idx}",
+                "company": "Beta",
+                "description": "Train models",
+                "location": "India",
+                "site": "indeed" if idx % 2 == 0 else "linkedin",
+                "date_posted": None,
+            }
+            for idx in range(100)
+        ]
+        reports = [
+            ingest.SourceReport(
+                source=site,
+                query=req.query,
+                location=req.location,
+                status="success",
+                jobs_found=50,
+                duration_ms=5,
+            )
+            for req in plan
+            for site in ("indeed", "linkedin")
+        ]
+        return rows, reports
+
+    async def fake_preembed(db, jobs, cfg=None):
+        preembedded_batches.append(len(jobs))
+        return len(jobs)
+
+    import batch.embedding_cache as emb_cache
+
+    monkeypatch.setattr(ingest, "_fetch_free_sources", fake_free_sources)
+    monkeypatch.setattr(ingest, "scrape_jobspy_jobs", fake_jobspy)
+    monkeypatch.setattr(emb_cache, "preembed_jobs", fake_preembed)
+
+    async with factory() as db:
+        first = await ingest.refresh_job_catalog(
+            db, roles=["AI Engineer"], location="India", pre_embed=True
+        )
+        assert first.jobs_persisted == 250
+        assert first.net_new_jobs == 250
+        assert first.all_cached is False
+        assert first.jobs_preembedded == 250
+        assert preembedded_batches == [250]
+
+        total_in_db = (await db.execute(select(func.count()).select_from(JobRaw))).scalar()
+        assert total_in_db == 250
+
+        # Second call within TTL hits source_query_cache completely
+        second = await ingest.refresh_job_catalog(
+            db, roles=["AI Engineer"], location="India", pre_embed=True
+        )
+        assert second.all_cached is True
+        assert second.net_new_jobs == 0
+        assert free_calls == 1
+        assert jobspy_calls == 1
+        assert all(report.status == "cached" for report in second.reports)
+
+        # force_refresh=True bypasses cache, but unchanged rows report 0 net_new_jobs
+        third = await ingest.refresh_job_catalog(
+            db,
+            roles=["AI Engineer"],
+            location="India",
+            force_refresh=True,
+            pre_embed=True,
+        )
+        assert third.all_cached is False
+        assert third.jobs_persisted == 250
+        assert third.net_new_jobs == 0
+        assert third.jobs_preembedded == 0
+        assert free_calls == 2
+        assert jobspy_calls == 2
+        assert preembedded_batches == [250]
+
+    await engine.dispose()

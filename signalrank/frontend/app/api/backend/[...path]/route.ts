@@ -64,9 +64,16 @@ async function proxy(
     });
     const headers = new Headers(upstream.headers);
     for (const header of HOP_BY_HOP_HEADERS) headers.delete(header);
+    const contentType = upstream.headers.get("content-type") ?? "";
+    const isEventStream = contentType.includes("text/event-stream");
+    if (isEventStream) {
+      headers.set("Cache-Control", "no-cache, no-transform");
+    }
     const responseBody = [204, 304].includes(upstream.status)
       ? undefined
-      : await upstream.arrayBuffer();
+      : isEventStream
+        ? upstream.body
+        : await upstream.arrayBuffer();
     return new Response(responseBody, {
       status: upstream.status,
       statusText: upstream.statusText,

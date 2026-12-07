@@ -1,5 +1,9 @@
+import json
 from datetime import datetime
+from typing import Any
 
+import numpy as np
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     Boolean,
     DateTime,
@@ -7,8 +11,10 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
+    TypeDecorator,
     UniqueConstraint,
     text,
 )
@@ -17,6 +23,50 @@ from sqlalchemy.sql import func
 
 from api.database import Base
 from api.db_types import GUID, JSONField, VectorField, gen_uuid
+
+
+class CompactVectorField(TypeDecorator):
+    """Stores embedding vectors as float16 BLOBs on SQLite and native pgvector on PostgreSQL."""
+
+    impl = LargeBinary
+    cache_ok = True
+
+    def __init__(self, dimensions: int = 384, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.dimensions = dimensions
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(Vector(self.dimensions))
+        return dialect.type_descriptor(LargeBinary())
+
+    def process_bind_param(self, value: Any, dialect):
+        if value is None:
+            return None
+        if dialect.name == "postgresql":
+            if isinstance(value, (bytes, bytearray, memoryview)):
+                return np.frombuffer(value, dtype="<f2").astype(np.float32).tolist()
+            if hasattr(value, "tolist"):
+                return value.tolist()
+            return [float(item) for item in value]
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return bytes(value)
+        return np.asarray(value, dtype="<f2").tobytes()
+
+    def process_result_value(self, value: Any, dialect):
+        if value is None:
+            return None
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return np.frombuffer(value, dtype="<f2").astype(np.float32).tolist()
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except json.JSONDecodeError:
+                return None
+            return [float(item) for item in parsed]
+        if hasattr(value, "tolist"):
+            return [float(item) for item in value.tolist()]
+        return [float(item) for item in value]
 
 
 class User(Base):
@@ -157,6 +207,12 @@ class Run(Base):
     )
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     job_count: Mapped[int | None] = mapped_column(Integer)
+    strong_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_counts_json: Mapped[dict | None] = mapped_column(JSONField(), nullable=True)
+    force_refresh: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false"
+    )
+    phase: Mapped[str | None] = mapped_column(String(32), nullable=True)
     lease_owner: Mapped[str | None] = mapped_column(String(100))
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -328,13 +384,36 @@ class Embedding(Base):
     id: Mapped[str] = mapped_column(GUID(), primary_key=True, default=gen_uuid)
     text_fp: Mapped[str] = mapped_column(String(64), nullable=False)
     cfg_fp: Mapped[str] = mapped_column(String(32), nullable=False)
-    vector: Mapped[list[float]] = mapped_column(VectorField(384), nullable=False)
+    vector: Mapped[list[float]] = mapped_column(CompactVectorField(384), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
 
     __table_args__ = (
         UniqueConstraint("text_fp", "cfg_fp", name="uq_embedding_text_cfg"),
+    )
+
+
+class SourceQueryCache(Base):
+    """Query-level freshness cache for (source, query, location) scrape windows."""
+
+    __tablename__ = "source_query_cache"
+
+    source: Mapped[str] = mapped_column(String(100), primary_key=True)
+    query_norm: Mapped[str] = mapped_column(String(500), primary_key=True)
+    location_norm: Mapped[str] = mapped_column(String(255), primary_key=True)
+    last_fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        String(50), nullable=False, default="success", server_default="success"
+    )
+    jobs_found: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+
+    __table_args__ = (
+        Index("ix_source_query_cache_last_fetched_at", "last_fetched_at"),
     )
 
 

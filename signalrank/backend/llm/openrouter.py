@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import random
@@ -18,6 +19,7 @@ BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
 KEY_URL = "https://openrouter.ai/api/v1/key"
 MODELS_URL = "https://openrouter.ai/api/v1/models"
 MAX_REQUEST_ATTEMPTS = 3
+PREFLIGHT_CACHE_TTL_SECONDS = 600.0
 
 
 def _extract_json(raw: str) -> dict | None:
@@ -97,6 +99,13 @@ class OpenRouterClient:
         self.last_model: str | None = None
         self.last_metadata: CallMetadata | None = None
         self.last_error: LLMError | None = None
+        self._preflight_cache: dict[str, tuple[float, PreflightStatus]] = {}
+
+    def _api_key_hash(self) -> str:
+        return hashlib.sha256(self.api_key.strip().encode("utf-8")).hexdigest()
+
+    def clear_preflight_cache(self) -> None:
+        self._preflight_cache.clear()
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -127,7 +136,7 @@ class OpenRouterClient:
         supported = model.get("supported_parameters") or []
         return "structured_outputs" in supported or "response_format" in supported
 
-    async def preflight(self) -> PreflightStatus:
+    async def preflight(self, *, use_cache: bool = True) -> PreflightStatus:
         if not self.api_key.strip():
             self._set_error("missing_key", "OpenRouter API key is not configured")
             return PreflightStatus(
@@ -136,11 +145,40 @@ class OpenRouterClient:
                 details="OpenRouter API key is not configured",
             )
 
-        try:
-            key_response = await self._http.get(KEY_URL, headers=self._headers())
-            key_response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            status_code = exc.response.status_code
+        key_hash = self._api_key_hash()
+        if use_cache:
+            cached = self._preflight_cache.get(key_hash)
+            if cached is not None:
+                expires_at, cached_status = cached
+                if time.monotonic() < expires_at:
+                    self.last_error = None
+                    return cached_status
+                self._preflight_cache.pop(key_hash, None)
+
+        headers = self._headers()
+
+        async def _fetch_key() -> httpx.Response:
+            response = await self._http.get(KEY_URL, headers=headers)
+            response.raise_for_status()
+            return response
+
+        async def _fetch_models() -> httpx.Response:
+            response = await self._http.get(
+                MODELS_URL,
+                headers=headers,
+                params={"output_modalities": "text"},
+            )
+            response.raise_for_status()
+            return response
+
+        key_result, models_result = await asyncio.gather(
+            _fetch_key(),
+            _fetch_models(),
+            return_exceptions=True,
+        )
+
+        if isinstance(key_result, httpx.HTTPStatusError):
+            status_code = key_result.response.status_code
             if status_code in (401, 403):
                 self._set_error(
                     "auth_failed",
@@ -163,8 +201,8 @@ class OpenRouterClient:
                 authenticated=False,
                 details=f"OpenRouter key check returned HTTP {status_code}",
             )
-        except (httpx.HTTPError, ValueError) as exc:
-            self._set_error("preflight_failed", str(exc), retryable=True)
+        if isinstance(key_result, BaseException):
+            self._set_error("preflight_failed", str(key_result), retryable=True)
             return PreflightStatus(
                 status="unavailable",
                 authenticated=False,
@@ -172,7 +210,7 @@ class OpenRouterClient:
             )
 
         try:
-            key_data = key_response.json().get("data", {})
+            key_data = key_result.json().get("data", {})
         except (ValueError, AttributeError) as exc:
             self._set_error("preflight_failed", str(exc), retryable=True)
             return PreflightStatus(
@@ -191,15 +229,22 @@ class OpenRouterClient:
                 authenticated=True,
                 details="OpenRouter key check returned an invalid response",
             )
-        try:
-            models_response = await self._http.get(
-                MODELS_URL,
-                headers=self._headers(),
-                params={"output_modalities": "text"},
+
+        if isinstance(models_result, BaseException):
+            self._set_error(
+                "model_discovery_failed", str(models_result), retryable=True
             )
-            models_response.raise_for_status()
-            models = models_response.json().get("data", [])
-        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            return PreflightStatus(
+                status="model_discovery_failed",
+                authenticated=True,
+                is_free_tier=key_data.get("is_free_tier"),
+                limit_remaining=key_data.get("limit_remaining"),
+                details="Authenticated, but model discovery failed",
+            )
+
+        try:
+            models = models_result.json().get("data", [])
+        except (ValueError, AttributeError) as exc:
             self._set_error("model_discovery_failed", str(exc), retryable=True)
             return PreflightStatus(
                 status="model_discovery_failed",
@@ -218,7 +263,7 @@ class OpenRouterClient:
             and self._supports_structured_outputs(model)
         )
         self.last_error = None
-        return PreflightStatus(
+        status = PreflightStatus(
             status="ready" if compatible else "no_compatible_free_model",
             authenticated=True,
             is_free_tier=key_data.get("is_free_tier"),
@@ -228,6 +273,11 @@ class OpenRouterClient:
                 None if compatible else "No structured-output free model is available"
             ),
         )
+        self._preflight_cache[key_hash] = (
+            time.monotonic() + PREFLIGHT_CACHE_TTL_SECONDS,
+            status,
+        )
+        return status
 
     def _request_payload(
         self,

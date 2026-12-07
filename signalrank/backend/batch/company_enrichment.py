@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -34,26 +35,37 @@ def _expired(expires_at: datetime | None, now: datetime) -> bool:
 
 async def enrich_company_reputations(
     db: AsyncSession,
-    llm: OpenRouterClient,
+    llm: OpenRouterClient | None,
     *,
     ttl_days: int = 60,
     max_companies: int | None = None,
+    companies: Iterable[str] | None = None,
 ) -> EnrichmentResult:
-    company_count = func.count(JobRaw.id)
-    statement = (
-        select(JobRaw.company, company_count)
-        .where(JobRaw.active.is_(True), JobRaw.company.is_not(None))
-        .group_by(JobRaw.company)
-        .order_by(company_count.desc(), JobRaw.company)
-    )
-    if max_companies is not None:
-        statement = statement.limit(max(0, max_companies))
-    rows = await db.execute(statement)
     display_names: dict[str, str] = {}
-    for company, _ in rows:
-        canonical = canonicalize_company_name(str(company or ""))
-        if canonical:
-            display_names.setdefault(canonical, str(company).strip())
+    if companies is not None:
+        for company in companies:
+            canonical = canonicalize_company_name(str(company or ""))
+            if canonical:
+                display_names.setdefault(canonical, str(company).strip())
+                if max_companies is not None and len(display_names) >= max(
+                    0, max_companies
+                ):
+                    break
+    else:
+        company_count = func.count(JobRaw.id)
+        statement = (
+            select(JobRaw.company, company_count)
+            .where(JobRaw.active.is_(True), JobRaw.company.is_not(None))
+            .group_by(JobRaw.company)
+            .order_by(company_count.desc(), JobRaw.company)
+        )
+        if max_companies is not None:
+            statement = statement.limit(max(0, max_companies))
+        rows = await db.execute(statement)
+        for company, _ in rows:
+            canonical = canonicalize_company_name(str(company or ""))
+            if canonical:
+                display_names.setdefault(canonical, str(company).strip())
     if not display_names:
         return EnrichmentResult()
 
@@ -75,6 +87,12 @@ async def enrich_company_reputations(
     ]
     if not pending:
         return EnrichmentResult(cached=len(display_names))
+
+    if llm is None:
+        return EnrichmentResult(
+            cached=len(display_names) - len(pending),
+            status="unavailable",
+        )
 
     preflight = await llm.preflight()
     if not preflight.authenticated:

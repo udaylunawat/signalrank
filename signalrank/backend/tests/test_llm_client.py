@@ -1,11 +1,16 @@
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
+from llm.company_reputation import CompanyReputationAssessor
+from llm.job_enrichment import JobCandidate, JobEnrichmentAssessor
 from llm.openrouter import (
     FALLBACK_MODELS,
+    KEY_URL,
     MAX_REQUEST_ATTEMPTS,
+    MODELS_URL,
     OpenRouterClient,
     PreflightStatus,
     _extract_json,
@@ -380,4 +385,91 @@ async def test_preflight_auth_failure_is_key_safe_and_not_retried():
     assert status.status == "auth_failed"
     assert status.authenticated is False
     assert "secret-key" not in str(status.as_dict())
-    assert get.await_count == 1
+    called_urls = [call.args[0] for call in get.await_args_list]
+    assert called_urls.count(KEY_URL) == 1
+    assert set(called_urls) <= {KEY_URL, MODELS_URL}
+
+
+@pytest.mark.asyncio
+async def test_preflight_ttl_cache_per_api_key_hash_and_parallel_fetch():
+    client = OpenRouterClient(api_key="key-one")
+    in_flight = 0
+    max_in_flight = 0
+
+    key_response = MagicMock(spec=httpx.Response)
+    key_response.raise_for_status = MagicMock()
+    key_response.json.return_value = {
+        "data": {"is_free_tier": True, "limit_remaining": 10}
+    }
+    models_response = MagicMock(spec=httpx.Response)
+    models_response.raise_for_status = MagicMock()
+    models_response.json.return_value = {
+        "data": [
+            {
+                "id": "vendor/structured:free",
+                "supported_parameters": ["structured_outputs"],
+            }
+        ]
+    }
+
+    async def fake_get(url, **kwargs):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return key_response if url == KEY_URL else models_response
+
+    with patch.object(client._http, "get", AsyncMock(side_effect=fake_get)) as get:
+        first = await client.preflight()
+        second = await client.preflight()
+        # Changing API key misses cache
+        client.api_key = "key-two"
+        third = await client.preflight()
+
+    assert first.status == "ready"
+    assert second == first
+    assert third.status == "ready"
+    assert max_in_flight == 2
+    assert get.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_llm_assessors_bound_parallel_batches_with_semaphore():
+    active = 0
+    peak = 0
+
+    class ConcurrentFakeLLM:
+        last_model = "vendor/test:free"
+
+        async def llm_json(self, **kwargs):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return {"assessments": []}
+
+    company_assessor = CompanyReputationAssessor(
+        ConcurrentFakeLLM(), batch_size=2, max_concurrency=3
+    )
+    await company_assessor.assess([f"Company {idx}" for idx in range(12)])
+    assert peak == 3
+
+    active = 0
+    peak = 0
+    job_assessor = JobEnrichmentAssessor(
+        ConcurrentFakeLLM(), batch_size=2, max_concurrency=3
+    )
+    await job_assessor.assess(
+        [
+            JobCandidate(
+                job_key=f"job-{idx}",
+                title="Engineer",
+                description="Build systems",
+                location="Remote",
+            )
+            for idx in range(12)
+        ]
+    )
+    assert peak == 3

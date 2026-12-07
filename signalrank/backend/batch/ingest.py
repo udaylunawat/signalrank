@@ -1,12 +1,16 @@
 import asyncio
+import atexit
+import concurrent.futures
 import html
+import inspect
 import logging
 import multiprocessing
 import re
+import threading
 import time as time_module
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from queue import Empty, Queue
 from threading import Thread
 from time import perf_counter
@@ -17,7 +21,7 @@ import httpx
 import pandas as pd
 from api.models import JobRaw
 from jobspy import scrape_jobs
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,10 +44,13 @@ _SENIORITY_PREFIX = re.compile(
     r"^(?:junior|jr\.?|senior|sr\.?|staff|principal|lead|head)\s+", re.IGNORECASE
 )
 JOBSPY_INTER_QUERY_DELAY = 3.0
+JOBSPY_LINKEDIN_INTER_QUERY_DELAY = 2.0
 JOBSPY_RETRY_BACKOFF = 2.0
 JOBSPY_MAX_ATTEMPTS = 2
 JOBSPY_REQUEST_TIMEOUT_SECONDS = 15.0
 JOBSPY_REFRESH_TIMEOUT_SECONDS = 90.0
+SOURCE_QUERY_CACHE_TTL_SECONDS = 45 * 60
+UPSERT_BATCH_SIZE = 100
 _JOB_FIELD_LIMITS = {
     "title": 500,
     "company": 255,
@@ -79,6 +86,9 @@ class IngestResult:
     jobs_discovered: int
     jobs_persisted: int
     reports: tuple[SourceReport, ...]
+    net_new_jobs: int = 0
+    all_cached: bool = False
+    jobs_preembedded: int = 0
 
     def __int__(self) -> int:
         return self.jobs_persisted
@@ -286,11 +296,107 @@ def build_query_plan(
     ]
 
 
-def _scrape_jobspy_in_process(result_queue, kwargs: dict[str, Any]) -> None:
-    try:
-        result_queue.put(("ok", scrape_jobs(**kwargs)))
-    except Exception as exc:  # noqa: BLE001
-        result_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+def _scrape_jobspy_worker(kwargs: dict[str, Any]) -> pd.DataFrame:
+    return scrape_jobs(**kwargs)
+
+
+class _SiteWorkerPool:
+    """Persistent single-process worker pool for one JobSpy site lane.
+
+    Keeping one persistent spawned worker per site (2 total: indeed + linkedin)
+    avoids paying Python interpreter + pandas/jobspy import overhead on every
+    query, while allowing a timed-out worker on one site to be recycled without
+    interrupting the other site lane.
+    """
+
+    def __init__(self, site: str) -> None:
+        self.site = site
+        self._lock = threading.Lock()
+        self._executor: concurrent.futures.ProcessPoolExecutor | None = None
+
+    def _ensure_executor(self) -> concurrent.futures.ProcessPoolExecutor:
+        if self._executor is None:
+            context = multiprocessing.get_context("spawn")
+            self._executor = concurrent.futures.ProcessPoolExecutor(
+                max_workers=1,
+                mp_context=context,
+            )
+        return self._executor
+
+    def _recycle(self) -> None:
+        executor = self._executor
+        self._executor = None
+        if executor is None:
+            return
+        processes = list(getattr(executor, "_processes", {}).values())
+        for proc in processes:
+            try:
+                if proc.is_alive():
+                    proc.terminate()
+            except Exception:
+                pass
+        for proc in processes:
+            try:
+                proc.join(timeout=1)
+                if proc.is_alive() and hasattr(proc, "kill"):
+                    proc.kill()
+                    proc.join(timeout=1)
+            except Exception:
+                pass
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+    def run(self, kwargs: dict[str, Any], timeout_seconds: float) -> pd.DataFrame:
+        with self._lock:
+            executor = self._ensure_executor()
+            future = executor.submit(_scrape_jobspy_worker, kwargs)
+            try:
+                payload = future.result(timeout=max(0.0, timeout_seconds))
+            except concurrent.futures.TimeoutError as exc:
+                future.cancel()
+                self._recycle()
+                raise TimeoutError(
+                    f"JobSpy request exceeded {max(0.0, timeout_seconds):.1f} seconds"
+                ) from exc
+            except concurrent.futures.process.BrokenProcessPool as exc:
+                self._recycle()
+                raise RuntimeError(
+                    f"JobSpy {self.site} worker crashed: {exc}"
+                ) from exc
+            if not isinstance(payload, pd.DataFrame):
+                raise TypeError("JobSpy request returned no dataframe")
+            return payload
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._recycle()
+
+
+_SITE_POOLS_LOCK = threading.Lock()
+_SITE_POOLS: dict[str, _SiteWorkerPool] = {}
+
+
+def _get_site_pool(site: str) -> _SiteWorkerPool:
+    key = site.strip().lower() or "default"
+    with _SITE_POOLS_LOCK:
+        pool = _SITE_POOLS.get(key)
+        if pool is None:
+            pool = _SiteWorkerPool(key)
+            _SITE_POOLS[key] = pool
+        return pool
+
+
+def shutdown_jobspy_pools() -> None:
+    with _SITE_POOLS_LOCK:
+        pools = list(_SITE_POOLS.values())
+        _SITE_POOLS.clear()
+    for pool in pools:
+        pool.shutdown()
+
+
+atexit.register(shutdown_jobspy_pools)
 
 
 def _scrape_jobspy_with_thread_timeout(
@@ -323,47 +429,102 @@ def _scrape_jobspy_with_thread_timeout(
 
 
 def _scrape_jobspy_with_timeout(
-    *, timeout_seconds: float, **kwargs: Any
+    *, timeout_seconds: float, site_lane: str | None = None, **kwargs: Any
 ) -> pd.DataFrame:
     if getattr(scrape_jobs, "__module__", "") != "jobspy":
         return _scrape_jobspy_with_thread_timeout(
             timeout_seconds=timeout_seconds, **kwargs
         )
+    lane = site_lane
+    if not lane:
+        site_names = kwargs.get("site_name")
+        if isinstance(site_names, list) and site_names:
+            lane = str(site_names[0])
+        else:
+            lane = "default"
+    return _get_site_pool(lane).run(kwargs, timeout_seconds)
 
-    context = multiprocessing.get_context("spawn")
-    result_queue = context.Queue(maxsize=1)
-    process = context.Process(
-        target=_scrape_jobspy_in_process,
-        args=(result_queue, kwargs),
-        daemon=True,
+
+def _scrape_site_lane(
+    site: str,
+    requests: list[SearchRequest],
+    *,
+    sleep_fn: Callable[[float], None],
+    max_attempts: int,
+    request_timeout_seconds: float,
+    deadline: float,
+) -> tuple[list[dict], list[SourceReport]]:
+    rows: list[dict] = []
+    reports: list[SourceReport] = []
+    inter_query_delay = (
+        JOBSPY_INTER_QUERY_DELAY
+        if site == "indeed"
+        else JOBSPY_LINKEDIN_INTER_QUERY_DELAY
     )
-    try:
-        process.start()
-        process.join(timeout=max(0.0, timeout_seconds))
-        if process.is_alive():
-            raise TimeoutError(
-                f"JobSpy request exceeded {max(0.0, timeout_seconds):.1f} seconds"
+    for index, request in enumerate(requests):
+        if index > 0 and inter_query_delay > 0:
+            remaining = deadline - perf_counter()
+            if remaining > 0:
+                sleep_fn(min(inter_query_delay, remaining))
+        started = perf_counter()
+        found: list[dict] = []
+        error = None
+        for attempt in range(max(1, max_attempts)):
+            remaining = deadline - perf_counter()
+            if remaining <= 0:
+                error = "JobSpy refresh time budget exceeded"
+                break
+            try:
+                frame = _scrape_jobspy_with_timeout(
+                    timeout_seconds=min(request_timeout_seconds, remaining),
+                    site_lane=site,
+                    site_name=[site],
+                    search_term=request.query,
+                    location=request.location,
+                    country_indeed="India",
+                    results_wanted=50,
+                    hours_old=24 * 30,
+                )
+                normalized = [
+                    normalize_jobspy_job(job) for job in frame.to_dict("records")
+                ]
+                found = [job for job in normalized if job]
+                error = None
+                break
+            except Exception as exc:
+                error = str(exc)[:500]
+                if attempt + 1 < max_attempts:
+                    remaining = deadline - perf_counter()
+                    if remaining <= 0:
+                        break
+                    sleep_fn(
+                        min(
+                            JOBSPY_RETRY_BACKOFF * (attempt + 1),
+                            remaining,
+                        )
+                    )
+                else:
+                    logger.exception(
+                        "JobSpy %s query failed after %d attempts: %s",
+                        site,
+                        max_attempts,
+                        request.query,
+                    )
+        rows.extend(found)
+        status = "success" if found else ("error" if error else "empty")
+        reports.append(
+            SourceReport(
+                source=site,
+                query=request.query,
+                location=request.location,
+                status=status,
+                jobs_found=len(found),
+                duration_ms=round((perf_counter() - started) * 1000),
+                error_summary=error,
+                job_urls=tuple(job["job_url"] for job in found),
             )
-
-        try:
-            status, payload = result_queue.get(timeout=1)
-        except Exception as exc:
-            raise RuntimeError("JobSpy request ended without a result") from exc
-    finally:
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=1)
-            if process.is_alive() and hasattr(process, "kill"):
-                process.kill()
-                process.join(timeout=1)
-        result_queue.close()
-        result_queue.join_thread()
-
-    if status == "error":
-        raise RuntimeError(str(payload))
-    if not isinstance(payload, pd.DataFrame):
-        raise TypeError("JobSpy request returned no dataframe")
-    return payload
+        )
+    return rows, reports
 
 
 def scrape_jobspy_jobs(
@@ -372,76 +533,64 @@ def scrape_jobspy_jobs(
     max_attempts: int = JOBSPY_MAX_ATTEMPTS,
     request_timeout_seconds: float = JOBSPY_REQUEST_TIMEOUT_SECONDS,
     refresh_timeout_seconds: float = JOBSPY_REFRESH_TIMEOUT_SECONDS,
+    site_plans: dict[str, list[SearchRequest]] | None = None,
 ) -> tuple[list[dict], list[SourceReport]]:
+    sites = ("indeed", "linkedin")
+    plans_by_site = (
+        {site: list(site_plans.get(site, ())) for site in sites}
+        if site_plans is not None
+        else {site: list(plan) for site in sites}
+    )
+    active_sites = [site for site in sites if plans_by_site[site]]
+    if not active_sites:
+        return [], []
+
+    deadline = perf_counter() + max(0.0, refresh_timeout_seconds)
+    lane_results: dict[str, tuple[list[dict], list[SourceReport]]] = {}
+
+    if len(active_sites) == 1:
+        site = active_sites[0]
+        lane_results[site] = _scrape_site_lane(
+            site,
+            plans_by_site[site],
+            sleep_fn=sleep_fn,
+            max_attempts=max_attempts,
+            request_timeout_seconds=request_timeout_seconds,
+            deadline=deadline,
+        )
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(active_sites)
+        ) as pool:
+            futures = {
+                site: pool.submit(
+                    _scrape_site_lane,
+                    site,
+                    plans_by_site[site],
+                    sleep_fn=sleep_fn,
+                    max_attempts=max_attempts,
+                    request_timeout_seconds=request_timeout_seconds,
+                    deadline=deadline,
+                )
+                for site in active_sites
+            }
+            for site in active_sites:
+                lane_results[site] = futures[site].result()
+
     rows: list[dict] = []
     reports: list[SourceReport] = []
-    indeed_requests = 0
-    deadline = perf_counter() + max(0.0, refresh_timeout_seconds)
-    for request in plan:
-        for site in ("indeed", "linkedin"):
-            if site == "indeed" and indeed_requests:
-                remaining = deadline - perf_counter()
-                if remaining > 0:
-                    sleep_fn(min(JOBSPY_INTER_QUERY_DELAY, remaining))
-            if site == "indeed":
-                indeed_requests += 1
-            started = perf_counter()
-            found: list[dict] = []
-            error = None
-            for attempt in range(max(1, max_attempts)):
-                remaining = deadline - perf_counter()
-                if remaining <= 0:
-                    error = "JobSpy refresh time budget exceeded"
-                    break
-                try:
-                    frame = _scrape_jobspy_with_timeout(
-                        timeout_seconds=min(request_timeout_seconds, remaining),
-                        site_name=[site],
-                        search_term=request.query,
-                        location=request.location,
-                        country_indeed="India",
-                        results_wanted=50,
-                        hours_old=24 * 30,
-                    )
-                    normalized = [
-                        normalize_jobspy_job(job) for job in frame.to_dict("records")
-                    ]
-                    found = [job for job in normalized if job]
-                    error = None
-                    break
-                except Exception as exc:
-                    error = str(exc)[:500]
-                    if attempt + 1 < max_attempts:
-                        remaining = deadline - perf_counter()
-                        if remaining <= 0:
-                            break
-                        sleep_fn(
-                            min(
-                                JOBSPY_RETRY_BACKOFF * (attempt + 1),
-                                remaining,
-                            )
-                        )
-                    else:
-                        logger.exception(
-                            "JobSpy %s query failed after %d attempts: %s",
-                            site,
-                            max_attempts,
-                            request.query,
-                        )
-            rows.extend(found)
-            status = "success" if found else ("error" if error else "empty")
-            reports.append(
-                SourceReport(
-                    source=site,
-                    query=request.query,
-                    location=request.location,
-                    status=status,
-                    jobs_found=len(found),
-                    duration_ms=round((perf_counter() - started) * 1000),
-                    error_summary=error,
-                    job_urls=tuple(job["job_url"] for job in found),
-                )
-            )
+    # Reassemble deterministically per query index (indeed, then linkedin)
+    max_len = max(
+        (len(lane_results[site][1]) for site in active_sites),
+        default=0,
+    )
+    for site in active_sites:
+        rows.extend(lane_results[site][0])
+    for idx in range(max_len):
+        for site in active_sites:
+            site_reports = lane_results[site][1]
+            if idx < len(site_reports):
+                reports.append(site_reports[idx])
     return rows, reports
 
 
@@ -480,23 +629,121 @@ async def _fetch_api(
     )
 
 
+def _cache_key(
+    source: str, query: str | None, location: str | None
+) -> tuple[str, str, str]:
+    return (
+        source.strip().casefold()[:100],
+        " ".join(str(query or "").split()).casefold()[:500],
+        " ".join(str(location or "").split()).casefold()[:255],
+    )
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+async def _load_fresh_query_cache(
+    db: AsyncSession,
+    sources: set[str],
+    ttl_seconds: int,
+) -> dict[tuple[str, str, str], Any]:
+    if not sources or ttl_seconds <= 0:
+        return {}
+    try:
+        from api.models import SourceQueryCache
+    except ImportError:
+        return {}
+    cutoff = datetime.now(UTC) - timedelta(seconds=ttl_seconds)
+    try:
+        result = await db.execute(
+            select(SourceQueryCache).where(SourceQueryCache.source.in_(sources))
+        )
+        rows = result.scalars().all()
+    except Exception:
+        return {}
+    fresh: dict[tuple[str, str, str], Any] = {}
+    for row in rows:
+        if row.status not in {"success", "empty", "ok"}:
+            continue
+        if _as_utc(row.last_fetched_at) >= cutoff:
+            fresh[(row.source, row.query_norm, row.location_norm)] = row
+    return fresh
+
+
+async def _update_query_cache(
+    db: AsyncSession,
+    reports: Sequence[SourceReport],
+    fetched_at: datetime,
+) -> None:
+    try:
+        from api.models import SourceQueryCache
+    except ImportError:
+        return
+    entries: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for report in reports:
+        if report.status not in {"success", "empty", "ok"}:
+            continue
+        key = _cache_key(report.source, report.query, report.location)
+        entries[key] = {
+            "source": key[0],
+            "query_norm": key[1],
+            "location_norm": key[2],
+            "last_fetched_at": fetched_at,
+            "status": report.status,
+            "jobs_found": int(report.jobs_found or 0),
+        }
+    if not entries:
+        return
+    insert_fn = (
+        sqlite_insert if db.get_bind().dialect.name == "sqlite" else postgresql_insert
+    )
+    rows = list(entries.values())
+    try:
+        for start in range(0, len(rows), UPSERT_BATCH_SIZE):
+            chunk = rows[start : start + UPSERT_BATCH_SIZE]
+            statement = insert_fn(SourceQueryCache).values(chunk)
+            statement = statement.on_conflict_do_update(
+                index_elements=[
+                    SourceQueryCache.source,
+                    SourceQueryCache.query_norm,
+                    SourceQueryCache.location_norm,
+                ],
+                set_={
+                    "last_fetched_at": statement.excluded.last_fetched_at,
+                    "status": statement.excluded.status,
+                    "jobs_found": statement.excluded.jobs_found,
+                },
+            )
+            await db.execute(statement)
+    except Exception:
+        logger.debug("Skipping source_query_cache update", exc_info=True)
+
+
 async def _fetch_free_sources(
     queries: list[str],
+    *,
+    skip_keys: set[tuple[str, str, str]] | None = None,
 ) -> tuple[list[dict], list[SourceReport]]:
+    skipped = skip_keys or set()
+    tasks: list[Awaitable[tuple[list[dict], SourceReport]]] = []
     async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-        tasks: list[Awaitable[tuple[list[dict], SourceReport]]] = [
-            _fetch_api(
-                client,
-                "remotive",
-                REMOTIVE_URL,
-                {"category": "software-dev", "limit": 200},
-                None,
-                normalize_remotive_job,
+        if _cache_key("remotive", None, "Remote") not in skipped:
+            tasks.append(
+                _fetch_api(
+                    client,
+                    "remotive",
+                    REMOTIVE_URL,
+                    {"category": "software-dev", "limit": 200},
+                    None,
+                    normalize_remotive_job,
+                )
             )
-        ]
         for query in queries[:3]:
-            tasks.extend(
-                (
+            if _cache_key("himalayas", query, "Remote") not in skipped:
+                tasks.append(
                     _fetch_api(
                         client,
                         "himalayas",
@@ -504,7 +751,10 @@ async def _fetch_free_sources(
                         {"q": query, "limit": 50, "offset": 0},
                         query,
                         normalize_himalayas_job,
-                    ),
+                    )
+                )
+            if _cache_key("jobicy", query, "Remote") not in skipped:
+                tasks.append(
                     _fetch_api(
                         client,
                         "jobicy",
@@ -512,13 +762,36 @@ async def _fetch_free_sources(
                         {"count": 50, "tag": query},
                         query,
                         normalize_jobicy_job,
-                    ),
+                    )
                 )
-            )
+        if not tasks:
+            return [], []
         results = await asyncio.gather(*tasks)
     rows = [row for result_rows, _ in results for row in result_rows]
     reports = [report for _, report in results]
     return rows, reports
+
+
+async def _find_changed_or_new_rows(
+    db: AsyncSession, rows: list[dict]
+) -> list[dict]:
+    urls = [row["job_url"] for row in rows]
+    existing_by_url: dict[str, tuple[str | None, str | None]] = {}
+    for start in range(0, len(urls), 500):
+        chunk = urls[start : start + 500]
+        result = await db.execute(
+            select(JobRaw.job_url, JobRaw.title, JobRaw.description).where(
+                JobRaw.job_url.in_(chunk)
+            )
+        )
+        for url, title, description in result.all():
+            existing_by_url[url] = (title, description)
+    changed: list[dict] = []
+    for row in rows:
+        prev = existing_by_url.get(row["job_url"])
+        if prev is None or prev != (row.get("title"), row.get("description")):
+            changed.append(row)
+    return changed
 
 
 async def refresh_job_catalog(
@@ -528,6 +801,10 @@ async def refresh_job_catalog(
     location: str = "India",
     max_queries: int = 6,
     query_plan: list[SearchRequest] | None = None,
+    *,
+    force_refresh: bool = False,
+    cache_ttl_seconds: int = SOURCE_QUERY_CACHE_TTL_SECONDS,
+    pre_embed: bool = False,
 ) -> IngestResult:
     plan = query_plan or build_query_plan(
         roles,
@@ -535,44 +812,172 @@ async def refresh_job_catalog(
         default_location=location,
         max_queries=max_queries,
     )
-    free_result, jobspy_result = await asyncio.gather(
-        _fetch_free_sources([request.query for request in plan]),
-        asyncio.to_thread(scrape_jobspy_jobs, plan),
-    )
+    free_queries = [request.query for request in plan]
+
+    fresh_cache: dict[tuple[str, str, str], Any] = {}
+    if not force_refresh and cache_ttl_seconds > 0:
+        fresh_cache = await _load_fresh_query_cache(
+            db,
+            {"remotive", "himalayas", "jobicy", "indeed", "linkedin"},
+            cache_ttl_seconds,
+        )
+
+    cached_reports: list[SourceReport] = []
+    skip_free_keys: set[tuple[str, str, str]] = set()
+
+    # Check free source cache hits
+    planned_free_entries: list[tuple[str, str | None, str]] = [
+        ("remotive", None, "Remote")
+    ]
+    for query in free_queries[:3]:
+        planned_free_entries.append(("himalayas", query, "Remote"))
+        planned_free_entries.append(("jobicy", query, "Remote"))
+
+    need_free_fetch = False
+    for source, query, loc in planned_free_entries:
+        key = _cache_key(source, query, loc)
+        hit = fresh_cache.get(key)
+        if hit is not None:
+            skip_free_keys.add(key)
+            cached_reports.append(
+                SourceReport(
+                    source=source,
+                    query=query,
+                    location=loc,
+                    status="cached",
+                    jobs_found=int(hit.jobs_found or 0),
+                    duration_ms=0,
+                )
+            )
+        else:
+            need_free_fetch = True
+
+    # Check JobSpy cache hits per site lane
+    site_plans: dict[str, list[SearchRequest]] = {"indeed": [], "linkedin": []}
+    for request in plan:
+        for site in ("indeed", "linkedin"):
+            key = _cache_key(site, request.query, request.location)
+            hit = fresh_cache.get(key)
+            if hit is not None:
+                cached_reports.append(
+                    SourceReport(
+                        source=site,
+                        query=request.query,
+                        location=request.location,
+                        status="cached",
+                        jobs_found=int(hit.jobs_found or 0),
+                        duration_ms=0,
+                    )
+                )
+            else:
+                site_plans[site].append(request)
+
+    need_jobspy_fetch = bool(site_plans["indeed"] or site_plans["linkedin"])
+
+    if not need_free_fetch and not need_jobspy_fetch:
+        return IngestResult(
+            jobs_discovered=0,
+            jobs_persisted=0,
+            reports=tuple(cached_reports),
+            net_new_jobs=0,
+            all_cached=True,
+            jobs_preembedded=0,
+        )
+
+    async def _run_free() -> tuple[list[dict], Sequence[SourceReport]]:
+        if not need_free_fetch:
+            return [], ()
+        if (
+            skip_free_keys
+            and "skip_keys" in inspect.signature(_fetch_free_sources).parameters
+        ):
+            return await _fetch_free_sources(free_queries, skip_keys=skip_free_keys)
+        return await _fetch_free_sources(free_queries)
+
+    async def _run_jobspy() -> tuple[list[dict], Sequence[SourceReport]]:
+        if not need_jobspy_fetch:
+            return [], ()
+        if (
+            fresh_cache
+            and "site_plans" in inspect.signature(scrape_jobspy_jobs).parameters
+        ):
+            return await asyncio.to_thread(
+                scrape_jobspy_jobs, plan, site_plans=site_plans
+            )
+        return await asyncio.to_thread(scrape_jobspy_jobs, plan)
+
+    free_result, jobspy_result = await asyncio.gather(_run_free(), _run_jobspy())
     free_rows, free_reports = free_result
     jobspy_rows, jobspy_reports = jobspy_result
-    all_rows = [_fit_storage_fields(row) for row in free_rows + jobspy_rows]
+
+    fetched_at = datetime.now(UTC)
+    live_reports = [*free_reports, *jobspy_reports]
+    all_reports = tuple([*cached_reports, *live_reports])
+    all_rows = [_fit_storage_fields(row) for row in [*free_rows, *jobspy_rows]]
     rows = list({row["job_url"]: row for row in all_rows}.values())
-    reports = tuple(free_reports + jobspy_reports)
+
     if not rows:
-        return IngestResult(jobs_discovered=0, jobs_persisted=0, reports=reports)
+        await _update_query_cache(db, live_reports, fetched_at)
+        await db.commit()
+        return IngestResult(
+            jobs_discovered=0,
+            jobs_persisted=0,
+            reports=all_reports,
+            net_new_jobs=0,
+            all_cached=False,
+            jobs_preembedded=0,
+        )
+
+    changed_rows = await _find_changed_or_new_rows(db, rows)
 
     insert_fn = (
         sqlite_insert if db.get_bind().dialect.name == "sqlite" else postgresql_insert
     )
-    statement = insert_fn(JobRaw).values(rows)
-    update_values = {
-        "title": statement.excluded.title,
-        "company": statement.excluded.company,
-        "description": statement.excluded.description,
-        "location": statement.excluded.location,
-        "site": statement.excluded.site,
-        "date_posted": statement.excluded.date_posted,
-    }
-    if hasattr(JobRaw, "last_seen"):
-        update_values.update(
-            last_seen=func.now(),
-            last_verified=func.now(),
-            active=True,
+    for start in range(0, len(rows), UPSERT_BATCH_SIZE):
+        chunk = rows[start : start + UPSERT_BATCH_SIZE]
+        statement = insert_fn(JobRaw).values(chunk)
+        update_values = {
+            "title": statement.excluded.title,
+            "company": statement.excluded.company,
+            "description": statement.excluded.description,
+            "location": statement.excluded.location,
+            "site": statement.excluded.site,
+            "date_posted": statement.excluded.date_posted,
+        }
+        if hasattr(JobRaw, "last_seen"):
+            update_values.update(
+                last_seen=func.now(),
+                last_verified=func.now(),
+                active=True,
+            )
+        statement = statement.on_conflict_do_update(
+            index_elements=[JobRaw.job_url],
+            set_=update_values,
         )
-    statement = statement.on_conflict_do_update(
-        index_elements=[JobRaw.job_url],
-        set_=update_values,
-    )
-    await db.execute(statement)
+        await db.execute(statement)
+
+    await _update_query_cache(db, live_reports, fetched_at)
     await db.commit()
+
+    jobs_preembedded = 0
+    if pre_embed and changed_rows:
+        try:
+            from batch.embedding_cache import preembed_jobs
+
+            jobs_preembedded = await preembed_jobs(db, changed_rows)
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            logger.warning(
+                "Pre-embedding net-new jobs during ingest failed; will embed during ranking",
+                exc_info=True,
+            )
+
     return IngestResult(
         jobs_discovered=len(all_rows),
         jobs_persisted=len(rows),
-        reports=reports,
+        reports=all_reports,
+        net_new_jobs=len(changed_rows),
+        all_cached=False,
+        jobs_preembedded=jobs_preembedded,
     )

@@ -16,11 +16,16 @@ import type {
   JobFeedbackReason,
   JobFeedbackValue,
   JobListParams,
+  JobsResponse,
 } from "@/types";
 
 type ScoreFilter = "all" | "excellent" | "strong";
 type SortOption = NonNullable<JobListParams["sort"]>;
 type Density = "comfortable" | "compact";
+
+const jobsRunCache = new Map<string, JobsResponse>();
+const jobDetailCache = new Map<string, JobDetail>();
+const CLIENT_FILTER_MAX_TOTAL = 200;
 
 function scoreFromFilter(filter: ScoreFilter) {
   if (filter === "excellent") return 80;
@@ -50,6 +55,7 @@ function JobsPageContent() {
   const density: Density = searchParams.get("density") === "compact" ? "compact" : "comfortable";
 
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [allJobsRun, setAllJobsRun] = useState<JobsResponse | null>(null);
   const [total, setTotal] = useState(0);
   const [query, setQuery] = useState(urlQuery);
   const [sourceCounts, setSourceCounts] = useState<Record<string, number>>({});
@@ -60,12 +66,22 @@ function JobsPageContent() {
   const [feedbackId, setFeedbackId] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
-  const [details, setDetails] = useState<Record<string, JobDetail>>({});
+  const [details, setDetails] = useState<Record<string, JobDetail>>(() => {
+    if (!token) return {};
+    const prefix = `${token}:`;
+    const initial: Record<string, JobDetail> = {};
+    jobDetailCache.forEach((val, key) => {
+      if (key.startsWith(prefix)) initial[key.slice(prefix.length)] = val;
+    });
+    return initial;
+  });
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
   const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
   const [hiddenJobIds, setHiddenJobIds] = useState<Set<string>>(new Set());
   const [hiddenJob, setHiddenJob] = useState<Job | null>(null);
   const limit = 25;
+  const isClientFiltered =
+    allJobsRun !== null && allJobsRun.total <= CLIENT_FILTER_MAX_TOTAL;
 
   const updateParams = useCallback((updates: Record<string, string | number | undefined>, resetPage = true) => {
     const next = new URLSearchParams(searchParams.toString());
@@ -113,25 +129,77 @@ function JobsPageContent() {
     };
   }, [token]);
 
+  // Initial / run-level fetch: fetch up to 200 cards once for instant 0ms client-side filtering.
   useEffect(() => {
     if (!token) return;
+    const controller = new AbortController();
+    let active = true;
+    const latestKey = `${token}:latest`;
+    const cachedLatest = jobsRunCache.get(latestKey);
+    if (cachedLatest && cachedLatest.total <= CLIENT_FILTER_MAX_TOTAL) {
+      setAllJobsRun(cachedLatest);
+      setSourceCounts(cachedLatest.source_counts ?? {});
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+    setError("");
+
+    api.jobs
+      .list(token, { page: 1, limit: CLIENT_FILTER_MAX_TOTAL, sort: "match" }, { signal: controller.signal })
+      .then((response) => {
+        if (!active) return;
+        if (response.run_id) {
+          jobsRunCache.set(`${token}:${response.run_id}`, response);
+        }
+        jobsRunCache.set(latestKey, response);
+        setAllJobsRun(response);
+        if (response.source_counts) {
+          setSourceCounts(response.source_counts);
+        }
+        if (response.total <= CLIENT_FILTER_MAX_TOTAL) {
+          setJobs(response.jobs);
+          setTotal(response.total);
+        }
+      })
+      .catch((err) => {
+        if (!active || controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setError("We couldn’t load these matches. Check your connection and try again.");
+      })
+      .finally(() => {
+        if (active && !controller.signal.aborted) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [token]);
+
+  // Server-side fallback only when total > 200
+  useEffect(() => {
+    if (!token || !allJobsRun || allJobsRun.total <= CLIENT_FILTER_MAX_TOTAL) return;
+    const controller = new AbortController();
     let active = true;
     setLoading(true);
     setError("");
     setExpandedJobId(null);
-    setDetails({});
-    setDetailErrors({});
     setHiddenJobIds(new Set());
     setHiddenJob(null);
     api.jobs
-      .list(token, {
-        page,
-        limit,
-        q: searchParams.get("q")?.trim() || undefined,
-        min_score: scoreFromFilter(scoreFilter),
-        source: source || undefined,
-        sort,
-      })
+      .list(
+        token,
+        {
+          page,
+          limit,
+          q: urlQuery.trim() || undefined,
+          min_score: scoreFromFilter(scoreFilter),
+          source: source || undefined,
+          sort,
+        },
+        { signal: controller.signal },
+      )
       .then((response) => {
         if (!active) return;
         setJobs(response.jobs);
@@ -140,12 +208,36 @@ function JobsPageContent() {
           setSourceCounts((current) => ({ ...current, ...response.source_counts }));
         }
       })
-      .catch(() => active && setError("We couldn’t load these matches. Check your connection and try again."))
-      .finally(() => active && setLoading(false));
+      .catch((err) => {
+        if (!active || controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setError("We couldn’t load these matches. Check your connection and try again.");
+      })
+      .finally(() => {
+        if (active && !controller.signal.aborted) setLoading(false);
+      });
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [page, scoreFilter, searchParams, sort, source, token]);
+  }, [allJobsRun, page, scoreFilter, sort, source, token, urlQuery]);
+
+  const prefetchDetail = useCallback(
+    (jobId: string) => {
+      const cacheKey = `${token}:${jobId}`;
+      if (!token || jobDetailCache.has(cacheKey)) return;
+      api.jobs
+        .get(token, jobId)
+        .then((detail) => {
+          jobDetailCache.set(cacheKey, detail);
+          setDetails((current) =>
+            current[jobId] ? current : { ...current, [jobId]: detail },
+          );
+        })
+        .catch(() => undefined);
+    },
+    [token],
+  );
 
   const sourceOptions = useMemo(() => Object.entries(sourceCounts).sort(([a], [b]) => a.localeCompare(b)), [sourceCounts]);
 
@@ -192,9 +284,16 @@ function JobsPageContent() {
     setError("");
     try {
       const feedback = await api.jobs.feedback(token, job.id, value, reason);
-      setJobs((current) => current.map((item) => (
-        item.id === job.id ? { ...item, feedback } : item
-      )));
+      const applyFeedback = (items: Job[]) =>
+        items.map((item) => (item.id === job.id ? { ...item, feedback } : item));
+      setJobs(applyFeedback);
+      setAllJobsRun((current) => {
+        if (!current) return current;
+        const updated = { ...current, jobs: applyFeedback(current.jobs) };
+        jobsRunCache.set(`${token}:latest`, updated);
+        if (updated.run_id) jobsRunCache.set(`${token}:${updated.run_id}`, updated);
+        return updated;
+      });
       if (value === "not_relevant") {
         setHiddenJobIds((current) => new Set(current).add(job.id));
         setHiddenJob(job);
@@ -213,9 +312,16 @@ function JobsPageContent() {
     setError("");
     try {
       await api.jobs.clearFeedback(token, job.id);
-      setJobs((current) => current.map((item) => (
-        item.id === job.id ? { ...item, feedback: null } : item
-      )));
+      const clearItemFeedback = (items: Job[]) =>
+        items.map((item) => (item.id === job.id ? { ...item, feedback: null } : item));
+      setJobs(clearItemFeedback);
+      setAllJobsRun((current) => {
+        if (!current) return current;
+        const updated = { ...current, jobs: clearItemFeedback(current.jobs) };
+        jobsRunCache.set(`${token}:latest`, updated);
+        if (updated.run_id) jobsRunCache.set(`${token}:${updated.run_id}`, updated);
+        return updated;
+      });
       setHiddenJobIds((current) => {
         const next = new Set(current);
         next.delete(job.id);
@@ -240,12 +346,8 @@ function JobsPageContent() {
     setDetailErrors((current) => ({ ...current, [job.id]: "" }));
     try {
       const detail = await api.jobs.get(token, job.id);
-      setDetails((current) => {
-        const next = { ...current, [job.id]: detail };
-        const ids = Object.keys(next);
-        ids.slice(0, -3).forEach((id) => delete next[id]);
-        return next;
-      });
+      jobDetailCache.set(`${token}:${job.id}`, detail);
+      setDetails((current) => ({ ...current, [job.id]: detail }));
     } catch {
       setDetailErrors({
         [job.id]: "We couldn’t load this match explanation. Try again.",
@@ -255,8 +357,50 @@ function JobsPageContent() {
     }
   }, [detailLoadingId, details, expandedJobId, token]);
 
-  const totalPages = Math.max(1, Math.ceil(total / limit));
-  const visibleJobs = jobs.filter((job) => !hiddenJobIds.has(job.id));
+  const filteredClientJobs = useMemo(() => {
+    if (!isClientFiltered || !allJobsRun) return null;
+    const minScore = scoreFromFilter(scoreFilter);
+    const qLower = query.trim().toLowerCase();
+    const sourceLower = source.trim().toLowerCase();
+    const filtered = allJobsRun.jobs.filter((job) => {
+      if (hiddenJobIds.has(job.id)) return false;
+      if (minScore !== undefined && (job.final_score ?? 0) < minScore) return false;
+      if (sourceLower && (job.site ?? "").toLowerCase() !== sourceLower) return false;
+      if (qLower) {
+        const hay = `${job.title ?? ""} ${job.company ?? ""} ${job.location ?? ""}`.toLowerCase();
+        if (!hay.includes(qLower)) return false;
+      }
+      return true;
+    });
+    const sorted = [...filtered].sort((a, b) => {
+      if (sort === "newest") {
+        const da = a.date_posted ?? "";
+        const db = b.date_posted ?? "";
+        if (da !== db) return db.localeCompare(da);
+        return (b.final_score ?? 0) - (a.final_score ?? 0);
+      }
+      if (sort === "company") {
+        const ca = (a.company ?? "").toLowerCase();
+        const cb = (b.company ?? "").toLowerCase();
+        if (ca !== cb) return ca.localeCompare(cb);
+        return (b.final_score ?? 0) - (a.final_score ?? 0);
+      }
+      const diff = (b.final_score ?? 0) - (a.final_score ?? 0);
+      if (diff !== 0) return diff;
+      return (b.date_posted ?? "").localeCompare(a.date_posted ?? "");
+    });
+    return sorted;
+  }, [allJobsRun, hiddenJobIds, isClientFiltered, query, scoreFilter, sort, source]);
+
+  const effectiveTotal = filteredClientJobs ? filteredClientJobs.length : total;
+  const totalPages = Math.max(1, Math.ceil(effectiveTotal / limit));
+  const visibleJobs = useMemo(() => {
+    if (filteredClientJobs) {
+      const start = (page - 1) * limit;
+      return filteredClientJobs.slice(start, start + limit);
+    }
+    return jobs.filter((job) => !hiddenJobIds.has(job.id));
+  }, [filteredClientJobs, hiddenJobIds, jobs, limit, page]);
 
   return (
     <AppShell>
@@ -271,7 +415,7 @@ function JobsPageContent() {
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <p className="text-sm font-medium text-muted-foreground">
-            <span className="text-foreground tabular-nums">{total}</span> ranked roles
+            <span className="text-foreground tabular-nums">{effectiveTotal}</span> ranked roles
           </p>
           <div className="flex items-center gap-1 rounded-xl bg-muted/70 p-1" aria-label="Result density">
             {([
@@ -282,7 +426,7 @@ function JobsPageContent() {
                 key={value}
                 type="button"
                 aria-pressed={density === value}
-                onClick={() => updateParams({ density: value === "comfortable" ? undefined : value })}
+                onClick={() => updateParams({ density: value === "comfortable" ? undefined : value }, false)}
                 className={density === value
                   ? "min-h-9 rounded-lg bg-white px-3 text-xs font-medium text-foreground shadow-sm"
                   : "min-h-9 rounded-lg px-3 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"}
@@ -398,10 +542,14 @@ function JobsPageContent() {
           <div key={index} className="h-48 animate-pulse rounded-2xl border border-border/70 bg-white/60" />
         ))}
         {!loading && visibleJobs.map((job) => (
-          <JobCard
+          <div
             key={job.id}
-            job={job}
-            dense={density === "compact"}
+            onMouseEnter={() => prefetchDetail(job.id)}
+            onFocus={() => prefetchDetail(job.id)}
+          >
+            <JobCard
+              job={job}
+              dense={density === "compact"}
             tracked={tracked.has(job.id)}
             tracking={trackingId === job.id}
             onTrack={trackJob}
@@ -415,6 +563,7 @@ function JobsPageContent() {
             detailError={detailErrors[job.id]}
             onToggleDetails={toggleDetails}
           />
+          </div>
         ))}
         {!loading && visibleJobs.length === 0 && (
           <div className="surface-panel px-6 py-14 text-center">

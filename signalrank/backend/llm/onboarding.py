@@ -23,10 +23,17 @@ LOCATION_OPTIONS = [
 def generate_onboarding_questions(profile: ResumeParseResult) -> list[dict]:
     questions = []
 
-    yoe_str = (
-        f"{profile.years_of_experience} years"
-        if profile.years_of_experience
-        else "your"
+    years = next(
+        (
+            v
+            for v in (
+                profile.years_of_experience,
+                profile.declared_years_of_experience,
+                profile.computed_years_of_experience,
+            )
+            if v is not None
+        ),
+        None,
     )
     titles_str = (
         ", ".join(profile.recent_titles[:3])
@@ -35,11 +42,36 @@ def generate_onboarding_questions(profile: ResumeParseResult) -> list[dict]:
     )
     skills_str = ", ".join(profile.skills[:5]) if profile.skills else "your skills"
 
-    role_suggestions = list(dict.fromkeys(profile.recent_titles))[:8]
+    if years is None:
+        exp_intro = f"I see your experience with {skills_str}"
+    elif years == 0:
+        exp_intro = f"I see you're starting out with {skills_str}"
+    elif years == 1:
+        exp_intro = f"I see 1 year of experience with {skills_str}"
+    else:
+        exp_intro = f"I see {years} years of experience with {skills_str}"
+
+    aliases = (
+        profile.intent_suggestions.get("role_aliases", [])
+        if isinstance(profile.intent_suggestions, dict)
+        else []
+    )
+    seen_roles: set[str] = set()
+    role_suggestions: list[str] = []
+    for candidate in [*aliases, *profile.recent_titles]:
+        text = str(candidate or "").strip()
+        if not text:
+            continue
+        key = text.casefold()
+        if key not in seen_roles:
+            seen_roles.add(key)
+            role_suggestions.append(text)
+        if len(role_suggestions) >= 8:
+            break
+
     role_question = {
         "id": "target_roles",
-        "text": f"I see {yoe_str} of experience with {skills_str} "
-        f"(recent: {titles_str}). What roles are you targeting?",
+        "text": f"{exp_intro} (recent: {titles_str}). What roles are you targeting?",
         "type": "multiselect" if role_suggestions else "text",
     }
     if role_suggestions:

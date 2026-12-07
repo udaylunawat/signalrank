@@ -13,7 +13,8 @@ EXTRACTION_PROMPT = """Extract structured data from this resume. Return JSON onl
 - years_of_experience: integer or null
 - recent_titles: list of recent job titles (strings)
 - industries: list of industries worked in (strings)
-- education: list of degrees/certifications (strings)
+- education: list of academic degrees, diplomas, and universities ONLY (not certifications or courses)
+- certifications: list of professional certifications, training programs, licenses, and courses
 - skill_evidence: list of objects with name and an exact supporting resume excerpt
 - experiences: list of objects with title, company, start_date, end_date,
   responsibilities, and an exact supporting resume excerpt
@@ -44,6 +45,7 @@ RESUME_EXTRACTION_SCHEMA = {
         "recent_titles": {"type": "array", "items": {"type": "string"}},
         "industries": {"type": "array", "items": {"type": "string"}},
         "education": {"type": "array", "items": {"type": "string"}},
+        "certifications": {"type": "array", "items": {"type": "string"}},
         "skill_evidence": {
             "type": "array",
             "items": {
@@ -126,6 +128,7 @@ RESUME_EXTRACTION_SCHEMA = {
         "recent_titles",
         "industries",
         "education",
+        "certifications",
         "skill_evidence",
         "experiences",
         "declared_years_of_experience",
@@ -163,8 +166,9 @@ _EXPERIENCE_HEADER = re.compile(
     re.I,
 )
 _RESUME_SECTION_HEADER = re.compile(
-    r"^(?:education|certifications?|projects?|publications?|awards?|"
-    r"technical\s+skills|skills(?:\s+summary)?|summary|objective)\s*$",
+    r"^(?:education(?:\s*(?:&|and)\s*certifications?)?|certifications?(?:\s*(?:&|and)\s*training)?|"
+    r"projects?|publications?|awards?|leadership|honors?|courses?|training|"
+    r"technical\s+skills|skills(?:\s+summary)?|summary|objective)\s*:?\s*$",
     re.I,
 )
 _MONTH_PATTERN = (
@@ -197,6 +201,32 @@ _MONTH_NUMBERS = {
 }
 
 
+_MONTH_YEAR_GLUED = re.compile(
+    rf"\b({_MONTH_PATTERN})((?:19|20)\d{{2}})\b",
+    re.I,
+)
+
+
+def normalize_resume_text(text: str) -> str:
+    """Normalize PDF/DOCX extraction artifacts without corrupting CamelCase or intentional hyphens."""
+    if not text:
+        return ""
+    # Rejoin wrapped words broken across line endings (e.g. "approxi-\nmately" or "approxi‑\nmately").
+    text = re.sub(r"([A-Za-z])[-‐‑]\s*\n\s*([a-z])", r"\1\2", text)
+    # Restore dropped spaces around pipes and en/em-dashes.
+    text = re.sub(r"\s*\|\s*", " | ", text)
+    text = re.sub(r"(?<=\S)\s*([–—])\s*(?=\S)", r" \1 ", text)
+    # Restore dropped spaces around parentheses.
+    text = re.sub(r"([A-Za-z0-9])(\()", r"\1 \2", text)
+    text = re.sub(r"(\))([A-Za-z0-9])", r"\1 \2", text)
+    # Separate glued month+year tokens (e.g. "Aug2022" -> "Aug 2022").
+    text = _MONTH_YEAR_GLUED.sub(r"\1 \2", text)
+    # Collapse horizontal whitespace per line and excessive blank lines.
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    normalized = "\n".join(lines)
+    return re.sub(r"\n{3,}", "\n\n", normalized).strip()
+
+
 def _repair_extracted_text(value: str) -> str:
     repairs = {
         "W eb": "Web",
@@ -218,6 +248,7 @@ class ResumeParseResult:
     recent_titles: list[str] = field(default_factory=list)
     industries: list[str] = field(default_factory=list)
     education: list[str] = field(default_factory=list)
+    certifications: list[str] = field(default_factory=list)
     skill_evidence: list[dict] = field(default_factory=list)
     experiences: list[dict] = field(default_factory=list)
     declared_years_of_experience: int | None = None
@@ -337,7 +368,10 @@ def _validate_extraction(data: dict, resume_text: str = "") -> ResumeParseResult
     declared_years = to_int(data.get("declared_years_of_experience"))
     computed_years = _computed_years(experiences)
     provided_years = to_int(data.get("years_of_experience"))
-    years = provided_years
+    years = next(
+        (v for v in (provided_years, declared_years, computed_years) if v is not None),
+        None,
+    )
     field_confidence = _confidence_values(data.get("field_confidence"))
     if not any(field_confidence.values()):
         field_confidence = {
@@ -353,6 +387,7 @@ def _validate_extraction(data: dict, resume_text: str = "") -> ResumeParseResult
         recent_titles=recent_titles,
         industries=to_list(data.get("industries")),
         education=to_list(data.get("education")),
+        certifications=to_list(data.get("certifications")),
         skill_evidence=skill_evidence,
         experiences=experiences,
         declared_years_of_experience=declared_years,
@@ -483,13 +518,22 @@ def _heuristic_experiences(resume_text: str) -> list[dict]:
         if not match:
             continue
         prefix = line[: match.start()].strip(" \t|,-–—")
-        parts = [
-            part.strip()
-            for part in re.split(r"\s*\|\s*|\s{2,}", prefix)
-            if part.strip()
-        ]
+        if "|" in prefix:
+            parts = [
+                part.strip()
+                for part in re.split(r"\s*\|\s*|\s{2,}", prefix)
+                if part.strip()
+            ]
+        else:
+            parts = [
+                part.strip()
+                for part in re.split(r"\s+[–—]\s+|\s{2,}", prefix)
+                if part.strip()
+            ]
         title = parts[0] if parts else ""
         company = parts[1] if len(parts) > 1 else ""
+        if company:
+            company = re.sub(rf"\s+(?:{_MONTH_PATTERN})\.?$", "", company, flags=re.I).strip()
         evidence_lines = [line]
         confidence = 0.75 if len(parts) > 1 else 0.6
         if not title:
@@ -505,9 +549,15 @@ def _heuristic_experiences(resume_text: str) -> list[dict]:
                 evidence_lines[:0] = [first, second]
                 confidence = 0.6 if first_is_title != second_is_title else 0.45
             elif preceding:
-                title = preceding[-1].strip(" \t|•-")
+                single_parts = [
+                    part.strip(" \t|•-")
+                    for part in re.split(r"\s*\|\s*|\s+[–—]\s+|\s{2,}", preceding[-1])
+                    if part.strip(" \t|•-")
+                ]
+                title = single_parts[0] if single_parts else ""
+                company = single_parts[1] if len(single_parts) > 1 else ""
                 evidence_lines.insert(0, preceding[-1])
-                confidence = 0.4
+                confidence = 0.55 if company else 0.4
         responsibilities: list[str] = []
         for following in lines[index + 1 : index + 8]:
             if _DATE_RANGE.search(following) or _RESUME_SECTION_HEADER.match(following):
@@ -518,6 +568,12 @@ def _heuristic_experiences(resume_text: str) -> list[dict]:
                     responsibilities.append(responsibility)
                     evidence_lines.append(following)
         if not title:
+            continue
+        if re.search(
+            r"\b(?:bachelor|master|b\.?e\.?|b\.?tech|m\.?tech|b\.?sc|m\.?sc|ph\.?d|diploma|university|college)\b",
+            f"{title} {company}",
+            re.I,
+        ):
             continue
         experiences.append(
             {
@@ -581,13 +637,83 @@ def _heuristic_skill_evidence(resume_text: str, skills: list[str]) -> list[dict]
     return evidence
 
 
+def _heuristic_education_and_certifications(
+    resume_text: str,
+) -> tuple[list[str], list[str]]:
+    education: list[str] = []
+    certifications: list[str] = []
+    mode: str | None = None
+    degree_re = re.compile(
+        r"\b(?:bachelor|master|b\.?e\.?|b\.?tech|m\.?tech|b\.?sc|m\.?sc|ph\.?d|mba|"
+        r"diploma|university|college|institute\s+of\s+technology)\b",
+        re.I,
+    )
+    for raw_line in resume_text.splitlines():
+        line = _repair_extracted_text(raw_line).strip(" \t•-")
+        if not line:
+            continue
+        if re.match(r"^education\b", line, re.I) and len(line) < 40:
+            mode = "education"
+            continue
+        if re.match(r"^(?:certifications?|training|courses?|licenses?)\b", line, re.I) and len(line) < 40:
+            mode = "certifications"
+            continue
+        if _EXPERIENCE_HEADER.match(line) or _RESUME_SECTION_HEADER.match(line):
+            mode = None
+            continue
+        if mode == "education":
+            if degree_re.search(line):
+                education.append(line)
+            elif len(line) > 3 and not _DATE_RANGE.search(line):
+                certifications.append(line)
+        elif mode == "certifications":
+            certifications.append(line)
+    return _dedupe(education, limit=10), _dedupe(certifications, limit=10)
+
+
+def _heuristic_role_aliases(titles: list[str], skills: list[str]) -> list[str]:
+    aliases: list[str] = []
+    title_blob = " ".join(titles).casefold()
+    skill_blob = " ".join(skills).casefold()
+    is_qa = any(k in title_blob for k in ("qa", "quality", "test", "sdet", "automation"))
+    has_ai = any(k in skill_blob for k in ("llm", "langchain", "rag", "agentic", "generative ai"))
+    if is_qa and has_ai:
+        aliases.extend(["AI Quality Engineer", "Senior QA Engineer", "Senior SDET"])
+    elif is_qa:
+        aliases.extend(["Senior QA Engineer", "SDET", "Test Automation Engineer"])
+    for t in titles:
+        if t and t not in aliases:
+            aliases.append(t)
+    return _dedupe(aliases, limit=8)
+
+
 def _heuristic_parse(resume_text: str) -> ResumeParseResult:
+    resume_text = normalize_resume_text(resume_text)
     experiences = _heuristic_experiences(resume_text)
     declared_years = _declared_years(resume_text)
     computed_years = _computed_years(experiences)
-    years = declared_years
+    years = declared_years if declared_years is not None else computed_years
     skills = _heuristic_skills(resume_text)
-    titles = _heuristic_titles(resume_text)
+    if not skills:
+        common_skills = (
+            "Python", "Java", "TypeScript", "JavaScript", "SQL", "Playwright",
+            "Selenium WebDriver", "Selenium", "Appium", "Cucumber", "Postman",
+            "Jenkins", "Git", "Docker", "Kubernetes", "AWS", "FastAPI", "PostgreSQL",
+            "PyTorch", "GraphQL", "Next.js", "React", "LangChain", "LangGraph",
+            "RAG", "RAGAS", "DeepEval", "LLMs", "Agentic AI", "Generative AI",
+            "MCP", "Pandas", "NumPy", "Linux", "Bash", "Agile",
+        )
+        skills = [
+            s for s in common_skills
+            if re.search(rf"(?<!\w){re.escape(s)}(?!\w)", resume_text, re.I)
+        ][:30]
+    titles = (
+        _dedupe([e["title"] for e in experiences if e.get("title")], limit=6)
+        if experiences
+        else _heuristic_titles(resume_text)
+    )
+    education, certifications = _heuristic_education_and_certifications(resume_text)
+    role_aliases = _heuristic_role_aliases(titles, skills)
     skill_evidence = _heuristic_skill_evidence(resume_text, skills)
     field_confidence = {
         "skills": 0.75 if skill_evidence else 0.0,
@@ -604,12 +730,14 @@ def _heuristic_parse(resume_text: str) -> ResumeParseResult:
         skills=skills,
         years_of_experience=years,
         recent_titles=titles,
+        education=education,
+        certifications=certifications,
         skill_evidence=skill_evidence,
         experiences=experiences,
         declared_years_of_experience=declared_years,
         computed_years_of_experience=computed_years,
         field_confidence=field_confidence,
-        intent_suggestions={},
+        intent_suggestions={"role_aliases": role_aliases} if role_aliases else {},
         status="degraded",
         confidence=round(populated / 3 * 0.7, 2),
         source="heuristic",
@@ -635,28 +763,40 @@ def _merge_with_fallback(
         )
         for name in ("skills", "experiences", "titles", "years")
     }
+    resolved_declared = (
+        primary.declared_years_of_experience
+        if primary.declared_years_of_experience is not None
+        else fallback.declared_years_of_experience
+    )
+    resolved_computed = (
+        primary.computed_years_of_experience
+        if primary.computed_years_of_experience is not None
+        else fallback.computed_years_of_experience
+    )
+    resolved_years = next(
+        (
+            v
+            for v in (
+                primary.years_of_experience,
+                fallback.years_of_experience,
+                resolved_declared,
+                resolved_computed,
+            )
+            if v is not None
+        ),
+        None,
+    )
     result = ResumeParseResult(
         skills=primary.skills or fallback.skills,
-        years_of_experience=(
-            primary.years_of_experience
-            if primary.years_of_experience is not None
-            else fallback.years_of_experience
-        ),
+        years_of_experience=resolved_years,
         recent_titles=primary.recent_titles or fallback.recent_titles,
         industries=primary.industries,
         education=primary.education,
+        certifications=primary.certifications or fallback.certifications,
         skill_evidence=merged_skill_evidence,
         experiences=merged_experiences,
-        declared_years_of_experience=(
-            primary.declared_years_of_experience
-            if primary.declared_years_of_experience is not None
-            else fallback.declared_years_of_experience
-        ),
-        computed_years_of_experience=(
-            primary.computed_years_of_experience
-            if primary.computed_years_of_experience is not None
-            else fallback.computed_years_of_experience
-        ),
+        declared_years_of_experience=resolved_declared,
+        computed_years_of_experience=resolved_computed,
         field_confidence=field_confidence,
         intent_suggestions=primary.intent_suggestions,
         status="degraded" if primary.error or used_fallback else "complete",

@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ RUBRIC_VERSION = "job-enrichment-v1"
 PROMPT_VERSION = "job-enrichment-prompt-v1"
 DEFAULT_BATCH_SIZE = 8
 MAX_BATCH_SIZE = 12
+DEFAULT_MAX_CONCURRENCY = 3
 MAX_DESCRIPTION_CHARS = 3_000
 MAX_ROLE_ALIASES = 8
 MAX_SKILLS = 20
@@ -338,21 +340,44 @@ def _validate_assessment(
 
 class JobEnrichmentAssessor:
     def __init__(
-        self, llm_client: OpenRouterClient, *, batch_size: int = DEFAULT_BATCH_SIZE
+        self,
+        llm_client: OpenRouterClient,
+        *,
+        batch_size: int = DEFAULT_BATCH_SIZE,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     ):
         if not 1 <= batch_size <= MAX_BATCH_SIZE:
             raise ValueError(f"batch_size must be between 1 and {MAX_BATCH_SIZE}")
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be at least 1")
         self.llm_client = llm_client
         self.batch_size = batch_size
+        self.max_concurrency = max_concurrency
 
     async def assess(
         self, candidates: Iterable[JobCandidate]
     ) -> dict[str, JobEnrichmentAssessment]:
         values = [candidate for candidate in candidates if candidate.job_key]
+        if not values:
+            return {}
+        batches = [
+            values[start : start + self.batch_size]
+            for start in range(0, len(values), self.batch_size)
+        ]
+        if len(batches) == 1:
+            return await self._assess_batch(batches[0])
+        semaphore = asyncio.Semaphore(self.max_concurrency)
+
+        async def _run_batch(
+            batch: list[JobCandidate],
+        ) -> dict[str, JobEnrichmentAssessment]:
+            async with semaphore:
+                return await self._assess_batch(batch)
+
+        batch_results = await asyncio.gather(*(_run_batch(batch) for batch in batches))
         results: dict[str, JobEnrichmentAssessment] = {}
-        for start in range(0, len(values), self.batch_size):
-            batch = values[start : start + self.batch_size]
-            results.update(await self._assess_batch(batch))
+        for item in batch_results:
+            results.update(item)
         return results
 
     async def _assess_batch(

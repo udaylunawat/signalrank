@@ -186,16 +186,20 @@ export const api = {
   },
 
   jobs: {
-    list: (token: string, params: JobListParams = {}) => {
+    list: (
+      token: string,
+      params: JobListParams & { run_id?: string } = {},
+      options: { signal?: AbortSignal } = {},
+    ) => {
       const query = new URLSearchParams();
       Object.entries(params).forEach(([key, value]) => {
         if (value !== undefined && value !== "") query.set(key, String(value));
       });
       const suffix = query.size ? `?${query.toString()}` : "";
-      return request<JobsResponse>(`/api/jobs${suffix}`, { token });
+      return request<JobsResponse>(`/api/jobs${suffix}`, { token, signal: options.signal });
     },
-    get: (token: string, id: string) =>
-      request<JobDetail>(`/api/jobs/${id}`, { token }),
+    get: (token: string, id: string, options: { signal?: AbortSignal } = {}) =>
+      request<JobDetail>(`/api/jobs/${id}`, { token, signal: options.signal }),
     exportCsv: (token: string) =>
       download("/api/jobs/export.csv", token, "signalrank-jobs.csv"),
     feedback: (
@@ -223,6 +227,68 @@ export const api = {
       request<Run>("/api/runs/latest", { token }),
     status: (token: string, runId: string) =>
       request<Run>(`/api/runs/${runId}/status`, { token }),
+    subscribeEvents: async (
+      token: string,
+      runId: string,
+      onEvent: (eventName: string, payload: Record<string, unknown>) => void,
+      options: { signal?: AbortSignal } = {},
+    ) => {
+      const res = await fetch(`${baseUrl()}/api/runs/${runId}/events`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "text/event-stream",
+        },
+        cache: "no-store",
+        signal: options.signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new ApiError(res.status, await errorDetail(res));
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let currentEvent = "message";
+      let dataLines: string[] = [];
+
+      const flush = () => {
+        if (dataLines.length === 0) {
+          currentEvent = "message";
+          return;
+        }
+        const raw = dataLines.join("\n");
+        dataLines = [];
+        const eventName = currentEvent;
+        currentEvent = "message";
+        try {
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          onEvent(eventName, parsed);
+        } catch {
+          // Ignore malformed JSON frames
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          flush();
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (line === "") {
+            flush();
+          } else if (line.startsWith(":")) {
+            // Heartbeat comment
+          } else if (line.startsWith("event:")) {
+            currentEvent = line.slice(6).trim() || "message";
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+      }
+    },
   },
 
   applications: {

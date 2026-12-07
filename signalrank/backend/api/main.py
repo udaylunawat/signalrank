@@ -2,6 +2,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
+from batch.ingest import shutdown_jobspy_pools
 from batch.worker import worker_loop
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,23 +23,43 @@ from api.routes import (
 )
 
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+async def _prewarm_embeddings() -> None:
+    try:
+        from domain.embeddings import prewarm_engine
+
+        await prewarm_engine()
+        logger.info("Embedding engine pre-warmed during startup")
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("Embedding engine pre-warm skipped", exc_info=True)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await initialize_database()
+    prewarm_task = asyncio.create_task(
+        _prewarm_embeddings(), name="signalrank-embedding-prewarm"
+    )
     worker_task = asyncio.create_task(
         worker_loop(AsyncSessionLocal), name="signalrank-durable-worker"
     )
+    app.state.prewarm_task = prewarm_task
     app.state.worker_task = worker_task
     try:
         yield
     finally:
+        prewarm_task.cancel()
         worker_task.cancel()
-        try:
-            await worker_task
-        except asyncio.CancelledError:
-            pass
+        for task in (prewarm_task, worker_task):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        shutdown_jobspy_pools()
 
 
 app = FastAPI(title="SignalRank API", version="0.1.0", lifespan=lifespan)

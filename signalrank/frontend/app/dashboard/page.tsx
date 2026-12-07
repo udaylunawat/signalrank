@@ -102,19 +102,24 @@ export default function DashboardPage() {
     };
   }, [token]);
 
+  const isRunActive = Boolean(runStatus && ACTIVE_STATUSES.has(runStatus));
+
   useEffect(() => {
-    if (!token || !runId || !runStatus || !ACTIVE_STATUSES.has(runStatus)) return;
+    if (!token || !runId || !isRunActive) return;
     const activeRunId = runId;
     let active = true;
+    let sawComplete = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
 
-    async function poll() {
+    async function pollFallback() {
+      if (!active) return;
       try {
         const nextRun = await api.runs.status(token, activeRunId);
         if (!active) return;
         setRun(nextRun);
         if (ACTIVE_STATUSES.has(nextRun.status)) {
-          timeout = setTimeout(poll, 2000);
+          timeout = setTimeout(pollFallback, 2000);
           return;
         }
         await loadJobs();
@@ -122,16 +127,60 @@ export default function DashboardPage() {
           setError(nextRun.failure_reason || nextRun.error_summary || "The search failed before new matches were ready.");
         }
       } catch {
-        if (active) timeout = setTimeout(poll, 4000);
+        if (active) timeout = setTimeout(pollFallback, 4000);
       }
     }
 
-    timeout = setTimeout(poll, 800);
+    api.runs
+      .subscribeEvents(
+        token,
+        activeRunId,
+        (eventName, payload) => {
+          if (!active) return;
+          const payloadStatus = payload.status as Run["status"] | undefined;
+          setRun((prev) => {
+            const nextStatus = payloadStatus ?? prev?.status ?? "running";
+            return {
+              ...(prev ?? ({ run_id: activeRunId, status: nextStatus } as Run)),
+              run_id: activeRunId,
+              status: nextStatus,
+              stage: (payload.stage as string | null | undefined) ?? prev?.stage,
+              progress: (payload.progress as number | null | undefined) ?? prev?.progress,
+              job_count: (payload.job_count as number | null | undefined) ?? prev?.job_count ?? null,
+              error_summary: (payload.error_summary as string | null | undefined) ?? prev?.error_summary,
+              finished_at: (payload.finished_at as string | null | undefined) ?? prev?.finished_at ?? null,
+            };
+          });
+          if (eventName === "phase1_ready" || eventName === "results_updated" || eventName === "complete") {
+            void loadJobs();
+          }
+          if (eventName === "complete") {
+            sawComplete = true;
+            if (payloadStatus === "failed") {
+              setError((payload.error_summary as string | undefined) || "The search failed before new matches were ready.");
+            }
+          }
+        },
+        { signal: controller.signal },
+      )
+      .then(() => {
+        if (active && !sawComplete) {
+          // If stream closed before terminal status, fall back to polling once
+          timeout = setTimeout(pollFallback, 1000);
+        }
+      })
+      .catch(() => {
+        if (active && !controller.signal.aborted && !sawComplete) {
+          timeout = setTimeout(pollFallback, 800);
+        }
+      });
+
     return () => {
       active = false;
+      controller.abort();
       if (timeout) clearTimeout(timeout);
     };
-  }, [loadJobs, runId, runStatus, token]);
+  }, [isRunActive, loadJobs, runId, token]);
 
   const strongMatches = jobsMeta?.strong_count ?? jobs.filter((job) => (job.final_score ?? 0) >= 70).length;
   const needsResume = onboarding?.has_resume === false;

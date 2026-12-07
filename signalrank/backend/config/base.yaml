@@ -3,11 +3,11 @@ version: 2
 embeddings:
   model_name: sentence-transformers/all-MiniLM-L6-v2
   embedding_dim: 384
-  device: cpu
+  device: auto
   batch_size: 128
   text:
     normalize_embeddings: true
-    max_chars: 12000
+    max_chars: 1800
 
 ranking:
   min_semantic_score: 0.20

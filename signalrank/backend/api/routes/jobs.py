@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
@@ -42,13 +42,26 @@ CSV_COLUMNS = (
 )
 
 
-async def _latest_completed_run(db: AsyncSession, user_id: str) -> Run | None:
-    result = await db.execute(
-        select(Run)
-        .where(Run.user_id == user_id, Run.status.in_(("success", "partial")))
-        .order_by(Run.finished_at.desc())
-        .limit(1)
+async def _latest_completed_run(
+    db: AsyncSession, user_id: str, run_id: str | None = None
+) -> Run | None:
+    phase_col = getattr(Run, "phase", None)
+    ready_filter = (
+        or_(
+            Run.status.in_(("success", "partial")),
+            phase_col.in_(("phase1_ready", "phase2_enriching")),
+        )
+        if phase_col is not None
+        else Run.status.in_(("success", "partial"))
     )
+    stmt = select(Run).where(Run.user_id == user_id)
+    if run_id:
+        stmt = stmt.where(Run.id == run_id)
+    else:
+        stmt = stmt.where(ready_filter).order_by(
+            func.coalesce(Run.finished_at, Run.started_at).desc()
+        )
+    result = await db.execute(stmt.limit(1))
     return result.scalar_one_or_none()
 
 
@@ -100,6 +113,14 @@ def _csv_line(values: Any, *, bom: bool = False) -> str:
     return ("\ufeff" if bom else "") + output.getvalue()
 
 
+def _fts_match_query(raw_query: str) -> str | None:
+    tokens = [tok.replace('"', "").strip() for tok in raw_query.split()]
+    tokens = [tok for tok in tokens if len(tok) >= 3]
+    if not tokens:
+        return None
+    return " ".join(f'"{tok}"' for tok in tokens)
+
+
 @router.get("")
 async def list_jobs(
     page: int = Query(1, ge=1),
@@ -108,10 +129,11 @@ async def list_jobs(
     min_score: float | None = Query(None, ge=0, le=100),
     source: str | None = Query(None, max_length=100),
     sort: Literal["match", "newest", "company"] = Query("match"),
+    run_id: str | None = Query(None, max_length=64),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    run = await _latest_completed_run(db, current_user.id)
+    run = await _latest_completed_run(db, current_user.id, run_id=run_id)
     if not run:
         return {
             "jobs": [],
@@ -124,51 +146,31 @@ async def list_jobs(
             "source_counts": {},
         }
 
-    filters = [
+    base_filters = [
         JobResult.run_id == run.id,
         JobResult.user_id == current_user.id,
     ]
-    if q:
-        pattern = f"%{q.strip()}%"
-        filters.append(
-            or_(
-                JobRaw.title.ilike(pattern),
-                JobRaw.company.ilike(pattern),
-                JobRaw.location.ilike(pattern),
-            )
-        )
     if min_score is not None:
-        filters.append(JobResult.final_score >= min_score)
+        base_filters.append(JobResult.final_score >= min_score)
     if source:
-        filters.append(func.lower(JobRaw.site) == source.strip().lower())
+        base_filters.append(func.lower(JobRaw.site) == source.strip().lower())
 
-    total_result = await db.execute(
-        select(func.count())
-        .select_from(JobResult)
-        .join(JobRaw, JobResult.job_id == JobRaw.id)
-        .where(*filters)
-    )
-    total = total_result.scalar()
-
-    strong_result = await db.execute(
-        select(func.count()).where(
-            JobResult.run_id == run.id,
-            JobResult.user_id == current_user.id,
-            JobResult.final_score >= 70,
+    ilike_filter = None
+    fts_filter = None
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        ilike_filter = or_(
+            JobRaw.title.ilike(pattern),
+            JobRaw.company.ilike(pattern),
+            JobRaw.location.ilike(pattern),
         )
-    )
-    strong_count = strong_result.scalar() or 0
-
-    sources_result = await db.execute(
-        select(JobRaw.site, func.count())
-        .select_from(JobResult)
-        .join(JobRaw, JobResult.job_id == JobRaw.id)
-        .where(JobResult.run_id == run.id, JobResult.user_id == current_user.id)
-        .group_by(JobRaw.site)
-    )
-    source_counts = {
-        str(site or "unknown"): count for site, count in sources_result.all()
-    }
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name == "sqlite":
+            fts_q = _fts_match_query(q)
+            if fts_q:
+                fts_filter = text(
+                    "jobs_raw.rowid IN (SELECT rowid FROM jobs_raw_fts WHERE jobs_raw_fts MATCH :fts_q)"
+                ).bindparams(fts_q=fts_q)
 
     if sort == "newest":
         ordering = (JobRaw.date_posted.desc().nullslast(), JobResult.final_score.desc())
@@ -177,53 +179,110 @@ async def list_jobs(
     else:
         ordering = (JobResult.final_score.desc(), JobRaw.date_posted.desc().nullslast())
 
-    results = await db.execute(
-        select(JobResult, JobRaw)
-        .join(JobRaw, JobResult.job_id == JobRaw.id)
-        .options(
-            load_only(
-                JobResult.final_score,
-                JobResult.semantic_score,
-                JobResult.skills_score,
-                JobResult.company_score,
-                JobResult.seniority_score,
-                JobResult.location_score,
-                JobResult.recency_score,
-                JobResult.company_tier,
-                JobResult.company_reputation_confidence,
-                JobResult.company_reputation_rationale,
-                JobResult.explanation,
-                JobResult.is_contract,
-            ),
-            load_only(
-                JobRaw.id,
-                JobRaw.job_url,
-                JobRaw.title,
-                JobRaw.company,
-                JobRaw.location,
-                JobRaw.site,
-                JobRaw.date_posted,
-            ),
+    def _build_query(text_filter):
+        filters = [*base_filters, text_filter] if text_filter is not None else base_filters
+        return (
+            select(
+                JobResult,
+                JobRaw,
+                JobFeedback.value,
+                JobFeedback.reason,
+                func.count().over().label("total_count"),
+            )
+            .join(JobRaw, JobResult.job_id == JobRaw.id)
+            .outerjoin(
+                JobFeedback,
+                (JobFeedback.job_id == JobRaw.id) & (JobFeedback.user_id == current_user.id),
+            )
+            .options(
+                load_only(
+                    JobResult.final_score,
+                    JobResult.semantic_score,
+                    JobResult.skills_score,
+                    JobResult.company_score,
+                    JobResult.seniority_score,
+                    JobResult.location_score,
+                    JobResult.recency_score,
+                    JobResult.company_tier,
+                    JobResult.company_reputation_confidence,
+                    JobResult.company_reputation_rationale,
+                    JobResult.explanation,
+                    JobResult.is_contract,
+                ),
+                load_only(
+                    JobRaw.id,
+                    JobRaw.job_url,
+                    JobRaw.title,
+                    JobRaw.company,
+                    JobRaw.location,
+                    JobRaw.site,
+                    JobRaw.date_posted,
+                ),
+            )
+            .where(*filters)
+            .order_by(*ordering)
+            .offset((page - 1) * limit)
+            .limit(limit)
         )
-        .where(*filters)
-        .order_by(*ordering)
-        .offset((page - 1) * limit)
-        .limit(limit)
-    )
-    rows = results.all()
-    feedback_result = await db.execute(
-        select(JobFeedback.job_id, JobFeedback.value, JobFeedback.reason).where(
-            JobFeedback.user_id == current_user.id,
-            JobFeedback.job_id.in_([job.id for _, job in rows]),
+
+    if fts_filter is not None:
+        try:
+            results = await db.execute(_build_query(fts_filter))
+            rows = results.all()
+        except Exception:
+            results = await db.execute(_build_query(ilike_filter))
+            rows = results.all()
+    else:
+        results = await db.execute(_build_query(ilike_filter))
+        rows = results.all()
+
+    if rows:
+        total = int(rows[0][4])
+    elif page > 1:
+        count_filters = (
+            [*base_filters, ilike_filter] if ilike_filter is not None else base_filters
         )
-    )
-    feedback_by_job = {
-        job_id: {"value": value, "reason": reason}
-        for job_id, value, reason in feedback_result.all()
-    }
+        total_res = await db.execute(
+            select(func.count())
+            .select_from(JobResult)
+            .join(JobRaw, JobResult.job_id == JobRaw.id)
+            .where(*count_filters)
+        )
+        total = int(total_res.scalar() or 0)
+    else:
+        total = 0
+
+    strong_count = getattr(run, "strong_count", None)
+    if strong_count is None:
+        strong_result = await db.execute(
+            select(func.count()).where(
+                JobResult.run_id == run.id,
+                JobResult.user_id == current_user.id,
+                JobResult.final_score >= 70,
+            )
+        )
+        strong_count = strong_result.scalar() or 0
+
+    source_counts = getattr(run, "source_counts_json", None)
+    if source_counts is None:
+        sources_result = await db.execute(
+            select(JobRaw.site, func.count())
+            .select_from(JobResult)
+            .join(JobRaw, JobResult.job_id == JobRaw.id)
+            .where(JobResult.run_id == run.id, JobResult.user_id == current_user.id)
+            .group_by(JobRaw.site)
+        )
+        source_counts = {
+            str(site or "unknown"): count for site, count in sources_result.all()
+        }
 
     jobs = [
-        _job_payload(result, job, feedback_by_job.get(job.id)) for result, job in rows
+        _job_payload(
+            result,
+            job,
+            {"value": fb_value, "reason": fb_reason} if fb_value is not None else None,
+        )
+        for result, job, fb_value, fb_reason, _ in rows
     ]
 
     return {

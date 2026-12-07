@@ -37,6 +37,7 @@ export default function DesktopSetupPage() {
   const [loading, setLoading] = useState(true);
   const [savingKey, setSavingKey] = useState(false);
   const [restoringKey, setRestoringKey] = useState(false);
+  const [skippedProvider, setSkippedProvider] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -80,6 +81,8 @@ export default function DesktopSetupPage() {
           const nextStatus = await refreshStatus(activeToken);
           if (nextStatus.onboarding_complete) {
             window.location.replace("/dashboard");
+          } else if (nextStatus.resume_uploaded) {
+            router.replace("/onboarding");
           }
         }
       } catch (bootError) {
@@ -101,10 +104,10 @@ export default function DesktopSetupPage() {
   }, [ensureSession, refreshStatus, router]);
 
   const activeStep = useMemo(() => {
-    if (!status?.provider_configured) return 0;
-    if (!status.resume_uploaded || !status.onboarding_complete) return 1;
+    if (!status?.provider_configured && !skippedProvider) return 0;
+    if (!status?.resume_uploaded || !status?.onboarding_complete) return 1;
     return 2;
-  }, [status]);
+  }, [skippedProvider, status]);
 
   async function saveProvider(event: React.FormEvent) {
     event.preventDefault();
@@ -293,6 +296,19 @@ export default function DesktopSetupPage() {
                 {savingKey ? "Validating key…" : "Validate and save"}
                 {!savingKey && <ArrowRight data-icon="inline-end" />}
               </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="lg"
+                className="mt-3 h-11 w-full rounded-xl"
+                onClick={() => {
+                  setError("");
+                  setNotice("");
+                  setSkippedProvider(true);
+                }}
+              >
+                Skip for now (use built-in hybrid parser)
+              </Button>
             </form>
           ) : activeStep === 1 ? (
             <form onSubmit={uploadResume} className="mx-auto max-w-xl">
@@ -338,6 +354,20 @@ export default function DesktopSetupPage() {
                 </label>
               )}
 
+              {!status?.provider_configured && (
+                <div className="mt-4 flex items-center justify-between rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs text-muted-foreground">
+                  <span>Using built-in hybrid parser (OpenRouter can be added later in Settings).</span>
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="sm"
+                    className="h-auto p-0 text-xs"
+                    onClick={() => setSkippedProvider(false)}
+                  >
+                    Add key
+                  </Button>
+                </div>
+              )}
               {status?.resume_uploaded ? (
                 <Button
                   type="button"

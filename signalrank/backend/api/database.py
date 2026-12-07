@@ -13,7 +13,7 @@ from sqlalchemy.orm import DeclarativeBase
 from api.config import is_desktop_mode, settings
 
 logger = logging.getLogger(__name__)
-DESKTOP_SCHEMA_VERSION = 4
+DESKTOP_SCHEMA_VERSION = 5
 desktop_writer_lock = asyncio.Lock()
 
 
@@ -38,6 +38,10 @@ def _build_engine(url: str):
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA cache_size=-64000")
+            cursor.execute("PRAGMA temp_store=MEMORY")
+            cursor.execute("PRAGMA mmap_size=268435456")
             cursor.execute(f"PRAGMA busy_timeout={settings.desktop_busy_timeout_ms}")
             cursor.close()
 
@@ -93,6 +97,31 @@ def _backup_before_migration(path: Path, old_version: int) -> Path | None:
 
 async def initialize_database(bind=None) -> None:
     target = bind or engine
+    if target.dialect.name == "postgresql":
+        try:
+            async with target.begin() as connection:
+                await connection.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+                await connection.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_jobs_raw_title_trgm "
+                        "ON jobs_raw USING gin (title gin_trgm_ops)"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_jobs_raw_company_trgm "
+                        "ON jobs_raw USING gin (company gin_trgm_ops)"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_jobs_raw_location_trgm "
+                        "ON jobs_raw USING gin (location gin_trgm_ops)"
+                    )
+                )
+        except Exception as exc:
+            logger.debug("PostgreSQL pg_trgm index initialization skipped: %s", exc)
+        return
     if target.dialect.name != "sqlite":
         return
 
@@ -131,6 +160,78 @@ async def initialize_database(bind=None) -> None:
                 "ON job_results (run_id, user_id, job_id)"
             )
         )
+        # Idempotent Run column migrations for existing SQLite databases
+        cols_result = await connection.execute(text("PRAGMA table_info(runs)"))
+        existing_run_cols = {row[1] for row in cols_result.all()}
+        for col_name, col_ddl in (
+            ("strong_count", "INTEGER"),
+            ("source_counts_json", "TEXT"),
+            ("force_refresh", "BOOLEAN NOT NULL DEFAULT 0"),
+            ("phase", "VARCHAR(32)"),
+        ):
+            if col_name not in existing_run_cols:
+                await connection.execute(
+                    text(f"ALTER TABLE runs ADD COLUMN {col_name} {col_ddl}")
+                )
+
+        # SQLite FTS5 virtual table + sync triggers for fast text search on jobs_raw
+        try:
+            fts_exists = await connection.execute(
+                text(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='jobs_raw_fts'"
+                )
+            )
+            if not fts_exists.first():
+                await connection.execute(
+                    text(
+                        "CREATE VIRTUAL TABLE jobs_raw_fts USING fts5("
+                        "title, company, location, "
+                        "content='jobs_raw', content_rowid='rowid', tokenize='trigram')"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO jobs_raw_fts(rowid, title, company, location) "
+                        "SELECT rowid, COALESCE(title, ''), COALESCE(company, ''), "
+                        "COALESCE(location, '') FROM jobs_raw"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "CREATE TRIGGER IF NOT EXISTS jobs_raw_fts_ai "
+                        "AFTER INSERT ON jobs_raw BEGIN "
+                        "INSERT INTO jobs_raw_fts(rowid, title, company, location) "
+                        "VALUES (new.rowid, COALESCE(new.title, ''), "
+                        "COALESCE(new.company, ''), COALESCE(new.location, '')); "
+                        "END"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "CREATE TRIGGER IF NOT EXISTS jobs_raw_fts_ad "
+                        "AFTER DELETE ON jobs_raw BEGIN "
+                        "INSERT INTO jobs_raw_fts(jobs_raw_fts, rowid, title, company, location) "
+                        "VALUES ('delete', old.rowid, COALESCE(old.title, ''), "
+                        "COALESCE(old.company, ''), COALESCE(old.location, '')); "
+                        "END"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "CREATE TRIGGER IF NOT EXISTS jobs_raw_fts_au "
+                        "AFTER UPDATE OF title, company, location ON jobs_raw BEGIN "
+                        "INSERT INTO jobs_raw_fts(jobs_raw_fts, rowid, title, company, location) "
+                        "VALUES ('delete', old.rowid, COALESCE(old.title, ''), "
+                        "COALESCE(old.company, ''), COALESCE(old.location, '')); "
+                        "INSERT INTO jobs_raw_fts(rowid, title, company, location) "
+                        "VALUES (new.rowid, COALESCE(new.title, ''), "
+                        "COALESCE(new.company, ''), COALESCE(new.location, '')); "
+                        "END"
+                    )
+                )
+        except Exception as exc:
+            logger.debug("SQLite FTS5 initialization skipped: %s", exc)
         await connection.execute(
             text(
                 "CREATE TABLE IF NOT EXISTS desktop_schema_version "

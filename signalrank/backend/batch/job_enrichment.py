@@ -1,5 +1,6 @@
 import hashlib
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -105,6 +106,7 @@ async def enrich_job_postings(
     *,
     ttl_days: int = 30,
     max_jobs: int | None = 24,
+    job_ids: Sequence[str] | None = None,
 ) -> JobEnrichmentResult:
     """Cache a candidate-independent reading of fresh job descriptions.
 
@@ -112,14 +114,32 @@ async def enrich_job_postings(
     reinterpret this as a negative fit signal.
     """
 
-    statement = (
-        select(JobRaw)
-        .where(JobRaw.active.is_(True))
-        .order_by(JobRaw.last_seen.desc(), JobRaw.id)
-    )
-    if max_jobs is not None:
-        statement = statement.limit(max(0, max_jobs))
-    jobs = list((await db.execute(statement)).scalars())
+    if job_ids is not None:
+        target_ids = list(dict.fromkeys(str(jid) for jid in job_ids if jid))
+        if max_jobs is not None:
+            target_ids = target_ids[: max(0, max_jobs)]
+        if not target_ids:
+            return JobEnrichmentResult()
+        by_id: dict[str, JobRaw] = {}
+        for start in range(0, len(target_ids), 200):
+            chunk = target_ids[start : start + 200]
+            rows = (
+                await db.execute(
+                    select(JobRaw).where(JobRaw.id.in_(chunk), JobRaw.active.is_(True))
+                )
+            ).scalars()
+            for job in rows:
+                by_id[str(job.id)] = job
+        jobs = [by_id[jid] for jid in target_ids if jid in by_id]
+    else:
+        statement = (
+            select(JobRaw)
+            .where(JobRaw.active.is_(True))
+            .order_by(JobRaw.last_seen.desc(), JobRaw.id)
+        )
+        if max_jobs is not None:
+            statement = statement.limit(max(0, max_jobs))
+        jobs = list((await db.execute(statement)).scalars())
     if not jobs:
         return JobEnrichmentResult()
 
