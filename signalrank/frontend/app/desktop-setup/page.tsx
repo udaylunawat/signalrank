@@ -186,7 +186,7 @@ export default function DesktopSetupPage() {
       <div className="mx-auto w-full max-w-5xl">
         <header className="flex items-center justify-between">
           <Brand />
-          <span className="rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800">
+          <span className="rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300">
             Local desktop
           </span>
         </header>
@@ -216,7 +216,7 @@ export default function DesktopSetupPage() {
                   activeStep === index
                     ? "border-primary/25 bg-primary/7 text-primary"
                     : activeStep > index
-                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
                       : "border-border bg-white/60 text-muted-foreground",
                 )}
               >
@@ -277,7 +277,7 @@ export default function DesktopSetupPage() {
                   required
                 />
               </div>
-              <div className="mt-4 flex gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+              <div className="mt-4 flex gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200">
                 <ShieldCheck className="mt-0.5 size-4 shrink-0" />
                 <p>
                   Resume text used for AI parsing is sent to OpenRouter. Deterministic
@@ -395,7 +395,7 @@ export default function DesktopSetupPage() {
             </form>
           ) : (
             <div className="mx-auto max-w-xl text-center">
-              <span className="mx-auto grid size-12 place-items-center rounded-2xl bg-emerald-50 text-emerald-700">
+              <span className="mx-auto grid size-12 place-items-center rounded-2xl bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
                 <Check className="size-5" />
               </span>
               <h2 className="mt-5 text-xl font-semibold tracking-[-0.03em]">

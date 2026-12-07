@@ -27,7 +27,7 @@ const navigation = [
 export function Brand({ compact = false }: { compact?: boolean }) {
   return (
     <Link href="/dashboard" className="flex items-center gap-2.5" aria-label="SignalRank home">
-      <span className="grid size-9 place-items-center rounded-xl bg-primary text-primary-foreground shadow-[0_8px_20px_rgba(89,73,205,0.25)]">
+      <span className="grid size-9 place-items-center rounded-xl bg-primary text-primary-foreground shadow-[0_8px_20px_rgba(89,73,205,0.25)] dark:bg-white/10 dark:text-white dark:shadow-none dark:ring-1 dark:ring-white/15">
         <Sparkles className="size-4" strokeWidth={2.4} />
       </span>
       {!compact && (
@@ -112,7 +112,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen lg:grid lg:grid-cols-[236px_minmax(0,1fr)]">
-      <aside className="sticky top-0 hidden h-screen border-r border-border/70 bg-white/72 px-4 py-5 backdrop-blur-xl dark:bg-sidebar/85 lg:flex lg:flex-col">
+      <aside className="sticky top-0 hidden h-screen border-r border-border/70 bg-white/72 px-4 py-5 backdrop-blur-xl dark:border-white/[0.08] dark:bg-[#0E1117] dark:backdrop-blur-none lg:flex lg:flex-col">
         <div className="px-2">
           <Brand />
         </div>
@@ -129,8 +129,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                 className={cn(
                   "flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors",
                   active
-                    ? "bg-primary/9 text-primary"
-                    : "text-muted-foreground hover:bg-white hover:text-foreground dark:hover:bg-muted"
+                    ? "bg-primary/9 text-primary dark:bg-white/[0.08] dark:text-white dark:ring-1 dark:ring-white/[0.08]"
+                    : "text-muted-foreground hover:bg-white hover:text-foreground dark:hover:bg-white/[0.04] dark:hover:text-zinc-100"
                 )}
               >
                 <Icon className="size-4" strokeWidth={active ? 2.3 : 1.9} />
@@ -140,7 +140,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           })}
         </nav>
 
-        <div className="mt-auto rounded-2xl border border-border/70 bg-white/75 p-3 dark:bg-card/80">
+        <div className="mt-auto rounded-2xl border border-border/70 bg-white/75 p-3 dark:border-white/[0.08] dark:bg-[#12161F]">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
               <p className="truncate text-xs font-medium text-foreground">

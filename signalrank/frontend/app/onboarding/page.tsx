@@ -331,7 +331,7 @@ export default function OnboardingPage() {
           </p>
           <div className="mt-8 space-y-3 text-sm text-muted-foreground">
             <div className="flex items-center gap-3">
-              <span className="grid size-8 place-items-center rounded-xl bg-emerald-50 text-emerald-700">
+              <span className="grid size-8 place-items-center rounded-xl bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
                 <ShieldCheck className="size-4" />
               </span>
               {desktopMode
@@ -339,7 +339,7 @@ export default function OnboardingPage() {
                 : "Your resume stays private to your account"}
             </div>
             <div className="flex items-center gap-3">
-              <span className="grid size-8 place-items-center rounded-xl bg-indigo-50 text-indigo-700">
+              <span className="grid size-8 place-items-center rounded-xl bg-indigo-50 text-indigo-700 dark:bg-sky-500/15 dark:text-sky-300">
                 <Check className="size-4" />
               </span>
               Any role title works—there is no fixed role catalog
@@ -421,7 +421,7 @@ export default function OnboardingPage() {
               </div>
 
               {needsExtractionRetry && (
-                <div className="mt-5 flex flex-col gap-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between">
+                <div className="mt-5 flex flex-col gap-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex gap-3">
                     <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                     <p>

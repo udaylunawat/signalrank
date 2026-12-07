@@ -38,9 +38,9 @@ function scoreMeta(score: number | null) {
   if (value == null) {
     return { value: "—", label: "Unscored", tone: "bg-muted text-muted-foreground" };
   }
-  if (value >= 80) return { value, label: "Excellent", tone: "bg-emerald-50 text-emerald-700" };
-  if (value >= 65) return { value, label: "Strong", tone: "bg-indigo-50 text-indigo-700" };
-  return { value, label: "Possible", tone: "bg-amber-50 text-amber-700" };
+  if (value >= 80) return { value, label: "Excellent", tone: "bg-emerald-50 text-emerald-700 border border-emerald-200/70 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30" };
+  if (value >= 65) return { value, label: "Strong", tone: "bg-indigo-50 text-indigo-700 border border-indigo-200/70 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30" };
+  return { value, label: "Possible", tone: "bg-amber-50 text-amber-700 border border-amber-200/70 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30" };
 }
 
 function postedLabel(value: string | null) {

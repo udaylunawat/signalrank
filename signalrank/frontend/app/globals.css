@@ -86,37 +86,37 @@
 }
 
 .dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
+  --background: #0a0c10;
+  --foreground: #f3f5f8;
+  --card: #12161f;
+  --card-foreground: #f3f5f8;
+  --popover: #12161f;
+  --popover-foreground: #f3f5f8;
+  --primary: #f3f5f8;
+  --primary-foreground: #0a0c10;
+  --secondary: #171c28;
+  --secondary-foreground: #f3f5f8;
+  --muted: #171c28;
+  --muted-foreground: #94a3b8;
+  --accent: #1c2230;
+  --accent-foreground: #f3f5f8;
   --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
+  --border: rgba(255, 255, 255, 0.08);
+  --input: rgba(255, 255, 255, 0.12);
+  --ring: rgba(148, 163, 184, 0.45);
   --chart-1: oklch(0.87 0 0);
   --chart-2: oklch(0.556 0 0);
   --chart-3: oklch(0.439 0 0);
   --chart-4: oklch(0.371 0 0);
   --chart-5: oklch(0.269 0 0);
-  --sidebar: oklch(0.205 0 0);
-  --sidebar-foreground: oklch(0.985 0 0);
+  --sidebar: #0e1117;
+  --sidebar-foreground: #f3f5f8;
   --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.556 0 0);
+  --sidebar-primary-foreground: #f3f5f8;
+  --sidebar-accent: rgba(255, 255, 255, 0.08);
+  --sidebar-accent-foreground: #f3f5f8;
+  --sidebar-border: rgba(255, 255, 255, 0.08);
+  --sidebar-ring: rgba(148, 163, 184, 0.45);
 }
 
 @layer base {
@@ -129,6 +129,9 @@
       radial-gradient(circle at 8% 0%, oklch(0.93 0.055 275 / 0.7), transparent 28rem),
       radial-gradient(circle at 96% 8%, oklch(0.95 0.04 180 / 0.45), transparent 24rem);
     background-attachment: fixed;
+  }
+  .dark body {
+    background-image: radial-gradient(circle at 8% 0%, rgba(99, 102, 241, 0.045), transparent 32rem);
   }
   html {
     @apply font-sans;
@@ -145,9 +148,10 @@
   }
 
   .dark .surface-panel {
-    background-color: color-mix(in oklab, var(--card) 92%, transparent);
-    border-color: var(--border);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 14px 40px rgba(0, 0, 0, 0.35);
+    background-color: #12161f;
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: 0 1px 0 0 rgba(255, 255, 255, 0.04) inset, 0 12px 32px rgba(0, 0, 0, 0.45);
+    backdrop-filter: none;
   }
 
   .page-title {

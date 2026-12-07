@@ -22,7 +22,7 @@ export default function AuthShell({
     <main className="grid min-h-screen lg:grid-cols-[minmax(0,0.95fr)_minmax(520px,1.05fr)]">
       <section className="relative hidden overflow-hidden bg-[#17152d] px-12 py-10 text-white lg:flex lg:flex-col">
         <div className="absolute -left-32 top-36 size-96 rounded-full bg-primary/35 blur-3xl" />
-        <div className="absolute -right-32 bottom-12 size-80 rounded-full bg-emerald-400/20 blur-3xl" />
+        <div className="absolute -right-32 bottom-12 size-80 rounded-full bg-emerald-400/20 blur-3xl dark:bg-emerald-500/5" />
         <div className="relative [&_a]:text-white">
           <Brand />
         </div>
