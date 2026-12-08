@@ -31,6 +31,41 @@ npm run build
 
 On this `feat/autoapply-2027` branch, the standalone AutoApply 2027 workspace lives at the repository root in [`autoapply/`](autoapply/). See the step-by-step **[Setup, Signup, Login & Usage Guide (`autoapply/SETUP_GUIDE.md`)](autoapply/SETUP_GUIDE.md)** and [`autoapply/README.md`](autoapply/README.md) to get started.
 
+### Quick Start (One Command — Windows & macOS)
+
+Run AutoApply from inside `autoapply/` with a single command (works identically from repo root as `node autoapply/apply.mjs ...` or via `npm run apply -- ...`):
+
+**1. Safe Dry-Run Preflight (default — reviews & checks before applying):**
+
+```powershell
+# Windows (PowerShell)
+cd autoapply
+node apply.mjs --resume C:\path\to\resume.pdf
+# or: npm run apply -- --resume C:\path\to\resume.pdf
+```
+
+```bash
+# macOS / Linux (zsh/bash)
+cd autoapply
+node apply.mjs --resume ~/path/to/resume.pdf
+# or: npm run apply -- --resume ~/path/to/resume.pdf
+```
+
+This single command starts the local **Assistance Dashboard** (`http://127.0.0.1:4317`), launches a managed sandboxed Chrome window (automatically enabling 1-tab **Low Memory Mode** on `≤ 8 GB` RAM hosts), preserves your existing `pilot-ledger.json` (or opens **Preferences** on first run to confirm your verified Name, Email, and facts), and lets you review/approve everything before any live submission.
+
+**2. Live Authorized Run:**
+
+```bash
+node apply.mjs --resume ~/path/to/resume.pdf --execute --sites naukri,instahyre,hirist,cutshort --per-site-limit 5 --query "senior sdet" --location bengaluru
+```
+
+**Key optional flags:**
+- `--attach` / `--cdp-url <ws>`: Reuse your already logged-in Chrome via loopback CDP (`127.0.0.1:9222`).
+- `--pilot-dir <dir>`: Point at an existing or custom private pilot directory (default `private/pilot`).
+- `--profile-import <export.json>`: Import a sanitized Dashboard preferences export for fast 2nd-laptop setup.
+- `--allow-approximate-timestamps`: Allow portals that omit exact feed timestamps (e.g., Instahyre/Hirist) when `--max-age-hours` is active.
+- `--low-memory` / `--no-low-memory`: Force 1-tab sequential Low Memory Mode on or off explicitly.
+
 - **Portals, Human Gates & CDP Automation**: Guarded Chromium CDP adapters (`autoapply/pilot_adapters/`) for **Hirist**, **Naukri**, **Cutshort**, and **Instahyre**, with unified pause-and-resume human-gate handling (`detectHumanGate` / `pauseForHumanGate`) that alerts the user for login/relogin, mobile OTP, and CAPTCHA/Turnstile instead of skipping or bypassing.
 - **Speed, Anti-Block Rate Limiting & Self-Healing**: Per-portal AIMD rate governor (`autoapply/rate_governor.mjs`) honoring `Retry-After` with isolated circuit breakers, `15 min` session identity caching, ranked self-healing locator ladders + drift alerts, read-only auto-reconciler, zero-reload feed discovery with job filters, cross-portal parallel lanes (`1` reused tab/portal), and multi-job authorized batches (`1..25`).
 - **Local Web Dashboard, Preferences, Saved Q&A Bank & OpenRouter Semantic Cache**: Standalone loopback-only UI (`node autoapply/scripts/dashboard_server.mjs --pilot-dir <dir>`) featuring a **Live Assistance Inbox** (bridged via `--dashboard-url` with Sound/Desktop alerts), live Portal Health/Budget strip, editable **Candidate Preferences** (Current/Fixed/Variable/Expected CTC, notice period, locations, work mode, skill years, job filters, sanitized JSON Export/Import), an auto-saved **Form Q&A Bank**, and a zero-PII **OpenRouter Semantic Mapping & Catalog Cache** (`autoapply/openrouter_cache.mjs`, resolving cached `question → fact_id` pointers live & offline with alias learning and polarity guards).

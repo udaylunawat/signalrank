@@ -958,3 +958,179 @@ test('P1-34: handover store rejects duplicate tokens with 409, supports DELETE c
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('one-command hooks: onControl delivery, setRunStatus state + SSE run_progress, EADDRINUSE ephemeral fallback, and job_filters preferences', async () => {
+  const { dir, ledgerPath } = createSyntheticPilotDir();
+  const srv1 = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
+  let srv2 = null;
+  try {
+    // 1. EADDRINUSE fails by default, recovers cleanly with fallbackToEphemeralPort: true
+    await assert.rejects(
+      () => startDashboardServer({ pilotDir: dir, ledgerPath, port: srv1.port, fallbackToEphemeralPort: false }),
+      (err) => err?.code === 'EADDRINUSE',
+    );
+    srv2 = await startDashboardServer({ pilotDir: dir, ledgerPath, port: srv1.port, fallbackToEphemeralPort: true });
+    assert.notEqual(srv2.port, srv1.port);
+    assert.ok(srv2.port > 0);
+    assert.equal(srv2.url, `http://127.0.0.1:${srv2.port}`);
+
+    // 2. onControl fires immediately on POST /api/control + unsubscribe works + /api/control/poll remains backward compatible
+    const received = [];
+    const unsubscribe = srv1.onControl((item) => received.push(item));
+    const ctrlRes = await fetch(`${srv1.url}/api/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'dry_run', payload: { sites: ['naukri'] } }),
+    });
+    assert.equal(ctrlRes.status, 201);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].action, 'dry_run');
+    assert.deepEqual(received[0].payload, { sites: ['naukri'] });
+
+    const polled = await (await fetch(`${srv1.url}/api/control/poll`)).json();
+    assert.equal(polled.controls.length, 1);
+    assert.equal(polled.controls[0].action, 'dry_run');
+
+    unsubscribe();
+    await fetch(`${srv1.url}/api/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'pause_portal', payload: { site: 'naukri' } }),
+    });
+    assert.equal(received.length, 1, 'Unsubscribed onControl listener must not receive further events');
+
+    // 3. setRunStatus updates /api/state and broadcasts SSE run_progress
+    const sseChunkPromise = new Promise((resolveSse, rejectSse) => {
+      const req = http.get(`${srv1.url}/api/events`, (res) => {
+        let buf = '';
+        res.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          if (buf.includes('event: run_progress') && buf.includes('"phase":"discovering"')) {
+            req.destroy();
+            resolveSse(buf);
+          }
+        });
+      });
+      req.on('error', (err) => {
+        if (err?.code !== 'ECONNRESET') rejectSse(err);
+      });
+      setTimeout(() => {
+        req.destroy();
+        rejectSse(new Error('Timed out waiting for SSE run_progress'));
+      }, 4000);
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    const snap = srv1.setRunStatus({
+      active: true,
+      phase: 'discovering',
+      mode: 'dry_run',
+      site: 'naukri',
+      low_memory_mode: true,
+      portals: { naukri: { status: 'discovering' } },
+    });
+    assert.equal(snap.active, true);
+    assert.equal(snap.phase, 'discovering');
+    assert.equal(snap.low_memory_mode, true);
+
+    const sseText = await sseChunkPromise;
+    assert.match(sseText, /event: run_progress/);
+    assert.match(sseText, /"site":"naukri"/);
+
+    const stateAfterStatus = await (await fetch(`${srv1.url}/api/state`)).json();
+    assert.equal(stateAfterStatus.run_status.active, true);
+    assert.equal(stateAfterStatus.run_status.phase, 'discovering');
+    assert.equal(stateAfterStatus.run_status.site, 'naukri');
+    assert.equal(stateAfterStatus.run_status.low_memory_mode, true);
+    assert.equal(stateAfterStatus.run_status.portals.naukri.status, 'discovering');
+
+    // 4. PUT /api/preferences persists direct_only, max_age_hours, and require_exact_timestamp
+    const prefRes = await fetch(`${srv1.url}/api/preferences`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jobFilters: {
+          min_salary_lpa: 22,
+          direct_only: true,
+          max_age_hours: 24,
+          require_exact_timestamp: true,
+        },
+      }),
+    });
+    assert.equal(prefRes.status, 200);
+    const prefBody = await prefRes.json();
+    assert.equal(prefBody.job_filters.direct_only, true);
+    assert.equal(prefBody.job_filters.max_age_hours, 24);
+    assert.equal(prefBody.job_filters.require_exact_timestamp, true);
+
+    const stateAfterPrefs = await (await fetch(`${srv1.url}/api/state`)).json();
+    assert.equal(stateAfterPrefs.job_filters.direct_only, true);
+    assert.equal(stateAfterPrefs.job_filters.max_age_hours, 24);
+    assert.equal(stateAfterPrefs.job_filters.require_exact_timestamp, true);
+  } finally {
+    if (srv2) await srv2.close();
+    await srv1.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dashboard UI auto-opens Preferences onboarding when identity missing, saves new filters, and renders live run_status banner', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'autoapply-dashboard-onboard-'));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: '',
+    email: '',
+    candidate_facts: {},
+    job_filters: { direct_only: true, max_age_hours: 24, require_exact_timestamp: true },
+    sites: {},
+    playwright_attempts: [],
+    reconciliations: [],
+    saved_form_answers: [],
+  }, null, 2));
+
+  const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
+  const browser = await chromium.launch(browserOptions({ headless: true }));
+  try {
+    const page = await browser.newPage();
+    await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
+
+    // Auto-opened Preferences view with first-run banner and pre-checked filters
+    await page.locator('#view-preferences.active').waitFor({ state: 'visible', timeout: 5000 });
+    assert.equal(await page.locator('#firstRunOnboardingBanner').isVisible(), true);
+    assert.equal(await page.locator('#prefDirectOnly').isChecked(), true);
+    assert.equal(await page.locator('#prefRequireExactTs').isChecked(), true);
+    assert.equal(await page.locator('#prefMaxAgeHours').inputValue(), '24');
+
+    // Fill identity + tweak max_age_hours and save
+    await page.fill('#prefCandidate', 'Alex Example');
+    await page.fill('#prefEmail', 'alex.example@example.invalid');
+    await page.fill('#prefMaxAgeHours', '12');
+    await page.click('#savePrefsTopBtn');
+    await page.waitForFunction(() => document.getElementById('firstRunOnboardingBanner')?.style.display === 'none', null, { timeout: 5000 });
+
+    const savedLedger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    assert.equal(savedLedger.candidate, 'Alex Example');
+    assert.equal(savedLedger.email, 'alex.example@example.invalid');
+    assert.equal(savedLedger.job_filters.max_age_hours, 12);
+    assert.equal(savedLedger.job_filters.direct_only, true);
+    assert.equal(savedLedger.job_filters.require_exact_timestamp, true);
+
+    // Switch to Overview and verify live SSE run_progress updates #runStatusBanner
+    await page.click('button[data-view="overview"]');
+    srv.setRunStatus({
+      active: true,
+      phase: 'applying',
+      mode: 'execute',
+      site: 'naukri',
+      low_memory_mode: true,
+      portals: { naukri: { status: 'ready' } },
+    });
+    await page.locator('#runStatusBanner').waitFor({ state: 'visible', timeout: 5000 });
+    assert.equal(await page.locator('#runStatusModePill').innerText(), 'Live Authorized Run');
+    assert.equal(await page.locator('#runStatusSitePill').innerText(), 'Portal: naukri');
+    assert.equal(await page.locator('#runStatusLowMemPill').isVisible(), true);
+  } finally {
+    await browser.close();
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

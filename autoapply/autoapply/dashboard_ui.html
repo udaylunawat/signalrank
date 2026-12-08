@@ -676,6 +676,19 @@
           </div>
         </div>
 
+        <div class="card" id="runStatusBanner" style="display:none; margin-bottom:18px; border-left:4px solid var(--primary);">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
+            <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+              <strong style="font-size:13.5px;" id="runStatusTitle">Idle</strong>
+              <span class="pill pill-primary" id="runStatusModePill">Dry-Run Preflight</span>
+              <span class="pill pill-muted" id="runStatusPhasePill">idle</span>
+              <span class="pill pill-warning" id="runStatusSitePill" style="display:none;"></span>
+              <span class="pill pill-muted" id="runStatusLowMemPill" style="display:none;">Low Memory (1-tab)</span>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;" id="runStatusPortals"></div>
+          </div>
+        </div>
+
         <div class="quick-controls" id="quickControlsBar">
           <div style="display:flex; align-items:center; gap:10px;">
             <strong style="font-size:13.5px;">Quick Controls</strong>
@@ -844,6 +857,13 @@
             <button class="btn" id="importProfileBtn" type="button">Import JSON</button>
             <input type="file" id="importProfileFile" accept="application/json,.json" hidden />
             <button class="btn btn-primary" id="savePrefsTopBtn" type="button">Save Preferences</button>
+          </div>
+        </div>
+
+        <div class="card" id="firstRunOnboardingBanner" style="display:none; margin-bottom:18px; border-left:4px solid var(--warning); background:var(--warning-soft);">
+          <div style="font-weight:700; font-size:14px; margin-bottom:4px;">First-Run Setup — Confirm Your Verified Profile</div>
+          <div style="font-size:13px; color:var(--text-muted);">
+            Confirm your Full Name, Email, and core facts (CTC, notice period, city, experience) below, then click <strong>Save Preferences</strong> to continue. AutoApply never invents candidate facts from your résumé.
           </div>
         </div>
 
@@ -1066,6 +1086,20 @@
                 <label for="prefExcludedKeywords">Excluded Title Keywords (comma-separated)</label>
                 <input type="text" id="prefExcludedKeywords" placeholder="e.g. Intern, Contract, PHP" />
               </div>
+              <div class="field">
+                <label for="prefMaxAgeHours">Max Posting Age (Hours)</label>
+                <input type="number" id="prefMaxAgeHours" min="0" step="1" placeholder="e.g. 24 (blank = any)" />
+              </div>
+              <div class="field">
+                <label class="toggle-row" for="prefDirectOnly" style="margin-top:18px; padding-top:0; border-top:none;">
+                  <input type="checkbox" id="prefDirectOnly" />
+                  <span>Direct-Only Apply (block external ATS redirects)</span>
+                </label>
+                <label class="toggle-row" for="prefRequireExactTs" style="margin-top:8px; padding-top:8px;">
+                  <input type="checkbox" id="prefRequireExactTs" />
+                  <span>Require Exact Publication Timestamp (fail closed)</span>
+                </label>
+              </div>
             </div>
           </div>
 
@@ -1218,6 +1252,7 @@
         data: null,
         activeView: 'overview',
         editingQaId: null,
+        initialOnboardingChecked: false,
       };
 
       const el = (id) => document.getElementById(id);
@@ -1410,8 +1445,57 @@
         return row;
       }
 
+      function renderRunStatus(rs) {
+        const banner = el('runStatusBanner');
+        if (!banner) return;
+        const hasStatus = Boolean(
+          rs && typeof rs === 'object' && (
+            rs.active ||
+            (rs.phase && rs.phase !== 'idle') ||
+            (rs.portals && Object.keys(rs.portals).length > 0)
+          ),
+        );
+        if (!hasStatus) {
+          banner.style.display = 'none';
+          return;
+        }
+        banner.style.display = 'block';
+        const isLive = rs.mode === 'execute' || rs.mode === 'live' || rs.mode === 'live_execute';
+        el('runStatusTitle').textContent = rs.active ? 'AutoApply Running' : 'Last Run Status';
+        const modePill = el('runStatusModePill');
+        modePill.textContent = isLive ? 'Live Authorized Run' : 'Dry-Run Preflight';
+        modePill.className = `pill ${isLive ? 'pill-warning' : 'pill-primary'}`;
+
+        const phasePill = el('runStatusPhasePill');
+        phasePill.textContent = String(rs.phase || 'idle');
+        phasePill.className = `pill ${rs.active ? 'pill-success' : 'pill-muted'}`;
+
+        const sitePill = el('runStatusSitePill');
+        if (rs.site) {
+          sitePill.style.display = 'inline-flex';
+          sitePill.textContent = `Portal: ${rs.site}`;
+        } else {
+          sitePill.style.display = 'none';
+        }
+
+        const lowMemPill = el('runStatusLowMemPill');
+        lowMemPill.style.display = rs.low_memory_mode ? 'inline-flex' : 'none';
+
+        const portalsEl = el('runStatusPortals');
+        portalsEl.replaceChildren();
+        const portals = rs.portals && typeof rs.portals === 'object' ? Object.entries(rs.portals) : [];
+        for (const [siteName, info] of portals) {
+          const pill = document.createElement('span');
+          const st = typeof info === 'string' ? info : (info?.status || 'pending');
+          pill.className = `pill ${st === 'submitted' || st === 'ready' || st === 'done' ? 'pill-success' : st === 'auth_required' || st === 'paused' ? 'pill-warning' : 'pill-muted'}`;
+          pill.textContent = `${siteName}: ${st}`;
+          portalsEl.appendChild(pill);
+        }
+      }
+
       function renderOverview() {
         const d = state.data || {};
+        renderRunStatus(d.run_status);
         el('overviewPathSub').textContent = d.ledger_path || 'Loopback control plane';
         el('candidateLabel').textContent = d.candidate ? `${d.candidate}${d.email ? ` (${d.email})` : ''}` : 'No candidate set';
 
@@ -2147,6 +2231,15 @@
         el('prefExcludedCompanies').value = toListString(jf.excluded_companies);
         el('prefExcludedKeywords').value = toListString(jf.excluded_title_keywords);
         el('prefMinSalaryLpa').value = jf.min_salary_lpa ?? '';
+        el('prefMaxAgeHours').value = jf.max_age_hours ?? '';
+        el('prefDirectOnly').checked = jf.direct_only === true;
+        el('prefRequireExactTs').checked = jf.require_exact_timestamp === true;
+
+        const onboardingBanner = el('firstRunOnboardingBanner');
+        if (onboardingBanner) {
+          const needsOnboarding = !String(d.candidate || '').trim() || !String(d.email || '').trim();
+          onboardingBanner.style.display = needsOnboarding ? 'block' : 'none';
+        }
       }
 
       function renderQaBank() {
@@ -2496,6 +2589,12 @@
         renderPreferences();
         renderQaBank();
         renderOpenRouterCache();
+        if (!state.initialOnboardingChecked) {
+          state.initialOnboardingChecked = true;
+          if (!String(state.data?.candidate || '').trim() || !String(state.data?.email || '').trim()) {
+            switchView('preferences');
+          }
+        }
       }
 
       async function savePreferences(e) {
@@ -2555,6 +2654,11 @@
             min_salary_lpa: el('prefMinSalaryLpa').value.trim() === ''
               ? null
               : Number(el('prefMinSalaryLpa').value.trim()),
+            max_age_hours: el('prefMaxAgeHours').value.trim() === '' || Number(el('prefMaxAgeHours').value.trim()) <= 0
+              ? null
+              : Number(el('prefMaxAgeHours').value.trim()),
+            direct_only: Boolean(el('prefDirectOnly').checked),
+            require_exact_timestamp: Boolean(el('prefRequireExactTs').checked),
           },
         };
 
@@ -2807,6 +2911,17 @@
         });
         es.addEventListener('handover_resolved', onEvent);
         es.addEventListener('control_queued', onEvent);
+        es.addEventListener('run_progress', (ev) => {
+          try {
+            const payload = JSON.parse(ev.data || '{}');
+            if (state.data) {
+              state.data.run_status = payload;
+            }
+            renderRunStatus(payload);
+            return;
+          } catch {}
+          onEvent();
+        });
         es.addEventListener('rate_updated', (ev) => {
           try {
             const payload = JSON.parse(ev.data || '{}');

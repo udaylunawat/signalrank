@@ -403,6 +403,7 @@ function buildStatePayload({
   handoverStore,
   rateTelemetry,
   controlQueue,
+  runStatus,
 }) {
   const ledger = readLedgerSafe(ledgerPath);
   const openrouterCache = Array.isArray(ledger.openrouter_fact_map_cache)
@@ -433,6 +434,9 @@ function buildStatePayload({
     assisted_ats_queue: Array.isArray(ledger.assisted_ats_queue) ? ledger.assisted_ats_queue : [],
     summary: safeBuildSummary(pilotDir),
     pending_handovers: handoverStore.listPending(),
+    run_status: runStatus
+      ? { ...runStatus, portals: runStatus.portals ? { ...runStatus.portals } : {} }
+      : null,
   };
 }
 
@@ -445,6 +449,7 @@ export async function startDashboardServer({
   host = '127.0.0.1',
   port = 4317,
   uiPath = DEFAULT_UI_PATH,
+  fallbackToEphemeralPort = false,
 } = {}) {
   const safeHost = assertLoopbackHost(host);
   if (!pilotDir && !ledgerPath) {
@@ -459,7 +464,17 @@ export async function startDashboardServer({
 
   const handoverStore = createHandoverStore();
   const sseClients = new Set();
+  const controlListeners = new Set();
   const rateTelemetry = new Map();
+  let runStatus = {
+    active: false,
+    phase: 'idle',
+    mode: 'dry_run',
+    site: null,
+    low_memory_mode: false,
+    portals: {},
+    updated_at: null,
+  };
   const initialLedger = readLedgerSafe(resolvedLedgerPath);
   if (initialLedger.portal_rate_state && typeof initialLedger.portal_rate_state === 'object') {
     for (const [site, snap] of Object.entries(initialLedger.portal_rate_state)) {
@@ -479,6 +494,36 @@ export async function startDashboardServer({
         sseClients.delete(res);
       }
     }
+  }
+
+  function onControl(listener) {
+    if (typeof listener !== 'function') {
+      throw new TypeError('onControl listener must be a function');
+    }
+    controlListeners.add(listener);
+    return () => {
+      controlListeners.delete(listener);
+    };
+  }
+
+  function setRunStatus(patch = {}) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return { ...runStatus, portals: { ...runStatus.portals } };
+    }
+    const nextPortals = patch.portals === undefined
+      ? { ...runStatus.portals }
+      : (patch.portals && typeof patch.portals === 'object' && !Array.isArray(patch.portals)
+        ? { ...runStatus.portals, ...patch.portals }
+        : {});
+    runStatus = {
+      ...runStatus,
+      ...patch,
+      portals: nextPortals,
+      updated_at: patch.updated_at || new Date().toISOString(),
+    };
+    const snapshot = { ...runStatus, portals: { ...runStatus.portals } };
+    broadcast('run_progress', snapshot);
+    return snapshot;
   }
 
   const server = createServer(async (req, res) => {
@@ -534,6 +579,7 @@ export async function startDashboardServer({
           handoverStore,
           rateTelemetry,
           controlQueue,
+          runStatus,
         }));
         return;
       }
@@ -587,6 +633,13 @@ export async function startDashboardServer({
         controlQueue.push(item);
         broadcast('control_queued', { control: item });
         broadcast('state_changed', { reason: 'control_queued', action: item.action, id: item.id });
+        for (const listener of [...controlListeners]) {
+          try {
+            Promise.resolve(listener(item)).catch(() => null);
+          } catch {
+            // In-process control listeners must not break the HTTP response.
+          }
+        }
         sendJson(res, 201, { ok: true, control: item });
         return;
       }
@@ -903,13 +956,29 @@ export async function startDashboardServer({
     }
   });
 
-  await new Promise((resolveListen, rejectListen) => {
-    server.once('error', rejectListen);
-    server.listen(port, safeHost, () => {
-      server.removeListener('error', rejectListen);
+  const listenOnPort = (targetPort) => new Promise((resolveListen, rejectListen) => {
+    const onError = (err) => {
+      server.removeListener('listening', onListening);
+      rejectListen(err);
+    };
+    const onListening = () => {
+      server.removeListener('error', onError);
       resolveListen();
-    });
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(targetPort, safeHost);
   });
+
+  try {
+    await listenOnPort(port);
+  } catch (err) {
+    if (err?.code === 'EADDRINUSE' && fallbackToEphemeralPort === true && port !== 0) {
+      await listenOnPort(0);
+    } else {
+      throw err;
+    }
+  }
 
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
@@ -918,6 +987,7 @@ export async function startDashboardServer({
 
   const close = () => new Promise((resolveClose) => {
     handoverStore.closeAll();
+    controlListeners.clear();
     for (const client of sseClients) {
       try {
         client.end();
@@ -928,5 +998,5 @@ export async function startDashboardServer({
     server.close(() => resolveClose());
   });
 
-  return { server, url, port: actualPort, close, handoverStore };
+  return { server, url, port: actualPort, close, handoverStore, broadcast, onControl, setRunStatus };
 }

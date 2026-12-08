@@ -11,6 +11,67 @@ This guide walks through setting up the standalone **AutoApply 2027** workspace 
 
 ---
 
+## Quick Start (One Command — Windows & macOS)
+
+After `cd autoapply && npm ci` (Node `>= 26` + Google Chrome), you can start the local Dashboard, managed sandboxed Chrome, and guarded AutoApply workflow in **one command**:
+
+### 1. Dry-Run Preflight (Default — Safe, Zero Submissions)
+
+**Windows (PowerShell):**
+
+```powershell
+cd autoapply
+node apply.mjs --resume C:\path\to\resume.pdf
+# Equivalent npm script:
+npm run apply -- --resume C:\path\to\resume.pdf
+```
+
+**macOS / Linux (zsh/bash):**
+
+```bash
+cd autoapply
+node apply.mjs --resume ~/path/to/resume.pdf
+# Equivalent npm script:
+npm run apply -- --resume ~/path/to/resume.pdf
+```
+
+What this does automatically:
+- Starts the local **Assistance Dashboard** (`http://127.0.0.1:4317`, automatically picking an open loopback port if `4317` is busy) and opens it in your browser.
+- Launches a managed sandboxed Chrome window and automatically activates 1-tab **Low Memory Mode** on laptops with `≤ 8 GB` RAM (or `< 1.5 GB` available RAM).
+- Stages your PDF with SHA-256 verification and preserves 100% of any existing `pilot-ledger.json` (on first run, opens **Preferences** in the Dashboard so you can confirm your verified Name, Email, and facts before running).
+- Runs in safe **Dry-Run Preflight** mode by default so you can inspect matches, complete any portal login/CAPTCHA manually via the Assistance Inbox, and review before authorizing live applications.
+
+### 2. Live Authorized Run (`--execute`)
+
+Once your preferences are confirmed and you are ready to submit:
+
+**Windows (PowerShell):**
+
+```powershell
+node apply.mjs --resume C:\path\to\resume.pdf --execute --sites naukri,instahyre,hirist,cutshort --per-site-limit 5 --query "senior sdet" --location bengaluru
+```
+
+**macOS / Linux (zsh/bash):**
+
+```bash
+node apply.mjs --resume ~/path/to/resume.pdf --execute --sites naukri,instahyre,hirist,cutshort --per-site-limit 5 --query "senior sdet" --location bengaluru
+```
+
+### 3. Key Optional Flags
+
+| Flag | Purpose |
+|---|---|
+| `--attach` / `--cdp-url <ws>` | Attach to an already logged-in Chrome window via loopback CDP (`chrome://inspect/#remote-debugging`, `127.0.0.1:9222`) instead of launching a managed profile. |
+| `--pilot-dir <dir>` | Use an existing or custom gitignored pilot workspace (default `private/pilot`). |
+| `--profile-import <export.json>` | Import a sanitized Dashboard preferences JSON snapshot for instant setup on a second laptop. |
+| `--allow-approximate-timestamps` | Keep postings on portals that omit exact timestamps (e.g., Instahyre/Hirist) when `--max-age-hours` (default `24`) is enabled. |
+| `--low-memory` / `--no-low-memory` | Explicitly force 1-tab sequential Low Memory Mode on or off. |
+| `--no-open` / `--port <n>` | Skip auto-opening the Dashboard browser tab or choose a custom loopback port. |
+
+Run `node apply.mjs --help` for the complete flag reference, or continue below for manual/advanced JSON-lines daemon control.
+
+---
+
 ## 1. Prerequisites & Installation
 
 ### System Requirements

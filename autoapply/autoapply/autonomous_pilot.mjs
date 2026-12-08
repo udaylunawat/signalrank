@@ -934,6 +934,7 @@ export async function runAutonomousBatch({
   command = {},
   requestHandover,
   rateGovernor: providedRateGovernor = null,
+  onAuthRequired = null,
 }) {
   const execute = Boolean(command.execute);
   const limit = command.limit ?? 3;
@@ -1093,6 +1094,7 @@ export async function runAutonomousBatch({
     const laneResults = [];
     let lanePaused = false;
     let lanePauseReason = null;
+    let laneAuthRequired = false;
 
     try {
       lanePage = await context.newPage();
@@ -1105,11 +1107,13 @@ export async function runAutonomousBatch({
         siteQueue = targetsBySite.get(site) ?? [];
       } else {
         const siteLimit = siteBudgets.get(site) ?? 1;
-        const report = await laneBenchmark.measure(`discover.${site}`, () => discoverPortalJobs({
+        const discoverOpts = {
           context,
           page: lanePage,
           site,
           searchUrl: command.searchUrls?.[site],
+          ...(command.query !== undefined ? { query: command.query } : {}),
+          ...(command.location !== undefined ? { location: command.location } : {}),
           ledgerPath,
           limit: siteLimit,
           directOnly: command.directOnly === true,
@@ -1117,7 +1121,28 @@ export async function runAutonomousBatch({
           requireExactTimestamp: command.requireExactTimestamp === true,
           verifyCardTitles: command.verifyCardTitles,
           fastDiscovery: command.fastDiscovery,
-        }), { category: 'setup' });
+        };
+        let report = await laneBenchmark.measure(
+          `discover.${site}`,
+          () => discoverPortalJobs(discoverOpts),
+          { category: 'setup' },
+        );
+        if (report?.auth_required === true && typeof onAuthRequired === 'function') {
+          const authReply = await onAuthRequired({
+            site,
+            feedUrl: report.feed_url,
+          });
+          if (authReply?.resume === true) {
+            report = await laneBenchmark.measure(
+              `discover.${site}.retry_after_auth`,
+              () => discoverPortalJobs(discoverOpts),
+              { category: 'setup' },
+            );
+          }
+        }
+        if (report?.auth_required === true) {
+          laneAuthRequired = true;
+        }
         discoveryReports.push(report);
         discoveredCount += report.jobs.length;
         siteQueue = report.jobs.map(job => ({ site: job.site ?? site, jobUrl: job.url, expectedTitle: job.expectedTitle }));
@@ -1168,6 +1193,8 @@ export async function runAutonomousBatch({
           trimTrackers: effectiveTrimTrackers,
           deferHistoryReconciliation,
           ...(command.directOnly !== undefined ? { directOnly: command.directOnly } : {}),
+          ...(command.maxAgeHours !== undefined ? { maxAgeHours: command.maxAgeHours } : {}),
+          ...(command.requireExactTimestamp !== undefined ? { requireExactTimestamp: command.requireExactTimestamp } : {}),
           ...(command.useSpaOpportunities !== undefined ? { useSpaOpportunities: command.useSpaOpportunities } : {}),
           ...(command.fillPostApplyQuestionnaire !== undefined ? { fillPostApplyQuestionnaire: command.fillPostApplyQuestionnaire } : {}),
           ...(command.handoverPostApply !== undefined ? { handoverPostApply: command.handoverPostApply } : {}),
@@ -1274,6 +1301,7 @@ export async function runAutonomousBatch({
               : laneDraftAborted > 0
                 ? 'draft_aborted'
                 : 'blocked',
+      ...(laneAuthRequired ? { auth_required: true } : {}),
       paused: lanePaused,
       pause_reason: lanePauseReason,
       processed: laneResults.length,
