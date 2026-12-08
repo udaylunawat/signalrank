@@ -2258,3 +2258,219 @@ test('P1-16: cutshort post-apply questionnaire preserves DOM indices, accepts re
   const ledgerAfter = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
   assert.equal((ledgerAfter.saved_form_answers ?? []).length, 0);
 });
+
+test('Defect #5: middle-name + mixed-case email passes on Naukri, Instahyre, Hirist, and Cutshort; mismatched email or name fails without PII', async t => {
+  const makeIdentityEnv = (overrides = {}) => {
+    const env = makeFixtureEnv(t, overrides);
+    const data = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+    data.candidate = overrides.candidate ?? 'Alex Example';
+    data.email = overrides.email ?? 'alex.example@example.invalid';
+    writeFileSync(env.ledgerPath, JSON.stringify(data, null, 2));
+    return env;
+  };
+
+  let displayedName = 'Alex Kumar Example';
+  let displayedEmail = 'ALEX.EXAMPLE@example.invalid';
+  let naukriApplied = false;
+  let instahyreApplied = false;
+  let hiristApplied = false;
+
+  const attachRoute = await startLoopbackFixture(t, url => {
+    // Naukri
+    if (url.hostname.includes('naukri.com')) {
+      if (url.pathname === '/mnjuser/profile') {
+        return {
+          body: `<p>${displayedName}</p><p>${displayedEmail}</p><p>Resume headline</p>
+            <input id="attachCV" type="file" accept=".pdf" />
+            <div id="toast" style="display:none">Resume has been successfully uploaded</div>
+            <script>document.getElementById('attachCV').addEventListener('change', () => { document.getElementById('toast').style.display = 'block'; });</script>`,
+        };
+      }
+      if (url.pathname === '/job-listings-ident-131026039991') {
+        return {
+          body: `<h1>Senior SDET</h1>${naukriApplied ? '<button>Applied</button>' : '<button id="apply">Apply</button>'}
+            <script>document.getElementById('apply')?.addEventListener('click', () => { document.body.insertAdjacentHTML('beforeend', '<p>You have successfully applied</p>'); });</script>`,
+        };
+      }
+    }
+    // Instahyre
+    if (url.hostname.includes('instahyre.com')) {
+      if (url.pathname === '/candidate/opportunities/') {
+        return { body: '<p>Opportunities</p>' };
+      }
+      if (url.pathname === '/candidate/profile/') {
+        return {
+          body: `<p>${displayedName}</p><p>${displayedEmail}</p>
+            <input type="file" accept=".pdf" id="cv" />
+            <div id="toast" style="display:none">Resume uploaded successfully</div>
+            <script>document.getElementById('cv').addEventListener('change', () => { document.getElementById('toast').style.display = 'block'; });</script>`,
+        };
+      }
+      if (url.pathname === '/job-998877-staff-sdet') {
+        return {
+          body: `<h1>Staff SDET</h1>${instahyreApplied ? '<button>Applied</button>' : '<button id="apply">Apply</button>'}
+            <script>document.getElementById('apply')?.addEventListener('click', () => { document.getElementById('apply').outerHTML = '<button>Applied</button>'; });</script>`,
+        };
+      }
+    }
+    // Hirist
+    if (url.hostname.includes('hirist.com')) {
+      if (url.pathname === '/myprofile') {
+        return { body: `<p>${displayedName}</p><p>${displayedEmail}</p>` };
+      }
+      if (url.pathname === '/registration/addPersonalDetails') {
+        return {
+          body: `<input name="name" value="${displayedName}" />
+            <input type="file" accept=".pdf" id="hiristCv" />
+            <div id="hToast" style="display:none">Your resume has been uploaded successfully!</div>
+            <script>document.getElementById('hiristCv').addEventListener('change', () => { document.getElementById('hToast').style.display = 'block'; });</script>`,
+        };
+      }
+      if (url.pathname === '/j/senior-qa-991122') {
+        return {
+          body: `<h1>Senior QA</h1>${hiristApplied ? '<button>Applied</button>' : '<button id="apply">Apply</button>'}
+            <script>document.getElementById('apply')?.addEventListener('click', () => { location.href = 'https://www.hirist.com/job/applied?jobId=991122'; });</script>`,
+        };
+      }
+      if (url.pathname === '/job/applied') {
+        return { body: '<p>Your application has been submitted successfully!</p>' };
+      }
+      if (url.pathname === '/applied-jobs') {
+        return {
+          body: '<div class="job-card"><a href="/j/senior-qa-991122">Senior QA</a><span>Applied/Sent</span></div>',
+        };
+      }
+    }
+    // Cutshort
+    if (url.hostname.includes('cutshort.io')) {
+      if (url.pathname === '/profile/candidate-settings/profile') {
+        return { body: `<input name="fullName" value="${displayedName}" /><p>Email: ${displayedEmail}</p>` };
+      }
+      if (url.pathname === '/profile/candidate-dashboard') {
+        return {
+          body: `<p>Your talent card</p><p>${displayedName}</p><p>Conversations with companies</p>
+            <button>Update resume</button><input id="cvInput" type="file" accept=".pdf" />
+            <div id="cutshortToast" style="display:none">Resume updated</div>
+            <script>document.getElementById('cvInput').addEventListener('change', () => { document.getElementById('cutshortToast').style.display = 'block'; });</script>`,
+        };
+      }
+      if (url.pathname === '/job/SDET-MiddleName-Abc123XY') {
+        return {
+          body: `<h1>SDET MiddleName</h1><button id="apply">Apply to this job</button>
+            <script>document.getElementById('apply').addEventListener('click', () => { document.getElementById('apply').outerHTML = '<button>Applied</button>'; });</script>`,
+        };
+      }
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await attachRoute(ctx, [
+    'naukri.com', 'www.naukri.com',
+    'instahyre.com', 'www.instahyre.com',
+    'hirist.com', 'www.hirist.com',
+    'cutshort.io', 'www.cutshort.io',
+  ]);
+
+  let naukriLoads = 0;
+  let instahyreLoads = 0;
+  ctx.on('response', r => {
+    if (r.url().includes('/job-listings-ident-131026039991')) {
+      naukriLoads += 1;
+      if (naukriLoads >= 2) naukriApplied = true;
+    }
+    if (r.url().includes('/job-998877-staff-sdet')) {
+      instahyreLoads += 1;
+      if (instahyreLoads >= 2) instahyreApplied = true;
+    }
+  });
+
+  // 1) Positive middle-name + mixed-case email across all 4 adapters
+  const envOk = makeIdentityEnv();
+  const nRes = await runNaukri({
+    context: ctx, ledgerPath: envOk.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: envOk.batchId, forceProfileCheck: true,
+      jobUrl: 'https://www.naukri.com/job-listings-ident-131026039991', expectedTitle: 'Senior SDET',
+      resumePath: envOk.resumePath, resumeSha256: envOk.resumeSha256,
+    },
+  });
+  assert.equal(nRes.status, 'submitted');
+
+  const iRes = await runInstahyre({
+    context: ctx, ledgerPath: envOk.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'instahyre', execute: true, batchId: envOk.batchId, forceProfileCheck: true,
+      jobUrl: 'https://www.instahyre.com/job-998877-staff-sdet', expectedTitle: 'Staff SDET',
+      resumePath: envOk.resumePath, resumeSha256: envOk.resumeSha256,
+    },
+  });
+  assert.equal(iRes.status, 'submitted');
+
+  const hRes = await runHirist({
+    context: ctx, ledgerPath: envOk.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'hirist', execute: true, batchId: envOk.batchId, forceProfileCheck: true,
+      jobUrl: 'https://www.hirist.com/j/senior-qa-991122', expectedTitle: 'Senior QA',
+      resumePath: envOk.resumePath, resumeSha256: envOk.resumeSha256,
+    },
+  });
+  assert.equal(hRes.status, 'submitted');
+
+  const cRes = await runCutshort({
+    context: ctx, ledgerPath: envOk.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'cutshort', execute: true, batchId: envOk.batchId, forceProfileCheck: true,
+      jobUrl: 'https://cutshort.io/job/SDET-MiddleName-Abc123XY', expectedTitle: 'SDET MiddleName',
+      resumePath: envOk.resumePath, resumeSha256: envOk.resumeSha256,
+    },
+  });
+  assert.equal(cRes.status, 'submitted');
+
+  // 2) Negative: mismatched email rejected without leaking raw email/name PII
+  displayedEmail = 'someone.else@example.invalid';
+  const assertNoPiiMismatch = err => {
+    assert.match(err.message, /profile identity mismatch/i);
+    assert.equal(err.message.includes('alex.example@example.invalid'), false);
+    assert.equal(err.message.includes('Alex Example'), false);
+    return true;
+  };
+  const envBadEmail = makeIdentityEnv();
+  await assert.rejects(() => runNaukri({
+    context: ctx, ledgerPath: envBadEmail.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: false, forceProfileCheck: true,
+      jobUrl: 'https://www.naukri.com/job-listings-ident-131026039991', expectedTitle: 'Senior SDET',
+      resumePath: envBadEmail.resumePath, resumeSha256: envBadEmail.resumeSha256,
+    },
+  }), assertNoPiiMismatch);
+  await assert.rejects(() => runInstahyre({
+    context: ctx, ledgerPath: envBadEmail.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'instahyre', execute: false, forceProfileCheck: true,
+      jobUrl: 'https://www.instahyre.com/job-998877-staff-sdet', expectedTitle: 'Staff SDET',
+      resumePath: envBadEmail.resumePath, resumeSha256: envBadEmail.resumeSha256,
+    },
+  }), assertNoPiiMismatch);
+
+  // 3) Negative: unrelated name with matching email rejected without leaking PII
+  displayedName = 'Jordan Sample';
+  displayedEmail = 'alex.example@example.invalid';
+  await assert.rejects(() => runHirist({
+    context: ctx, ledgerPath: envBadEmail.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'hirist', execute: false, forceProfileCheck: true,
+      jobUrl: 'https://www.hirist.com/j/senior-qa-991122', expectedTitle: 'Senior QA',
+      resumePath: envBadEmail.resumePath, resumeSha256: envBadEmail.resumeSha256,
+    },
+  }), assertNoPiiMismatch);
+  await assert.rejects(() => runCutshort({
+    context: ctx, ledgerPath: envBadEmail.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'cutshort', execute: false, forceProfileCheck: true,
+      jobUrl: 'https://cutshort.io/job/SDET-MiddleName-Abc123XY', expectedTitle: 'SDET MiddleName',
+      resumePath: envBadEmail.resumePath, resumeSha256: envBadEmail.resumeSha256,
+    },
+  }), assertNoPiiMismatch);
+});

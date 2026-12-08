@@ -2,9 +2,19 @@ import { createHash } from 'node:crypto';
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
-  matchesJobFilters, parseExperienceRangeFromText, parseSalaryLpaFromText,
+  matchesJobFilters,
+  parseExactPostedTimestamp,
+  parseExperienceRangeFromText,
+  parseSalaryLpaFromText,
 } from '../form_answers.mjs';
-import { canonicalJob, isAttemptKeyBlocked, isSharedProfileResumeCurrent, recordReconciliation } from '../pilot_guard.mjs';
+import {
+  canonicalJob,
+  isAttemptKeyBlocked,
+  isHostAllowedForSite,
+  isSharedProfileResumeCurrent,
+  matchCandidateIdentity,
+  recordReconciliation,
+} from '../pilot_guard.mjs';
 
 export const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
 
@@ -444,6 +454,29 @@ export async function attachSafeTrackerTrimming(page) {
   return detach;
 }
 
+export function verifyPortalProfileIdentity({
+  observedText,
+  ledger,
+  site = '',
+  allowMixed = false,
+  mixedAuthorized = false,
+} = {}) {
+  const siteLabel = site ? `${site.charAt(0).toUpperCase()}${site.slice(1)}` : 'Portal';
+  const result = matchCandidateIdentity({
+    observedText,
+    expectedName: ledger?.candidate,
+    expectedEmail: ledger?.email,
+    requireEmail: true,
+  });
+  if (result.matched) {
+    return { verified: true, mixedProfile: false, ...result };
+  }
+  if (allowMixed === true && mixedAuthorized === true) {
+    return { verified: true, mixedProfile: true, ...result };
+  }
+  throw Error(`${siteLabel} profile identity mismatch (${result.reason})`);
+}
+
 // --- Read-Only Auto-Reconciler ---
 
 export async function assertPageJobSuitability(page, {
@@ -454,7 +487,32 @@ export async function assertPageJobSuitability(page, {
 } = {}) {
   if (command?.ignoreJobFilters === true) return { allowed: true, reason: null, extracted: null };
   const rawFilters = ledger?.job_filters || ledger?.candidate_facts?.job_filters || null;
-  if (!rawFilters || typeof rawFilters !== 'object' || Object.keys(rawFilters).length === 0) {
+  const effectiveDirectOnly = command?.directOnly === true || rawFilters?.direct_only === true;
+  const effectiveMaxAgeHours =
+    Number.isFinite(Number(command?.maxAgeHours)) && Number(command?.maxAgeHours) > 0
+      ? Number(command.maxAgeHours)
+      : (rawFilters?.max_age_hours ?? null);
+  const effectiveRequireExactTs =
+    command?.requireExactTimestamp === true || rawFilters?.require_exact_timestamp === true;
+
+  if (effectiveDirectOnly) {
+    const candidateUrls = [
+      typeof page?.url === 'function' ? page.url() : null,
+      typeof command?.jobUrl === 'string' ? command.jobUrl : null,
+    ].filter(u => typeof u === 'string' && u.trim() && !u.startsWith('about:'));
+    for (const checkUrl of candidateUrls) {
+      const hostVerdict = isHostAllowedForSite(checkUrl, site, { directOnly: true });
+      if (!hostVerdict.allowed) {
+        throw Error(`Job skipped by direct-only host guard (${hostVerdict.reason})`);
+      }
+    }
+  }
+
+  const hasFilterRules =
+    (rawFilters && typeof rawFilters === 'object' && Object.keys(rawFilters).length > 0) ||
+    effectiveMaxAgeHours !== null ||
+    effectiveRequireExactTs;
+  if (!hasFilterRules) {
     return { allowed: true, reason: null, extracted: null };
   }
 
@@ -473,8 +531,11 @@ export async function assertPageJobSuitability(page, {
   }
 
   const filters = {
-    ...rawFilters,
+    ...(rawFilters && typeof rawFilters === 'object' ? rawFilters : {}),
     ...(remainingNoticeDays !== null ? { candidate_remaining_notice_days: remainingNoticeDays } : {}),
+    ...(effectiveMaxAgeHours !== null ? { max_age_hours: effectiveMaxAgeHours } : {}),
+    ...(effectiveRequireExactTs ? { require_exact_timestamp: true } : {}),
+    ...(effectiveDirectOnly ? { direct_only: true } : {}),
   };
 
   let extracted;
@@ -511,6 +572,40 @@ export async function assertPageJobSuitability(page, {
       ) ?? [])].slice(0, 4).map(el => norm(el.innerText)).filter(t => t && t.length < 120);
       const location = locEls.join(', ');
 
+      // Extract exact publication timestamp metadata if present in DOM / JSON-LD
+      let postedAt = null;
+      const timeEl = root?.querySelector('time[datetime]') ?? document.querySelector('time[datetime]');
+      if (timeEl) {
+        const dt = timeEl.getAttribute('datetime');
+        if (dt && dt.trim()) postedAt = dt.trim();
+      }
+      if (!postedAt) {
+        const dataTsEl = root?.querySelector('[data-created-date], [data-posted-at]') ??
+          document.querySelector('[data-created-date], [data-posted-at]');
+        if (dataTsEl) {
+          const val = dataTsEl.getAttribute('data-created-date') || dataTsEl.getAttribute('data-posted-at');
+          if (val && val.trim()) postedAt = val.trim();
+        }
+      }
+      if (!postedAt) {
+        const ldScripts = [...document.querySelectorAll('script[type="application/ld+json"]')];
+        for (const s of ldScripts) {
+          try {
+            const parsed = JSON.parse(s.textContent || '');
+            const items = Array.isArray(parsed) ? parsed : [parsed];
+            for (const item of items) {
+              if (item && typeof item.datePosted === 'string' && item.datePosted.trim()) {
+                postedAt = item.datePosted.trim();
+                break;
+              }
+            }
+            if (postedAt) break;
+          } catch {
+            // ignore malformed ld+json
+          }
+        }
+      }
+
       return {
         site: siteName,
         title,
@@ -518,6 +613,7 @@ export async function assertPageJobSuitability(page, {
         location,
         headerWindow,
         salaryWindow,
+        postedAt,
       };
     }, { titleHint: expectedTitle, siteName: site });
   } catch {
@@ -526,6 +622,8 @@ export async function assertPageJobSuitability(page, {
 
   const salary = parseSalaryLpaFromText(extracted.salaryWindow ?? extracted.headerWindow);
   const exp = parseExperienceRangeFromText(`${extracted.title} ${extracted.headerWindow}`);
+  const rawPostedAt = command?.postedAt ?? command?.posted_at ?? extracted.postedAt ?? null;
+  const parsedPosted = parseExactPostedTimestamp(rawPostedAt);
   const jobPayload = {
     title: expectedTitle || extracted.title,
     company: extracted.company,
@@ -535,6 +633,7 @@ export async function assertPageJobSuitability(page, {
     min_exp_years: exp.min_exp_years,
     max_exp_years: exp.max_exp_years,
     bodySnippet: extracted.headerWindow,
+    posted_at: parsedPosted ? parsedPosted.iso : rawPostedAt,
   };
 
   const verdict = matchesJobFilters(jobPayload, filters);

@@ -564,7 +564,67 @@ export function hasPastInterviewDate(text, nowMs = Date.now()) {
   return parsed < (nowMs - 86400000);
 }
 
-export function matchesJobFilters(job, filters = {}) {
+const RELATIVE_POSTED_RE =
+  /\b(?:ago|today|yesterday|just\s+now|few\s+(?:seconds?|minutes?|hours?|days?)|recently|active|moment)\b|^\s*\d+\s*\+?\s*(?:s|m|h|d|w|mo|y|sec|min|hr|day|wk|week|month|year)s?\b/i;
+
+/**
+ * Parse an exact publication timestamp (ISO-8601, epoch ms > 1e12, epoch sec 1e9..1e12,
+ * or explicit absolute date string with 4-digit year). Returns null for relative labels
+ * like "1 day ago", "Few hours ago", "Today", "Just now", or "30+ days ago".
+ */
+export function parseExactPostedTimestamp(value, nowMs = Date.now()) {
+  if (value === null || value === undefined || typeof value === 'boolean') return null;
+
+  let timestampMs = null;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    if (value > 1e12 && value < 1e15) {
+      timestampMs = value;
+    } else if (value >= 1e9 && value <= 1e12) {
+      timestampMs = value * 1000;
+    } else {
+      return null;
+    }
+  } else if (value instanceof Date) {
+    const ms = value.getTime();
+    if (!Number.isFinite(ms) || ms <= 0) return null;
+    timestampMs = ms;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || RELATIVE_POSTED_RE.test(trimmed)) return null;
+
+    if (/^\d{10,14}(?:\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      if (!Number.isFinite(numeric)) return null;
+      if (numeric > 1e12 && numeric < 1e15) {
+        timestampMs = numeric;
+      } else if (numeric >= 1e9 && numeric <= 1e12) {
+        timestampMs = numeric * 1000;
+      } else {
+        return null;
+      }
+    } else {
+      // Require an explicit 4-digit year so loose strings never parse ambiguously
+      if (!/\b(?:19|20)\d{2}\b/.test(trimmed)) return null;
+      const parsed = Date.parse(trimmed);
+      if (!Number.isFinite(parsed) || parsed <= 0) return null;
+      timestampMs = parsed;
+    }
+  } else {
+    return null;
+  }
+
+  const refNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const ageHours = (refNow - timestampMs) / 3_600_000;
+  return {
+    timestampMs,
+    iso: new Date(timestampMs).toISOString(),
+    ageHours,
+    exact: true,
+  };
+}
+
+export function matchesJobFilters(job, filters = {}, { nowMs = Date.now() } = {}) {
   if (!job || typeof job !== 'object') {
     return { allowed: false, reason: 'Invalid job payload' };
   }
@@ -679,6 +739,27 @@ export function matchesJobFilters(job, filters = {}) {
   // Past-dated walk-in / virtual interview drive check
   if (filters.skip_past_interview_dates === true && hasPastInterviewDate(`${title} ${bodySnippet}`)) {
     return { allowed: false, reason: 'past_dated_interview_drive' };
+  }
+
+  // Exact publication freshness check (fail-closed when require_exact_timestamp is enabled)
+  if (Number.isFinite(filters.max_age_hours) && filters.max_age_hours > 0) {
+    const rawPosted = job.posted_at ?? job.created_date ?? job.createdDate ?? null;
+    const parsedPosted = parseExactPostedTimestamp(rawPosted, nowMs);
+    if (parsedPosted) {
+      if (parsedPosted.ageHours > filters.max_age_hours) {
+        return {
+          allowed: false,
+          reason: `stale_posting:${parsedPosted.ageHours.toFixed(1)}h>${filters.max_age_hours}h`,
+        };
+      }
+    } else if (filters.require_exact_timestamp === true) {
+      return { allowed: false, reason: 'timestamp_unavailable' };
+    }
+  } else if (filters.require_exact_timestamp === true) {
+    const rawPosted = job.posted_at ?? job.created_date ?? job.createdDate ?? null;
+    if (!parseExactPostedTimestamp(rawPosted, nowMs)) {
+      return { allowed: false, reason: 'timestamp_unavailable' };
+    }
   }
 
   return { allowed: true, reason: null };

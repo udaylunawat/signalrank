@@ -1,12 +1,13 @@
 import { basename } from 'node:path';
 import {
-  findSavedFormAnswer, hasPastInterviewDate, resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
+  findSavedFormAnswer, hasPastInterviewDate, parseExactPostedTimestamp,
+  resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
 import { classifyObservedPage } from '../naukri.mjs';
 import {
-  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordOpenRouterMappingHit,
-  recordSavedFormAnswerUse, recordSharedProfileResumeUpload, updatePilotAttempt,
-  upsertOpenRouterMapping, upsertSavedFormAnswer,
+  canonicalJob, claimPilotAttempt, hashProfileIdentity, isHostAllowedForSite,
+  recordOpenRouterMappingHit, recordSavedFormAnswerUse, recordSharedProfileResumeUpload,
+  updatePilotAttempt, upsertOpenRouterMapping, upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
 import { computeFactKeysHash } from '../openrouter_cache.mjs';
 import {
@@ -22,8 +23,23 @@ import {
   shouldReuseSharedProfileResume,
   validatePilotRun,
   verifyExpectedHeading,
+  verifyPortalProfileIdentity,
   writeAdapterEvidence,
 } from './_shared.mjs';
+
+function normalizeCandidateDestUrl(rawUrl, baseUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('#') || /^javascript:/i.test(trimmed)) return null;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return null;
+  try {
+    const resolved = new URL(trimmed.startsWith('//') ? `https:${trimmed}` : trimmed, baseUrl);
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return null;
+    return resolved.toString();
+  } catch {
+    return null;
+  }
+}
 
 async function inspectJob(page, job, expectedTitle) {
   if (canonicalJob('naukri', page.url()).key !== job.key) {
@@ -34,11 +50,140 @@ async function inspectJob(page, job, expectedTitle) {
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
     const headings = [...document.querySelectorAll('h1,h2,h3')].filter(visible).map(el => norm(el.innerText)).filter(Boolean);
-    const buttons = [...document.querySelectorAll('button,[role="button"]')].filter(visible).map(el => norm(el.innerText)).filter(Boolean);
+    const buttons = [
+      ...[...document.querySelectorAll('button,[role="button"]')].filter(visible).map(el => norm(el.innerText)),
+      ...[...document.querySelectorAll('a')].filter(visible).map(el => norm(el.innerText)).filter(t => /^apply(?:\s+on\s+company\s+site)?$/i.test(t)),
+    ].filter(Boolean);
     const inputs = [...document.querySelectorAll('input')].map(el => ({ type: el.type || 'text' }));
-    return { headings, buttons, inputs };
+
+    // Inspect Apply controls for href / data-url / onclick / formaction redirect clues
+    const applyEls = [...document.querySelectorAll('#apply-button, button, [role="button"], a')]
+      .filter(visible)
+      .filter(el => /^apply(?:\s+on\s+company\s+site)?$/i.test(norm(el.innerText)));
+    let applyHref = null;
+    let dataUrl = null;
+    let onclickUrl = null;
+    let externalRedirect = false;
+
+    const extractUrlFromHandler = str => {
+      const m = /https?:\/\/[^\s'"`<>)]+/i.exec(String(str ?? ''));
+      return m ? m[0] : null;
+    };
+
+    for (const el of applyEls) {
+      const linkEl = el.tagName === 'A' ? el : (el.closest('a[href]') || el.querySelector('a[href]'));
+      const rawHref = linkEl?.getAttribute('href') || el.getAttribute('href') || el.getAttribute('formaction') || '';
+      if (!applyHref && rawHref.trim()) applyHref = rawHref.trim();
+
+      const rawData =
+        el.getAttribute('data-url') ||
+        el.getAttribute('data-href') ||
+        el.getAttribute('data-apply-url') ||
+        el.getAttribute('data-redirect-url') ||
+        linkEl?.getAttribute('data-url') ||
+        linkEl?.getAttribute('data-href') ||
+        '';
+      if (!dataUrl && rawData.trim()) dataUrl = rawData.trim();
+
+      const rawOnclick = el.getAttribute('onclick') || linkEl?.getAttribute('onclick') || '';
+      if (!onclickUrl && rawOnclick) {
+        const found = extractUrlFromHandler(rawOnclick);
+        if (found) onclickUrl = found;
+      }
+
+      if (el.getAttribute('data-external') === 'true' || el.getAttribute('data-apply-type') === 'external') {
+        externalRedirect = true;
+      }
+    }
+
+    // Inspect embedded JSON-LD / inline scripts for redirect clues and exact publication timestamp
+    let scriptRedirectUrl = null;
+    let postedAtRaw = null;
+    const timeEl = document.querySelector('time[datetime]');
+    if (timeEl?.getAttribute('datetime')?.trim()) {
+      postedAtRaw = timeEl.getAttribute('datetime').trim();
+    }
+    if (!postedAtRaw) {
+      const tsEl = document.querySelector('[data-created-date], [data-posted-at], [data-published-at]');
+      const tsVal = tsEl?.getAttribute('data-created-date') || tsEl?.getAttribute('data-posted-at') || tsEl?.getAttribute('data-published-at');
+      if (tsVal && tsVal.trim()) postedAtRaw = tsVal.trim();
+    }
+
+    for (const script of document.querySelectorAll('script')) {
+      const content = script.textContent || '';
+      if (!content) continue;
+      if (script.type === 'application/ld+json') {
+        try {
+          const parsed = JSON.parse(content);
+          const items = Array.isArray(parsed) ? parsed : [parsed];
+          for (const item of items) {
+            if (!postedAtRaw && typeof item?.datePosted === 'string' && item.datePosted.trim()) {
+              postedAtRaw = item.datePosted.trim();
+            }
+          }
+        } catch {
+          // ignore malformed ld+json
+        }
+      }
+      if (!scriptRedirectUrl) {
+        const redirMatch = /"(?:applyRedirectUrl|companySiteUrl|externalApplyUrl|redirectUrl)"\s*:\s*"(https?:\/\/[^"]+)"/i.exec(content);
+        if (redirMatch) scriptRedirectUrl = redirMatch[1];
+      }
+      if (!externalRedirect && /"(?:isExternal|isCompanySite)"\s*:\s*true/i.test(content)) {
+        externalRedirect = true;
+      }
+      if (!postedAtRaw) {
+        const createdMatch = /"(?:createdDate|created_date|datePosted)"\s*:\s*(?:"([^"]+)"|(\d{10,13}))/i.exec(content);
+        if (createdMatch) {
+          postedAtRaw = createdMatch[1] || Number(createdMatch[2]);
+        }
+      }
+    }
+
+    return {
+      headings,
+      buttons,
+      inputs,
+      applyHref,
+      dataUrl,
+      onclickUrl,
+      scriptRedirectUrl,
+      externalRedirect,
+      postedAtRaw,
+    };
   });
-  const classification = classifyObservedPage(snapshot);
+
+  const baseUrl = page.url();
+  const candidateDestinations = [
+    snapshot.applyHref,
+    snapshot.dataUrl,
+    snapshot.onclickUrl,
+    snapshot.scriptRedirectUrl,
+  ]
+    .map(raw => normalizeCandidateDestUrl(raw, baseUrl))
+    .filter(Boolean);
+
+  let disallowedDest = null;
+  for (const destUrl of candidateDestinations) {
+    const verdict = isHostAllowedForSite(destUrl, 'naukri', { directOnly: true });
+    if (!verdict.allowed) {
+      disallowedDest = { url: destUrl, host: verdict.host, reason: verdict.reason };
+      break;
+    }
+  }
+
+  const classification = classifyObservedPage({
+    headings: snapshot.headings,
+    buttons: snapshot.buttons,
+    inputs: snapshot.inputs,
+    applyHref: disallowedDest?.url ?? snapshot.applyHref,
+    redirectUrl: snapshot.dataUrl || snapshot.onclickUrl || snapshot.scriptRedirectUrl,
+    externalRedirect: snapshot.externalRedirect || Boolean(disallowedDest),
+  });
+  if (disallowedDest && classification.status === 'employer_redirect_entry') {
+    classification.external_destination_host = disallowedDest.host;
+    classification.redirect_url = disallowedDest.url;
+  }
   if (['authentication_required', 'authentication_entry_observed'].includes(classification.status)) {
     throw Error('Naukri login or setup is required');
   }
@@ -51,7 +196,7 @@ async function inspectJob(page, job, expectedTitle) {
   if (!['native_apply_entry', 'employer_redirect_entry'].includes(classification.status)) {
     throw Error(`Unqualified Naukri entry state: ${classification.status}`);
   }
-  return classification;
+  return { classification, postedAtRaw: snapshot.postedAtRaw ?? null };
 }
 
 function escapeRegex(value) {
@@ -970,6 +1115,17 @@ export async function run({
   rateGovernor = null,
 }) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'naukri', command);
+  const jobFilters = ledger?.job_filters || ledger?.candidate_facts?.job_filters || {};
+  const directOnly = command.directOnly === true || jobFilters.direct_only === true;
+  if (directOnly) {
+    const jobHostVerdict = isHostAllowedForSite(job.url, 'naukri', { directOnly: true });
+    if (!jobHostVerdict.allowed) {
+      const err = new Error(`blocked_external_redirect: Naukri job URL host not allowed in directOnly mode (${jobHostVerdict.host || 'unknown'})`);
+      err.status = 'blocked_external_redirect';
+      err.code = 'blocked_external_redirect';
+      throw err;
+    }
+  }
   const resume = reviewedResume(command);
   const ownPage = !reusedPage;
   const page = reusedPage ?? await context.newPage();
@@ -1032,15 +1188,19 @@ export async function run({
       }
       const bodyText = normalize(await page.locator('body').innerText());
       observedProfile = await detectObservedProfile(page);
-      profileMatchesLedger = bodyText.includes(ledger.candidate) &&
-        bodyText.toLowerCase().includes(ledger.email.toLowerCase());
       const mixedAuthorized = ledger.sites?.naukri?.status === 'mixed_profile_test_authorized';
-      if (!profileMatchesLedger && !mixedAuthorized) {
-        throw Error('Naukri profile identity mismatch');
-      }
+      const identityVerdict = verifyPortalProfileIdentity({
+        observedText: bodyText,
+        ledger,
+        site: 'naukri',
+        allowMixed: mixedAuthorized,
+        mixedAuthorized,
+      });
+      profileMatchesLedger = identityVerdict.matched;
       evidence.identity = {
         profile_matches_ledger: profileMatchesLedger,
         mixed_profile_test_authorized: mixedAuthorized,
+        identity_reason: identityVerdict.reason,
         observed_email_domain: observedProfile?.observed_email?.split('@')[1] ?? null,
       };
       if (profileMatchesLedger || (mixedAuthorized && command.allowMixedProfile === true)) {
@@ -1079,6 +1239,7 @@ export async function run({
     }
 
     let classification;
+    let postedAtRaw = null;
     let needsIdentityFallback = false;
     await benchmark.measure('naukri.job_preflight', async () => {
       await rateGovernor?.waitIfCoolingDown?.('naukri');
@@ -1097,7 +1258,9 @@ export async function run({
         needsIdentityFallback = true;
         return;
       }
-      classification = await inspectJob(page, job, command.expectedTitle);
+      const inspected = await inspectJob(page, job, command.expectedTitle);
+      classification = inspected.classification;
+      postedAtRaw = inspected.postedAtRaw;
       evidence.classification = classification;
     });
     if (needsIdentityFallback) {
@@ -1105,12 +1268,51 @@ export async function run({
       await benchmark.measure('naukri.job_preflight_recheck', async () => {
         await rateGovernor?.waitIfCoolingDown?.('naukri');
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        classification = await inspectJob(page, job, command.expectedTitle);
+        const inspected = await inspectJob(page, job, command.expectedTitle);
+        classification = inspected.classification;
+        postedAtRaw = inspected.postedAtRaw;
         evidence.classification = classification;
       });
     }
+    if (directOnly && classification?.status === 'employer_redirect_entry') {
+      evidence.status = 'blocked_external_redirect';
+      evidence.blocked_reason = 'external_ats_redirect_preflight';
+      if (classification.external_destination_host) {
+        evidence.external_destination_host = classification.external_destination_host;
+      }
+      const err = new Error(
+        `blocked_external_redirect: Naukri ${classification.status} points to external ATS (${classification.external_destination_host || 'company_site'})`,
+      );
+      err.status = 'blocked_external_redirect';
+      err.code = 'blocked_external_redirect';
+      throw err;
+    }
+
+    const effectiveMaxAgeHours =
+      Number.isFinite(Number(command.maxAgeHours)) && Number(command.maxAgeHours) > 0
+        ? Number(command.maxAgeHours)
+        : (jobFilters.max_age_hours ?? null);
+    const effectiveRequireExactTs =
+      command.requireExactTimestamp === true || jobFilters.require_exact_timestamp === true;
+    if (effectiveMaxAgeHours != null || effectiveRequireExactTs) {
+      const rawTs = command.postedAt ?? command.posted_at ?? postedAtRaw ?? null;
+      const parsedTs = parseExactPostedTimestamp(rawTs);
+      evidence.freshness = parsedTs
+        ? { posted_at: parsedTs.iso, age_hours: parsedTs.ageHours, exact: true }
+        : { posted_at: null, exact: false };
+      if (parsedTs && effectiveMaxAgeHours != null && parsedTs.ageHours > effectiveMaxAgeHours) {
+        throw Error(`Job skipped by freshness filter (stale_posting:${parsedTs.ageHours.toFixed(1)}h>${effectiveMaxAgeHours}h)`);
+      }
+      if (!parsedTs && effectiveRequireExactTs) {
+        throw Error('Job skipped by freshness filter (timestamp_unavailable)');
+      }
+    }
+
+    const suitabilityCommand = postedAtRaw != null && command.postedAt == null && command.posted_at == null
+      ? { ...command, postedAt: postedAtRaw }
+      : command;
     evidence.suitability = await assertPageJobSuitability(page, {
-      site: 'naukri', expectedTitle: command.expectedTitle, ledger, command,
+      site: 'naukri', expectedTitle: command.expectedTitle, ledger, command: suitabilityCommand,
     });
     evidence.job_capture = await capture(page, 'naukri-job-preflight');
 
@@ -1224,7 +1426,17 @@ export async function run({
         notReadyMessage: 'Naukri login or setup is required',
         rateGovernor,
       }));
-      const fresh = await inspectJob(page, job, command.expectedTitle);
+      const { classification: fresh } = await inspectJob(page, job, command.expectedTitle);
+      if (directOnly && fresh.status === 'employer_redirect_entry') {
+        evidence.status = 'blocked_external_redirect';
+        evidence.blocked_reason = 'external_ats_redirect_final_validation';
+        const err = new Error(
+          `blocked_external_redirect: Naukri ${fresh.status} points to external ATS (${fresh.external_destination_host || 'company_site'})`,
+        );
+        err.status = 'blocked_external_redirect';
+        err.code = 'blocked_external_redirect';
+        throw err;
+      }
       if (fresh.status !== 'native_apply_entry') {
         throw Error('Naukri posting switched away from native Apply');
       }
@@ -1249,56 +1461,190 @@ export async function run({
 
     await benchmark.measure('naukri.submit_to_confirmation', async () => {
       await rateGovernor?.waitIfCoolingDown?.('naukri');
-      await clickApplyButton(page, apply);
-      const handle = await page.waitForFunction(() => {
-        if (/\/myapply\/saveApply/i.test(location.pathname)) {
-          return 'confirmed_save_apply';
-        }
-        const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-        const text = norm(document.body?.innerText);
-        if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(text)) {
-          return 'confirmed_text';
-        }
-        if ([...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')].some(b => /^(?:already )?applied$/i.test(norm(b.innerText)))) {
-          return 'applied_button';
-        }
-        const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
-        if ([...document.querySelectorAll('[class*="chatbot_Drawer"],[class*="_chatBotContainer"],[class*="chatbot"],[class*="apply-dialog"],[role="dialog"] input,[role="dialog"] [role="radiogroup"]')].some(isVisible)) {
-          return 'questionnaire_opened';
+
+      let externalRedirectHit = null;
+      let resolveExternalRedirect = null;
+      const externalRedirectPromise = new Promise(resolve => {
+        resolveExternalRedirect = resolve;
+      });
+      const trackedPopups = new Set();
+
+      const flagExternalIfDisallowed = (urlStr, source, popupPage = null) => {
+        if (!directOnly || typeof urlStr !== 'string') return false;
+        const trimmed = urlStr.trim();
+        if (!trimmed || trimmed === 'about:blank' || trimmed.startsWith('about:')) return false;
+        const verdict = isHostAllowedForSite(trimmed, 'naukri', { directOnly: true });
+        if (!verdict.allowed) {
+          if (!externalRedirectHit) {
+            externalRedirectHit = {
+              source,
+              host: verdict.host,
+              reason: verdict.reason,
+              url: trimmed,
+            };
+            resolveExternalRedirect?.('external_ats_redirect_detected');
+          }
+          if (popupPage && !popupPage.isClosed()) {
+            popupPage.close().catch(() => null);
+          }
+          return true;
         }
         return false;
-      }, null, { timeout: 30000 });
-      let outcome = await handle.jsonValue();
-      await handle.dispose();
-      if (outcome === 'questionnaire_opened') {
-        const chatTrace = [];
-        const chatOutcome = await tryHandleChatbot(page, ledger.candidate_facts, chatTrace, {
-          attemptId: attempt.id,
-          postingId: job.posting_id,
-          jobUrl: job.url,
-          ledgerPath,
-          savedAnswers: Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers : [],
-          openRouterCache: Array.isArray(ledger.openrouter_fact_map_cache) ? [...ledger.openrouter_fact_map_cache] : [],
-          requestHandover,
-          openRouter: {
-            key: command.openRouterKey ?? process.env.OPENROUTER_API_KEY,
-            fetcher: command.openRouterFetcher,
-            modelId: command.openRouterModelId,
-          },
+      };
+
+      const attachPopupGuard = newPage => {
+        if (!directOnly || !newPage || newPage === page || trackedPopups.has(newPage)) return;
+        trackedPopups.add(newPage);
+        if (flagExternalIfDisallowed(newPage.url(), 'popup', newPage)) return;
+        newPage.on('framenavigated', frame => {
+          if (frame === newPage.mainFrame()) {
+            flagExternalIfDisallowed(frame.url(), 'popup', newPage);
+          }
         });
-        evidence.chatbot_trace = chatTrace;
-        if (chatOutcome === 'confirmed_text' || chatOutcome === 'applied_button') {
-          outcome = `chatbot_${chatOutcome}`;
-        } else {
-          throw Error('Naukri application questionnaire opened; explicit candidate answers required');
+        newPage.on('request', req => {
+          if (req.isNavigationRequest() && req.frame() === newPage.mainFrame()) {
+            flagExternalIfDisallowed(req.url(), 'popup', newPage);
+          }
+        });
+      };
+
+      const onFrameNavigated = frame => {
+        if (frame === page.mainFrame()) {
+          flagExternalIfDisallowed(frame.url(), 'same_tab');
+        }
+      };
+
+      const onMainRequest = req => {
+        if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
+          flagExternalIfDisallowed(req.url(), 'same_tab');
+        }
+      };
+
+      if (directOnly) {
+        page.on('popup', attachPopupGuard);
+        context.on('page', attachPopupGuard);
+        page.on('framenavigated', onFrameNavigated);
+        page.on('request', onMainRequest);
+      }
+
+      try {
+        await clickApplyButton(page, apply);
+        const waitConfirmationPromise = page.waitForFunction(({ directOnlyMode }) => {
+          if (directOnlyMode) {
+            const host = (location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+            const isLocal = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+            const isNaukri = host === 'naukri.com' || host.endsWith('.naukri.com');
+            if (host && !isLocal && !isNaukri) {
+              return 'external_ats_redirect_detected';
+            }
+          }
+          if (/\/myapply\/saveApply/i.test(location.pathname)) {
+            return 'confirmed_save_apply';
+          }
+          const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+          const text = norm(document.body?.innerText);
+          if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(text)) {
+            return 'confirmed_text';
+          }
+          if ([...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')].some(b => /^(?:already )?applied$/i.test(norm(b.innerText)))) {
+            return 'applied_button';
+          }
+          const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
+          if ([...document.querySelectorAll('[class*="chatbot_Drawer"],[class*="_chatBotContainer"],[class*="chatbot"],[class*="apply-dialog"],[role="dialog"] input,[role="dialog"] [role="radiogroup"]')].some(isVisible)) {
+            return 'questionnaire_opened';
+          }
+          return false;
+        }, { directOnlyMode: directOnly }, { timeout: 30000 })
+          .then(async handle => {
+            const val = await handle.jsonValue();
+            await handle.dispose();
+            return val;
+          })
+          .catch(err => {
+            if (externalRedirectHit) return 'external_ats_redirect_detected';
+            throw err;
+          });
+
+        let outcome = await (directOnly
+          ? Promise.race([waitConfirmationPromise, externalRedirectPromise])
+          : waitConfirmationPromise);
+
+        if (directOnly) {
+          flagExternalIfDisallowed(page.url(), 'same_tab');
+          for (const popupPage of trackedPopups) {
+            if (!popupPage.isClosed()) {
+              flagExternalIfDisallowed(popupPage.url(), 'popup', popupPage);
+            }
+          }
+          if (externalRedirectHit || outcome === 'external_ats_redirect_detected') {
+            for (const popupPage of trackedPopups) {
+              if (!popupPage.isClosed()) {
+                await popupPage.close().catch(() => null);
+              }
+            }
+            const host = externalRedirectHit?.host || (() => {
+              try { return new URL(page.url()).hostname; } catch { return 'external'; }
+            })();
+            evidence.external_redirect = externalRedirectHit ?? {
+              source: 'same_tab',
+              host,
+              reason: 'external_host_blocked',
+              url: page.url(),
+            };
+            const err = new Error(`external_ats_redirect_detected: Naukri Apply redirected to disallowed external host (${host})`);
+            err.status = 'external_ats_redirect_detected';
+            err.code = 'external_ats_redirect_detected';
+            throw err;
+          }
+        }
+
+        if (outcome === 'questionnaire_opened') {
+          const chatTrace = [];
+          const chatOutcome = await tryHandleChatbot(page, ledger.candidate_facts, chatTrace, {
+            attemptId: attempt.id,
+            postingId: job.posting_id,
+            jobUrl: job.url,
+            ledgerPath,
+            savedAnswers: Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers : [],
+            openRouterCache: Array.isArray(ledger.openrouter_fact_map_cache) ? [...ledger.openrouter_fact_map_cache] : [],
+            requestHandover,
+            openRouter: {
+              key: command.openRouterKey ?? process.env.OPENROUTER_API_KEY,
+              fetcher: command.openRouterFetcher,
+              modelId: command.openRouterModelId,
+            },
+          });
+          evidence.chatbot_trace = chatTrace;
+          if (directOnly) {
+            flagExternalIfDisallowed(page.url(), 'same_tab');
+            if (externalRedirectHit) {
+              evidence.external_redirect = externalRedirectHit;
+              const err = new Error(`external_ats_redirect_detected: Naukri Apply redirected to disallowed external host (${externalRedirectHit.host})`);
+              err.status = 'external_ats_redirect_detected';
+              err.code = 'external_ats_redirect_detected';
+              throw err;
+            }
+          }
+          if (chatOutcome === 'confirmed_text' || chatOutcome === 'applied_button') {
+            outcome = `chatbot_${chatOutcome}`;
+          } else {
+            throw Error('Naukri application questionnaire opened; explicit candidate answers required');
+          }
+        }
+        evidence.confirmation = {
+          url: page.url(),
+          signal: outcome,
+          observed_at: new Date().toISOString(),
+        };
+        rateGovernor?.recordSuccess?.('naukri');
+      } finally {
+        if (directOnly) {
+          page.off('popup', attachPopupGuard);
+          context.off('page', attachPopupGuard);
+          page.off('framenavigated', onFrameNavigated);
+          page.off('request', onMainRequest);
         }
       }
-      evidence.confirmation = {
-        url: page.url(),
-        signal: outcome,
-        observed_at: new Date().toISOString(),
-      };
-      rateGovernor?.recordSuccess?.('naukri');
     });
     evidence.confirmation_capture = await capture(page, 'naukri-submitted-confirmation');
 

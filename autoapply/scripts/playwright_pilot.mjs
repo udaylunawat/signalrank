@@ -9,7 +9,7 @@ import { chromium } from '../autoapply/browser_runtime.mjs';
 import { openApprovedCdpBridge } from '../autoapply/cdp_bridge.mjs';
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import { PortalRateGovernor } from '../autoapply/rate_governor.mjs';
-import { updatePortalRateState } from '../autoapply/pilot_guard.mjs';
+import { isHostAllowedForSite, updatePortalRateState } from '../autoapply/pilot_guard.mjs';
 import { autoReconcileUnconfirmedAttempt } from '../autoapply/pilot_adapters/_shared.mjs';
 import { extractForm } from '../vendor/career_ops/web/src/lib/apply/extract.ts';
 
@@ -19,6 +19,8 @@ export const DEFAULT_ALLOWED_HOSTS = [
   'www.cutshort.io',
   'hirist.com',
   'www.hirist.com',
+  'hirist.tech',
+  'www.hirist.tech',
   'naukri.com',
   'www.naukri.com',
   'instahyre.com',
@@ -115,6 +117,13 @@ export function validatePilotCommand(command, { enableAts = false, isAllowedPort
       throw new Error('URL not in allowed portals');
     }
   };
+  const checkDirectHost = (url, site) => {
+    if (command?.directOnly !== true || !url) return;
+    const res = isHostAllowedForSite(url, site, { directOnly: true });
+    if (!res.allowed) {
+      throw new Error(`URL blocked by directOnly host policy (${res.reason || 'external_host_blocked'})`);
+    }
+  };
   const checkAtsSite = (site) => {
     const normalized = String(site ?? '').trim().toLowerCase();
     if (normalized && ATS_SITES.has(normalized) && enableAts !== true) {
@@ -124,37 +133,64 @@ export function validatePilotCommand(command, { enableAts = false, isAllowedPort
 
   if (command?.op === 'run') {
     checkAtsSite(command.site);
-    if (command.searchUrl) checkPortal(command.searchUrl);
-    if (command.jobUrl) checkPortal(command.jobUrl);
+    if (command.searchUrl) {
+      checkPortal(command.searchUrl);
+      checkDirectHost(command.searchUrl, command.site);
+    }
+    if (command.jobUrl) {
+      checkPortal(command.jobUrl);
+      checkDirectHost(command.jobUrl, command.site);
+    }
   } else if (command?.op === 'discover') {
     checkAtsSite(command.site);
-    if (command.searchUrl) checkPortal(command.searchUrl);
+    if (command.searchUrl) {
+      checkPortal(command.searchUrl);
+      checkDirectHost(command.searchUrl, command.site);
+    }
   } else if (command?.op === 'autonomous') {
     if (command.site) checkAtsSite(command.site);
     if (Array.isArray(command.sites)) {
       for (const site of command.sites) checkAtsSite(site);
     }
-    if (command.searchUrl) checkPortal(command.searchUrl);
+    if (command.searchUrl) {
+      checkPortal(command.searchUrl);
+      checkDirectHost(command.searchUrl, command.site);
+    }
     if (command.searchUrls) {
       if (Array.isArray(command.searchUrls)) {
         for (const url of command.searchUrls) {
-          if (url) checkPortal(url);
+          if (url) {
+            checkPortal(url);
+            checkDirectHost(url, command.site);
+          }
         }
       } else if (typeof command.searchUrls === 'object') {
         for (const [site, urlOrList] of Object.entries(command.searchUrls)) {
           checkAtsSite(site);
           if (Array.isArray(urlOrList)) {
             for (const url of urlOrList) {
-              if (url) checkPortal(url);
+              if (url) {
+                checkPortal(url);
+                checkDirectHost(url, site);
+              }
             }
           } else if (urlOrList) {
             checkPortal(urlOrList);
+            checkDirectHost(urlOrList, site);
           }
         }
       }
     }
   } else if (command?.op === 'reconcile_auto') {
-    if (command.jobUrl) checkPortal(command.jobUrl);
+    if (command.jobUrl) {
+      checkPortal(command.jobUrl);
+      checkDirectHost(command.jobUrl, command.site);
+    }
+  } else if (command?.op === 'inspect') {
+    if (command.url) {
+      checkPortal(command.url);
+      if (command.site) checkDirectHost(command.url, command.site);
+    }
   }
 }
 
@@ -482,6 +518,242 @@ export function createHandoverRequester(timeoutMs = 120000, deps = {}) {
   };
 }
 
+export async function dispatchPilotCommand(command, runtime) {
+  const {
+    context,
+    ledgerPath,
+    pilotDir,
+    capture,
+    portal,
+    enableAts = false,
+    trimTrackers = false,
+    effectivePaceProfile = 'balanced',
+    rateGovernor = null,
+    handoverDeps = {},
+    announce = () => {},
+    persistAndPushRateTelemetry = async () => {},
+    nextBenchmarkSeq = () => 1,
+    discoverPortalJobsFn = null,
+    runAutonomousBatchFn = null,
+    loadAdapterFn = null,
+    reconcileFn = autoReconcileUnconfirmedAttempt,
+  } = runtime;
+
+  const pages = context.pages();
+  const page = pages[command.page ?? 0] ?? null;
+  const requireExistingPage = () => {
+    if (!page) {
+      throw new Error('no_cdp_page_selected: no existing browser page available for this operation (pass newTab: true to open a new tab)');
+    }
+    return page;
+  };
+
+  if (command.op === 'status') {
+    announce({
+      pages: pages.map((p, index) => {
+        if (!portal(p.url())) return null;
+        let url;
+        try {
+          const u = new URL(p.url());
+          url = u.origin + u.pathname;
+        } catch {
+          url = '[unavailable]';
+        }
+        return { index, url };
+      }).filter(Boolean),
+    });
+    return { close: false };
+  }
+  if (command.op === 'capture') {
+    if (!page) throw Error('Missing page');
+    announce(await capture(page, command.stage ?? 'inspection'));
+    return { close: false };
+  }
+  if (command.op === 'inspect') {
+    validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
+    let target = null;
+    let temp = false;
+    if (command.newTab === true) {
+      target = await context.newPage();
+      temp = true;
+      if (command.url) {
+        await target.goto(command.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      }
+    } else {
+      target = requireExistingPage();
+      if (command.url) {
+        await target.goto(command.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      }
+    }
+    if (!portal(target.url())) throw Error('URL not in allowed portals');
+    try {
+      await target.locator('h1').first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
+      const h1 = (await target.locator('h1').allInnerTexts())
+        .map((t) => t.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+      const buttons = (await target.locator('button:visible').allInnerTexts())
+        .map((t) => t.replace(/\s+/g, ' ').trim())
+        .filter(Boolean)
+        .slice(0, 25);
+      const bodySnippet = await target.evaluate(() => (
+        (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim().slice(0, 1200)
+      )).catch(() => '');
+      const u = new URL(target.url());
+      announce({
+        url: u.origin + u.pathname + (command.includeSearch ? u.search : ''),
+        title: await target.title(),
+        h1,
+        buttons,
+        ...(command.includeBody ? { bodySnippet } : {}),
+      });
+    } finally {
+      if (temp && !command.keepOpen) await target.close().catch(() => null);
+    }
+    return { close: false };
+  }
+  if (command.op === 'discover') {
+    validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
+    const targetPage = command.newTab === true ? null : requireExistingPage();
+    const discoverFn = discoverPortalJobsFn
+      ?? (await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`)).discoverPortalJobs;
+    announce(await discoverFn({
+      context,
+      page: targetPage,
+      site: command.site,
+      searchUrl: command.searchUrl,
+      searchState: command.searchState,
+      query: command.query,
+      location: command.location,
+      locations: command.locations,
+      workplaceTypes: command.workplaceTypes,
+      seniorityLevels: command.seniorityLevels,
+      ledgerPath,
+      limit: command.limit ?? 3,
+      directOnly: command.directOnly === true,
+      ...(command.maxAgeHours !== undefined ? { maxAgeHours: command.maxAgeHours } : {}),
+      requireExactTimestamp: command.requireExactTimestamp === true,
+    }));
+    return { close: false };
+  }
+  if (command.op === 'rate_status') {
+    announce({ status: 'rate_status', portals: rateGovernor.snapshot() });
+    return { close: false };
+  }
+  if (command.op === 'pause_portal') {
+    if (!command.site) throw Error('Missing site for pause_portal');
+    rateGovernor.pausePortal(command.site, command.reason || 'manual');
+    await persistAndPushRateTelemetry();
+    announce({ status: 'portal_paused', site: command.site, portals: rateGovernor.snapshot() });
+    return { close: false };
+  }
+  if (command.op === 'resume_portal') {
+    if (!command.site) throw Error('Missing site for resume_portal');
+    rateGovernor.resumePortal(command.site);
+    await persistAndPushRateTelemetry();
+    announce({ status: 'portal_resumed', site: command.site, portals: rateGovernor.snapshot() });
+    return { close: false };
+  }
+  if (command.op === 'reconcile_auto') {
+    validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
+    const targetPage = command.newTab === true ? null : requireExistingPage();
+    const reconciled = await reconcileFn({
+      context,
+      page: targetPage,
+      ledgerPath,
+      attemptId: command.attemptId,
+      site: command.site,
+      jobUrl: command.jobUrl,
+    });
+    announce(reconciled);
+    return { close: false };
+  }
+  if (command.op === 'autonomous') {
+    validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
+    const runBatchFn = runAutonomousBatchFn
+      ?? (await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`)).runAutonomousBatch;
+    const benchmark = new PilotBenchmark();
+    const requestHandover = command.handover === false
+      ? undefined
+      : createHandoverRequester(command.handoverTimeoutMs ?? 120000, handoverDeps);
+    const effectiveCommand = {
+      trimTrackers,
+      paceProfile: effectivePaceProfile,
+      ...command,
+    };
+    try {
+      announce(await runBatchFn({
+        context,
+        ledgerPath,
+        capture,
+        benchmark,
+        command: effectiveCommand,
+        requestHandover,
+        rateGovernor,
+      }));
+    } finally {
+      await persistAndPushRateTelemetry();
+      if (pilotDir) {
+        const filename = createBenchmarkFilename({
+          site: 'autonomous',
+          seq: nextBenchmarkSeq(),
+          batchId: command.batchId,
+        });
+        const file = resolve(pilotDir, filename);
+        writeFileSync(file, JSON.stringify(benchmark.report(), null, 2), { mode: 0o600 });
+        announce({ benchmark_path: file });
+      }
+    }
+    return { close: false };
+  }
+  if (command.op === 'run') {
+    validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
+    if (!['cutshort', 'hirist', 'naukri', 'instahyre', 'greenhouse', 'lever', 'ashby', 'workday'].includes(command.site)) {
+      throw Error('Site not authorized');
+    }
+    const targetPage = command.newTab === true ? null : requireExistingPage();
+    const adapter = loadAdapterFn
+      ? await loadAdapterFn(command.site)
+      : await import(`../autoapply/pilot_adapters/${command.site}.mjs?t=${Date.now()}`);
+    const benchmark = new PilotBenchmark();
+    const requestHandover = command.handover === false
+      ? undefined
+      : createHandoverRequester(command.handoverTimeoutMs ?? 120000, handoverDeps);
+    const effectiveCommand = {
+      trimTrackers,
+      ...command,
+    };
+    try {
+      announce(await adapter.run({
+        context,
+        page: targetPage,
+        ledgerPath,
+        capture,
+        benchmark,
+        command: effectiveCommand,
+        requestHandover,
+        rateGovernor,
+      }));
+    } finally {
+      await persistAndPushRateTelemetry();
+      if (pilotDir) {
+        const filename = createBenchmarkFilename({
+          site: command.site,
+          seq: nextBenchmarkSeq(),
+          batchId: command.batchId,
+        });
+        const file = resolve(pilotDir, filename);
+        writeFileSync(file, JSON.stringify(benchmark.report(), null, 2), { mode: 0o600 });
+        announce({ benchmark_path: file });
+      }
+    }
+    return { close: false };
+  }
+  if (command.op === 'close') {
+    return { close: true };
+  }
+  throw Error('Unknown operation');
+}
+
 export async function runPilot(config) {
   const {
     pilotDir,
@@ -681,174 +953,28 @@ export async function runPilot(config) {
     handoverResolvers,
   };
 
+  const dispatchRuntime = {
+    context,
+    ledgerPath,
+    pilotDir,
+    capture,
+    portal,
+    enableAts,
+    trimTrackers,
+    effectivePaceProfile,
+    rateGovernor,
+    handoverDeps,
+    announce,
+    persistAndPushRateTelemetry,
+    nextBenchmarkSeq: () => ++benchmarkSeq,
+  };
+
   for (;;) {
     const command = await nextCommand();
     if (!command) break;
     try {
-      const pages = context.pages();
-      const page = pages[command.page ?? 0];
-      if (command.op === 'status') {
-        announce({
-          pages: pages.map((p, index) => {
-            if (!portal(p.url())) return null;
-            let url;
-            try {
-              const u = new URL(p.url());
-              url = u.origin + u.pathname;
-            } catch {
-              url = '[unavailable]';
-            }
-            return { index, url };
-          }).filter(Boolean),
-        });
-      } else if (command.op === 'capture') {
-        if (!page) throw Error('Missing page');
-        announce(await capture(page, command.stage ?? 'inspection'));
-      } else if (command.op === 'inspect') {
-        let target = page;
-        let temp = false;
-        if (command.url) {
-          if (!portal(command.url)) throw Error('URL not in allowed portals');
-          target = await context.newPage();
-          temp = true;
-          await target.goto(command.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        }
-        if (!target) throw Error('Missing page');
-        if (!portal(target.url())) throw Error('URL not in allowed portals');
-        try {
-          await target.locator('h1').first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
-          const h1 = (await target.locator('h1').allInnerTexts())
-            .map((t) => t.replace(/\s+/g, ' ').trim())
-            .filter(Boolean);
-          const buttons = (await target.locator('button:visible').allInnerTexts())
-            .map((t) => t.replace(/\s+/g, ' ').trim())
-            .filter(Boolean)
-            .slice(0, 25);
-          const bodySnippet = await target.evaluate(() => (
-            (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim().slice(0, 1200)
-          )).catch(() => '');
-          const u = new URL(target.url());
-          announce({
-            url: u.origin + u.pathname + (command.includeSearch ? u.search : ''),
-            title: await target.title(),
-            h1,
-            buttons,
-            ...(command.includeBody ? { bodySnippet } : {}),
-          });
-        } finally {
-          if (temp && !command.keepOpen) await target.close().catch(() => null);
-        }
-      } else if (command.op === 'discover') {
-        validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
-        const { discoverPortalJobs } = await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`);
-        announce(await discoverPortalJobs({
-          context,
-          site: command.site,
-          searchUrl: command.searchUrl,
-          searchState: command.searchState,
-          query: command.query,
-          location: command.location,
-          locations: command.locations,
-          workplaceTypes: command.workplaceTypes,
-          seniorityLevels: command.seniorityLevels,
-          ledgerPath,
-          limit: command.limit ?? 3,
-        }));
-      } else if (command.op === 'rate_status') {
-        announce({ status: 'rate_status', portals: rateGovernor.snapshot() });
-      } else if (command.op === 'pause_portal') {
-        if (!command.site) throw Error('Missing site for pause_portal');
-        rateGovernor.pausePortal(command.site, command.reason || 'manual');
-        await persistAndPushRateTelemetry();
-        announce({ status: 'portal_paused', site: command.site, portals: rateGovernor.snapshot() });
-      } else if (command.op === 'resume_portal') {
-        if (!command.site) throw Error('Missing site for resume_portal');
-        rateGovernor.resumePortal(command.site);
-        await persistAndPushRateTelemetry();
-        announce({ status: 'portal_resumed', site: command.site, portals: rateGovernor.snapshot() });
-      } else if (command.op === 'reconcile_auto') {
-        validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
-        const reconciled = await autoReconcileUnconfirmedAttempt({
-          context,
-          ledgerPath,
-          attemptId: command.attemptId,
-          site: command.site,
-          jobUrl: command.jobUrl,
-        });
-        announce(reconciled);
-      } else if (command.op === 'autonomous') {
-        validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
-        const { runAutonomousBatch } = await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`);
-        const benchmark = new PilotBenchmark();
-        const requestHandover = command.handover === false
-          ? undefined
-          : createHandoverRequester(command.handoverTimeoutMs ?? 120000, handoverDeps);
-        const effectiveCommand = {
-          trimTrackers,
-          paceProfile: effectivePaceProfile,
-          ...command,
-        };
-        try {
-          announce(await runAutonomousBatch({
-            context,
-            ledgerPath,
-            capture,
-            benchmark,
-            command: effectiveCommand,
-            requestHandover,
-            rateGovernor,
-          }));
-        } finally {
-          await persistAndPushRateTelemetry();
-          const filename = createBenchmarkFilename({
-            site: 'autonomous',
-            seq: ++benchmarkSeq,
-            batchId: command.batchId,
-          });
-          const file = resolve(pilotDir, filename);
-          writeFileSync(file, JSON.stringify(benchmark.report(), null, 2), { mode: 0o600 });
-          announce({ benchmark_path: file });
-        }
-      } else if (command.op === 'run') {
-        validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
-        if (!['cutshort', 'hirist', 'naukri', 'instahyre', 'greenhouse', 'lever', 'ashby', 'workday'].includes(command.site)) {
-          throw Error('Site not authorized');
-        }
-        const adapter = await import(`../autoapply/pilot_adapters/${command.site}.mjs?t=${Date.now()}`);
-        const benchmark = new PilotBenchmark();
-        const requestHandover = command.handover === false
-          ? undefined
-          : createHandoverRequester(command.handoverTimeoutMs ?? 120000, handoverDeps);
-        const effectiveCommand = {
-          trimTrackers,
-          ...command,
-        };
-        try {
-          announce(await adapter.run({
-            context,
-            ledgerPath,
-            capture,
-            benchmark,
-            command: effectiveCommand,
-            requestHandover,
-            rateGovernor,
-          }));
-        } finally {
-          await persistAndPushRateTelemetry();
-          const filename = createBenchmarkFilename({
-            site: command.site,
-            seq: ++benchmarkSeq,
-            batchId: command.batchId,
-          });
-          const file = resolve(pilotDir, filename);
-          writeFileSync(file, JSON.stringify(benchmark.report(), null, 2), { mode: 0o600 });
-          announce({ benchmark_path: file });
-        }
-      } else if (command.op === 'close') {
-        break;
-      } else {
-        throw Error('Unknown operation');
-      }
+      const outcome = await dispatchPilotCommand(command, dispatchRuntime);
+      if (outcome?.close) break;
     } catch (error) {
       const safeMsg = redactErrorText(error?.message);
       announce({ status: 'blocked', error_type: error.name, error_message: safeMsg });

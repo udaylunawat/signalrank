@@ -1,6 +1,7 @@
 import { basename } from 'node:path';
 import {
-  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
+  canonicalJob, claimPilotAttempt, hashProfileIdentity, isHostAllowedForSite,
+  matchCandidateIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
 } from '../pilot_guard.mjs';
 import {
   assertPageJobSuitability,
@@ -14,6 +15,7 @@ import {
   shouldReuseSharedProfileResume,
   validatePilotRun,
   verifyExpectedHeading,
+  verifyPortalProfileIdentity,
   writeAdapterEvidence,
 } from './_shared.mjs';
 
@@ -126,6 +128,17 @@ export async function run({
   rateGovernor = null,
 }) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'instahyre', command);
+  const jobFilters = ledger?.job_filters || ledger?.candidate_facts?.job_filters || {};
+  const directOnly = command.directOnly === true || jobFilters.direct_only === true;
+  if (directOnly) {
+    const hostVerdict = isHostAllowedForSite(job.url, 'instahyre', { directOnly: true });
+    if (!hostVerdict.allowed) {
+      const err = new Error(`blocked_external_redirect: Instahyre job URL host not allowed in directOnly mode (${hostVerdict.host || 'unknown'})`);
+      err.status = 'blocked_external_redirect';
+      err.code = 'blocked_external_redirect';
+      throw err;
+    }
+  }
   const resume = reviewedResume(command);
   const ownPage = !reusedPage;
   const page = reusedPage ?? await context.newPage();
@@ -182,23 +195,54 @@ export async function run({
         notReadyMessage: 'Instahyre mobile OTP verification or login is required',
         rateGovernor,
       }));
-      await page.waitForFunction(({ name, email, firstName, allowMixed }) => {
-        const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
-        if (/Hold on, loading page/i.test(text) && text.length < 400) return false;
-        const inputs = [...document.querySelectorAll('input')].map(el => el.value ?? '').join(' ');
-        const combined = `${text} ${inputs}`;
-        const exactMatch = combined.includes(name) && combined.toLowerCase().includes(email.toLowerCase());
-        if (exactMatch) return true;
-        if (allowMixed && firstName && combined.toLowerCase().includes(firstName.toLowerCase()) && /SIGN OUT/i.test(text)) {
-          return true;
+      const deadline = Date.now() + 30000;
+      const firstName = String(ledger.candidate ?? '').trim().split(/\s+/)[0] ?? '';
+      let lastObserved = '';
+      let stableSince = 0;
+      let lastIdentityErr = null;
+      let identityVerdict = null;
+      while (Date.now() < deadline) {
+        const snap = await page.evaluate(() => {
+          const text = document.body?.innerText?.replace(/\s+/g, ' ').trim() ?? '';
+          const inputs = [...document.querySelectorAll('input')].map(el => el.value ?? '').join(' ');
+          return {
+            text,
+            combined: `${text} ${inputs}`.trim(),
+            readyState: document.readyState,
+            loading: /Hold on, loading page/i.test(text) && text.length < 400,
+          };
+        });
+        if (!snap.loading && snap.combined) {
+          const mixedAuth = command.allowMixedProfile === true &&
+            Boolean(firstName) &&
+            /SIGN OUT/i.test(snap.text) &&
+            matchCandidateIdentity({ observedText: snap.combined, expectedName: firstName, requireEmail: false }).nameMatched;
+          try {
+            identityVerdict = verifyPortalProfileIdentity({
+              observedText: snap.combined,
+              ledger,
+              site: 'instahyre',
+              allowMixed: command.allowMixedProfile === true,
+              mixedAuthorized: mixedAuth,
+            });
+            break;
+          } catch (err) {
+            lastIdentityErr = err;
+          }
+          if (snap.readyState === 'complete') {
+            if (snap.combined !== lastObserved) {
+              lastObserved = snap.combined;
+              stableSince = Date.now();
+            } else if (Date.now() - stableSince >= 1000) {
+              throw lastIdentityErr;
+            }
+          }
         }
-        return false;
-      }, {
-        name: ledger.candidate,
-        email: ledger.email,
-        firstName: String(ledger.candidate ?? '').split(/\s+/)[0],
-        allowMixed: command.allowMixedProfile === true,
-      }, { timeout: 30000 });
+        await page.waitForTimeout(100);
+      }
+      if (!identityVerdict) {
+        throw lastIdentityErr ?? Error('Instahyre profile identity mismatch');
+      }
       setCachedIdentity(context, 'instahyre', { candidate: ledger.candidate, email: ledger.email });
     }, { category: 'setup' });
     evidence.profile_capture = await capture(page, 'instahyre-profile-verified');

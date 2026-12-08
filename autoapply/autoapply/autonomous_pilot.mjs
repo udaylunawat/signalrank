@@ -1,17 +1,18 @@
 import { readFileSync } from 'node:fs';
 import { resolveLowMemoryMode } from './browser_config.mjs';
 import { classifyObservedPage } from './naukri.mjs';
-import { canonicalJob, isAttemptKeyBlocked } from './pilot_guard.mjs';
+import { canonicalJob, isAttemptKeyBlocked, isHostAllowedForSite } from './pilot_guard.mjs';
 import { PilotBenchmark } from './pilot_benchmark.mjs';
 import { attachSafeTrackerTrimming, normalize } from './pilot_adapters/_shared.mjs';
 import { buildHiringCafeSearchUrl, discoverHiringCafeJobs } from './pilot_adapters/hiringcafe.mjs';
-import { matchesJobFilters } from './form_answers.mjs';
+import { matchesJobFilters, parseExactPostedTimestamp } from './form_answers.mjs';
 import { PortalRateGovernor } from './rate_governor.mjs';
 
 export const discoveryConfigs = {
   hirist: {
     feedUrl: 'https://www.hirist.com/jobfeed',
-    linkSelector: 'a[href*="/j/"]',
+    fallbackFeedUrl: 'https://www.hirist.tech/jobfeed',
+    linkSelector: 'a[href*="/j/"], a[href*="/tech/"], a[href*="/job/"], [data-job-id] a',
   },
   cutshort: {
     feedUrl: 'https://cutshort.io/profile/all-jobs',
@@ -104,6 +105,173 @@ function seenKeysFromLedger(ledger) {
   return seen;
 }
 
+function extractJobMetadataFromJson(payload, site, metaById, metaByPath) {
+  if (!payload || typeof payload !== 'object') return;
+  const queue = [payload];
+  let visited = 0;
+  const maxNodes = 600;
+  while (queue.length > 0 && visited < maxNodes) {
+    const node = queue.shift();
+    visited += 1;
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (item && typeof item === 'object') queue.push(item);
+      }
+      continue;
+    }
+
+    const rawId = node.jobId ?? node.job_id ?? node.posting_id ?? node.postingId ?? node.id ?? null;
+    const rawUrl = node.jdURL ?? node.jdUrl ?? node.jobUrl ?? node.job_url ?? node.url ?? null;
+    const rawTimestamp =
+      node.createdDate ??
+      node.created_date ??
+      node.createdAt ??
+      node.created_at ??
+      node.postedDate ??
+      node.posted_date ??
+      node.postedAt ??
+      node.posted_at ??
+      node.publishedAt ??
+      node.published_at ??
+      node.datePosted ??
+      node.created ??
+      node.timestamp ??
+      null;
+    const postedLabel =
+      node.footerPlaceholderLabel ??
+      node.postedDateLabel ??
+      node.postedLabel ??
+      node.posted_label ??
+      null;
+    const redirectUrl =
+      node.applyRedirectUrl ??
+      node.redirectUrl ??
+      node.externalApplyUrl ??
+      node.apply_url ??
+      node.external_url ??
+      null;
+    const applyType = String(node.applyType ?? node.apply_type ?? '').trim();
+    const isExternalRedirect = Boolean(
+      node.isExternal === true ||
+      node.is_external === true ||
+      node.isExternalApply === true ||
+      /^(?:external|company|redirect)/i.test(applyType) ||
+      (typeof redirectUrl === 'string' &&
+        redirectUrl.trim() &&
+        !isHostAllowedForSite(redirectUrl, site, { directOnly: true }).allowed),
+    );
+
+    const hasJobIdentity = (rawId !== null && rawId !== '') || (typeof rawUrl === 'string' && rawUrl.trim() !== '');
+    const hasUsefulMeta = rawTimestamp !== null || Boolean(postedLabel) || isExternalRedirect || Boolean(redirectUrl);
+    if (hasJobIdentity && hasUsefulMeta) {
+      const record = {
+        rawTimestamp,
+        postedLabel: typeof postedLabel === 'string' && postedLabel.trim() ? postedLabel.trim() : null,
+        redirectUrl: typeof redirectUrl === 'string' && redirectUrl.trim() ? redirectUrl.trim() : null,
+        isExternalRedirect,
+      };
+      if (rawId !== null && rawId !== '') {
+        metaById.set(String(rawId).trim(), record);
+      }
+      if (typeof rawUrl === 'string' && rawUrl.trim()) {
+        try {
+          const parsedUrl = new URL(rawUrl, 'https://example.invalid');
+          const cleanPath = parsedUrl.pathname.replace(/\/$/, '').toLowerCase();
+          if (cleanPath) metaByPath.set(cleanPath, record);
+          const naukriIdMatch = /-(\d{12})$/.exec(cleanPath);
+          if (naukriIdMatch) metaById.set(naukriIdMatch[1], record);
+          const hiristIdMatch = /\/j\/.*-(\d+)$/.exec(cleanPath);
+          if (hiristIdMatch) metaById.set(hiristIdMatch[1], record);
+          const instahyreIdMatch = /\/job-(\d+)/.exec(cleanPath);
+          if (instahyreIdMatch) metaById.set(instahyreIdMatch[1], record);
+        } catch {
+          // Ignore unparseable relative paths in auxiliary JSON fields.
+        }
+      }
+    }
+
+    for (const val of Object.values(node)) {
+      if (val && typeof val === 'object') {
+        queue.push(val);
+      }
+    }
+  }
+}
+
+async function detectDiscoveryAuthWall(page, site) {
+  let pathname = '';
+  try {
+    pathname = new URL(page.url()).pathname.toLowerCase();
+  } catch {
+    pathname = '';
+  }
+  const isLoginUrl = /\/(?:nlogin|login|signin|sign-in|candidate-login|jobseeker-login|auth\/login|register)\b/i.test(pathname);
+  const domSignals = await page.evaluate((siteName) => {
+    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+    const isVis = el => Boolean(
+      el &&
+      el.getClientRects().length > 0 &&
+      getComputedStyle(el).visibility !== 'hidden' &&
+      getComputedStyle(el).display !== 'none',
+    );
+    const hasPasswordInput = [...document.querySelectorAll('input[type="password"]')].some(isVis);
+    const hasEmailInput = [...document.querySelectorAll('input[type="email"], input[name*="email" i], input[placeholder*="email" i]')].some(isVis);
+    const headingText = [...document.querySelectorAll('h1, h2, h3, [role="heading"]')]
+      .filter(isVis)
+      .map(el => norm(el.innerText))
+      .join(' | ');
+    const buttonTexts = [...document.querySelectorAll('button, [role="button"], a')]
+      .filter(isVis)
+      .map(el => norm(el.innerText))
+      .filter(Boolean);
+    const bodyText = norm(document.body?.innerText).slice(0, 1200);
+    const explicitLoginHeading =
+      /\b(?:candidate login|jobseeker login|sign in to (?:cutshort|hirist|naukri|instahyre)|login to (?:cutshort|hirist|naukri|instahyre)|log in to your account|use otp to login|sign in to continue)\b/i.test(headingText) ||
+      (siteName === 'cutshort' && /\bcandidate login\b/i.test(bodyText)) ||
+      (siteName === 'hirist' && /\b(?:jobseeker login|candidate login|login to hirist)\b/i.test(bodyText)) ||
+      (siteName === 'naukri' && /\b(?:login to naukri|use otp to login)\b/i.test(bodyText)) ||
+      (siteName === 'instahyre' && /\b(?:candidate login|sign in to instahyre)\b/i.test(bodyText));
+    const hasLoginAction = buttonTexts.some(t => /^(?:login|log in|sign in|continue with google|login with google|get otp|use otp to login)$/i.test(t));
+    return {
+      hasPasswordInput,
+      explicitLoginHeading,
+      hasEmailAndLoginAction: hasEmailInput && hasLoginAction,
+    };
+  }, site).catch(() => ({
+    hasPasswordInput: false,
+    explicitLoginHeading: false,
+    hasEmailAndLoginAction: false,
+  }));
+
+  const authRequired = Boolean(
+    isLoginUrl ||
+    domSignals.hasPasswordInput ||
+    domSignals.explicitLoginHeading ||
+    domSignals.hasEmailAndLoginAction,
+  );
+  return { authRequired, isLoginUrl };
+}
+
+function canonicalJobForDiscovery(site, absoluteUrl) {
+  try {
+    return canonicalJob(site, absoluteUrl);
+  } catch (err) {
+    if (site === 'hirist') {
+      try {
+        const parsed = new URL(absoluteUrl);
+        if (parsed.hostname === 'hirist.tech' || parsed.hostname === 'www.hirist.tech') {
+          parsed.hostname = 'www.hirist.com';
+          return canonicalJob('hirist', parsed.toString());
+        }
+      } catch {
+        // Fall through to original error.
+      }
+    }
+    throw err;
+  }
+}
+
 export async function discoverPortalJobs({
   context,
   page: existingPage = null,
@@ -118,6 +286,10 @@ export async function discoverPortalJobs({
   ledgerPath,
   limit = 3,
   nativeOnly = true,
+  directOnly = false,
+  maxAgeHours = null,
+  requireExactTimestamp = false,
+  nowMs = Date.now(),
   tier1Only = true,
   persistAssistedQueue = true,
   verifyCardTitles = false,
@@ -146,24 +318,98 @@ export async function discoverPortalJobs({
   }
   const ledger = ledgerPath ? JSON.parse(readFileSync(ledgerPath, 'utf8')) : null;
   const seen = seenKeysFromLedger(ledger);
-  const jobFilters = ledger?.job_filters || ledger?.candidate_facts?.job_filters || {};
+  const baseFilters = ledger?.job_filters || ledger?.candidate_facts?.job_filters || {};
+  const effectiveDirectOnly = directOnly === true || baseFilters.direct_only === true;
+  const effectiveMaxAgeHours = maxAgeHours != null && Number.isFinite(Number(maxAgeHours))
+    ? Number(maxAgeHours)
+    : (baseFilters.max_age_hours ?? null);
+  const effectiveRequireExactTimestamp = requireExactTimestamp === true || baseFilters.require_exact_timestamp === true;
+  const jobFilters = {
+    ...baseFilters,
+    ...(effectiveMaxAgeHours != null ? { max_age_hours: effectiveMaxAgeHours } : {}),
+    ...(effectiveRequireExactTimestamp ? { require_exact_timestamp: true } : {}),
+    ...(effectiveDirectOnly ? { direct_only: true } : {}),
+  };
   const ownsPage = !existingPage;
   const page = existingPage ?? await context.newPage();
   page.setDefaultTimeout(15000);
-  try {
-    const feed = buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger });
-    await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    const waitSel = site === 'instahyre'
-      ? `${config.linkSelector}, .employer-block ul[id^="job-skills-"]`
-      : config.linkSelector;
-    await page.locator(waitSel).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
-    const extractedCards = await page.evaluate(({ linkSelector, siteName }) => {
+
+  const interceptedMetaById = new Map();
+  const interceptedMetaByPath = new Map();
+  const pendingMetaParses = [];
+  const onResponse = (response) => {
+    try {
+      const status = response.status();
+      if (status < 200 || status >= 300) return;
+      const contentType = String(response.headers?.()['content-type'] ?? '').toLowerCase();
+      const respUrl = response.url();
+      const looksJson = contentType.includes('json') ||
+        /jobapi|\/api\/|search|opportunit|jobfeed|job-listings|jobs\.json/i.test(respUrl);
+      if (!looksJson) return;
+      const p = response.json()
+        .then(json => extractJobMetadataFromJson(json, site, interceptedMetaById, interceptedMetaByPath))
+        .catch(() => null);
+      pendingMetaParses.push(p);
+    } catch {
+      // Non-fatal: response telemetry is best-effort.
+    }
+  };
+  page.on('response', onResponse);
+
+  const extractDomCardsAndJsonLd = async () => {
+    const domData = await page.evaluate(({ linkSelector, siteName }) => {
       const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
       const cardSelector = 'article, [data-job-id], [class*="job-card" i], [class*="jobCard" i], [class*="job-tuple" i], [class*="jobTuple" i], [class*="tuple" i], [class*="card" i], [class*="listing" i], li';
       const titleSelector = 'h1, h2, h3, h4, [class*="title" i], [data-testid*="title" i], [data-qa*="title" i]';
       const companySelector = '[class*="company" i], [data-testid*="company" i], [class*="comp-name" i], [class*="org" i]';
       const salarySelector = '[class*="salary" i], [class*="ctc" i], [class*="package" i], [data-testid*="salary" i]';
       const badgeSelector = 'button, [role="button"], [class*="badge" i], [class*="status" i], [class*="applied" i]';
+      const dateSelector = 'time[datetime], [data-created-date], [data-posted-at], [data-posted], [data-timestamp], [class*="date" i], [class*="posted" i], [class*="ago" i], .job-post-day';
+
+      const jsonLdDates = [];
+      for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+        try {
+          const parsed = JSON.parse(script.textContent || '');
+          const items = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.['@graph']) ? parsed['@graph'] : [parsed]);
+          for (const item of items) {
+            if (!item || typeof item !== 'object') continue;
+            if (item.datePosted || item.createdDate) {
+              jsonLdDates.push({
+                url: typeof item.url === 'string' ? item.url : null,
+                id: item.identifier?.value ?? item.identifier ?? null,
+                datePosted: item.datePosted ?? item.createdDate,
+              });
+            }
+          }
+        } catch {
+          // Ignore malformed JSON-LD blocks.
+        }
+      }
+
+      const readCardTimestamp = root => {
+        if (!root) return { rawTimestamp: null, postedLabel: null };
+        const attrTs =
+          root.getAttribute?.('data-created-date') ||
+          root.getAttribute?.('data-posted-at') ||
+          root.getAttribute?.('data-posted') ||
+          root.getAttribute?.('data-timestamp') ||
+          null;
+        const timeEl = root.querySelector('time[datetime]');
+        const datetimeAttr = timeEl?.getAttribute('datetime') || null;
+        const dataDateEl = root.querySelector('[data-created-date], [data-posted-at], [data-posted], [data-timestamp]');
+        const nestedAttrTs =
+          dataDateEl?.getAttribute('data-created-date') ||
+          dataDateEl?.getAttribute('data-posted-at') ||
+          dataDateEl?.getAttribute('data-posted') ||
+          dataDateEl?.getAttribute('data-timestamp') ||
+          null;
+        const dateEl = root.querySelector(dateSelector);
+        const postedLabel = norm(dateEl?.innerText || timeEl?.innerText || '') || null;
+        return {
+          rawTimestamp: datetimeAttr || attrTs || nestedAttrTs || null,
+          postedLabel,
+        };
+      };
 
       const parseSalary = text => {
         const raw = String(text ?? '');
@@ -194,7 +440,7 @@ export async function discoverPortalJobs({
 
       const anchors = [...document.querySelectorAll(linkSelector)];
       if (anchors.length === 0 && siteName === 'instahyre') {
-        return [...document.querySelectorAll('.employer-block')].map(block => {
+        const cards = [...document.querySelectorAll('.employer-block')].map(block => {
           const skillsUl = block.querySelector('ul[id^="job-skills-"]');
           const idMatch = skillsUl?.id?.match(/^job-skills-(\d+)$/);
           if (!idMatch) return null;
@@ -209,6 +455,7 @@ export async function discoverPortalJobs({
           const { salary_lpa, max_salary_lpa } = parseSalary(blockText);
           const { min_exp_years, max_exp_years } = parseExp(blockText);
           const applied = /\bapplied\b/i.test(norm(block.querySelector('.action-links')?.innerText || ''));
+          const { rawTimestamp, postedLabel } = readCardTimestamp(block);
           return {
             rawHref: `/job-${jobId}`,
             title,
@@ -221,13 +468,17 @@ export async function discoverPortalJobs({
             bodySnippet: blockText.slice(0, 600),
             alreadyApplied: applied,
             externalRedirect: false,
+            cardExternalHref: null,
             nativeApply: true,
             hasStructuredCard: true,
+            rawTimestamp,
+            postedLabel,
           };
         }).filter(Boolean);
+        return { cards, jsonLdDates };
       }
 
-      return anchors.map(anchor => {
+      const cards = anchors.map(anchor => {
         const rawHref = anchor.href || anchor.getAttribute('href') || '';
         let card = anchor.closest(cardSelector);
         if (card && (card === document.body || card === document.documentElement)) card = null;
@@ -248,13 +499,20 @@ export async function discoverPortalJobs({
         const salarySource = norm(salaryEl?.innerText || cardTextFull);
         const { salary_lpa, max_salary_lpa } = parseSalary(salarySource);
         const { min_exp_years, max_exp_years } = parseExp(cardTextFull);
+        const { rawTimestamp, postedLabel } = readCardTimestamp(card || anchor);
 
         let alreadyApplied = false;
         let externalRedirect = false;
+        let cardExternalHref = null;
         let nativeApply = false;
         if (card) {
           const cardText = norm(card.innerText);
-          externalRedirect = /apply on company site|external apply/i.test(cardText);
+          externalRedirect =
+            /apply on company site|external apply/i.test(cardText) ||
+            card.getAttribute?.('data-external') === 'true' ||
+            card.getAttribute?.('data-external-apply') === 'true';
+          const attrRedirect = card.getAttribute?.('data-redirect-url') || card.getAttribute?.('data-apply-url') || null;
+          if (attrRedirect) cardExternalHref = attrRedirect;
           for (const el of card.querySelectorAll(badgeSelector)) {
             const t = norm(el.innerText);
             if (/\balready applied\b|\bapplied\b/i.test(t)) {
@@ -275,6 +533,10 @@ export async function discoverPortalJobs({
           if (!nativeApply && !externalRedirect) {
             for (const link of card.querySelectorAll('a')) {
               if (/^(?:apply|apply now|quick apply|apply to this job)$/i.test(norm(link.innerText))) {
+                const href = link.href || link.getAttribute('href') || '';
+                if (href && /^https?:\/\//i.test(href) && !cardExternalHref) {
+                  cardExternalHref = href;
+                }
                 nativeApply = true;
                 break;
               }
@@ -298,16 +560,132 @@ export async function discoverPortalJobs({
           bodySnippet: cardTextFull.slice(0, 600),
           alreadyApplied,
           externalRedirect,
+          cardExternalHref,
           nativeApply,
           hasStructuredCard,
+          rawTimestamp,
+          postedLabel,
         };
       }).filter(item => item.rawHref);
+      return { cards, jsonLdDates };
     }, { linkSelector: config.linkSelector, siteName: site });
+
+    for (const item of domData.jsonLdDates ?? []) {
+      if (!item?.datePosted) continue;
+      const rec = { rawTimestamp: item.datePosted, postedLabel: null, redirectUrl: null, isExternalRedirect: false };
+      if (item.id != null && String(item.id).trim()) {
+        interceptedMetaById.set(String(item.id).trim(), rec);
+      }
+      if (item.url) {
+        try {
+          const cleanPath = new URL(item.url, 'https://example.invalid').pathname.replace(/\/$/, '').toLowerCase();
+          if (cleanPath) interceptedMetaByPath.set(cleanPath, rec);
+        } catch {}
+      }
+    }
+    return domData.cards;
+  };
+
+  const waitForCardsOrAuthWall = async (waitSel, timeout = 15000) => {
+    await page.waitForFunction((sel) => {
+      const isVis = el => Boolean(
+        el &&
+        el.getClientRects().length > 0 &&
+        getComputedStyle(el).visibility !== 'hidden' &&
+        getComputedStyle(el).display !== 'none',
+      );
+      if ([...document.querySelectorAll(sel)].some(isVis)) return true;
+      if (/\/(?:nlogin|login|signin|sign-in|candidate-login|jobseeker-login)\b/i.test(location.pathname)) return true;
+      if ([...document.querySelectorAll('input[type="password"]')].some(isVis)) return true;
+      const heading = [...document.querySelectorAll('h1, h2, h3, [role="heading"]')]
+        .filter(isVis)
+        .map(el => el.innerText || '')
+        .join(' ');
+      if (/\b(?:candidate login|jobseeker login|sign in to |login to |use otp to login)\b/i.test(heading)) return true;
+      return false;
+    }, waitSel, { timeout }).catch(() => null);
+  };
+
+  try {
+    let feed = buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger });
+    await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    const waitSel = site === 'instahyre'
+      ? `${config.linkSelector}, .employer-block ul[id^="job-skills-"]`
+      : config.linkSelector;
+    const canTryHiristFallback = Boolean(
+      site === 'hirist' &&
+      !searchUrl &&
+      feed === 'https://www.hirist.com/jobfeed' &&
+      config.fallbackFeedUrl,
+    );
+    await waitForCardsOrAuthWall(waitSel, canTryHiristFallback ? 3000 : 15000);
+    await Promise.allSettled(pendingMetaParses);
+    let extractedCards = await extractDomCardsAndJsonLd();
+    let authWall = await detectDiscoveryAuthWall(page, site);
+
+    if (authWall.isLoginUrl || (extractedCards.length === 0 && authWall.authRequired)) {
+      return {
+        site,
+        feed_url: feed,
+        auth_required: true,
+        reason: 'portal_login_required',
+        links_found: 0,
+        skipped_seen: 0,
+        skipped_applied: 0,
+        skipped_filtered: 0,
+        skipped_timestamp_unavailable: 0,
+        skipped_external_redirect: 0,
+        zero_reload_count: 0,
+        jobs: [],
+        candidates: [],
+      };
+    }
+
+    if (
+      site === 'hirist' &&
+      !searchUrl &&
+      feed === 'https://www.hirist.com/jobfeed' &&
+      extractedCards.length === 0 &&
+      config.fallbackFeedUrl
+    ) {
+      try {
+        await page.goto(config.fallbackFeedUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        await waitForCardsOrAuthWall(waitSel);
+        await Promise.allSettled(pendingMetaParses);
+        const fallbackCards = await extractDomCardsAndJsonLd();
+        const fallbackAuth = await detectDiscoveryAuthWall(page, site);
+        if (fallbackAuth.isLoginUrl || (fallbackCards.length === 0 && fallbackAuth.authRequired)) {
+          return {
+            site,
+            feed_url: config.fallbackFeedUrl,
+            auth_required: true,
+            reason: 'portal_login_required',
+            links_found: 0,
+            skipped_seen: 0,
+            skipped_applied: 0,
+            skipped_filtered: 0,
+            skipped_timestamp_unavailable: 0,
+            skipped_external_redirect: 0,
+            zero_reload_count: 0,
+            jobs: [],
+            candidates: [],
+          };
+        }
+        if (fallbackCards.length > 0) {
+          feed = config.fallbackFeedUrl;
+          extractedCards = fallbackCards;
+        }
+      } catch {
+        // Fallback host unreachable (e.g., offline or loopback fixture without hirist.tech).
+      }
+    }
 
     const candidates = [];
     let skippedSeen = 0;
     let skippedApplied = 0;
     let skippedFiltered = 0;
+    let skippedTimestampUnavailable = 0;
+    let skippedExternalRedirect = 0;
     const scanCap = Math.max(limit * 4, 20);
     const companyCounts = new Map();
     const maxPerCompany = Number.isInteger(jobFilters.max_per_company_per_batch) && jobFilters.max_per_company_per_batch > 0
@@ -315,10 +693,16 @@ export async function discoverPortalJobs({
       : null;
     for (const card of extractedCards) {
       let job;
+      let rawAbsolute;
       try {
-        const absolute = new URL(card.rawHref, feed).toString();
-        job = canonicalJob(site, absolute);
+        rawAbsolute = new URL(card.rawHref, feed).toString();
+        job = canonicalJobForDiscovery(site, rawAbsolute);
       } catch {
+        if (effectiveDirectOnly && typeof card.rawHref === 'string' && /^https?:\/\//i.test(card.rawHref)) {
+          if (!isHostAllowedForSite(card.rawHref, site, { directOnly: true }).allowed) {
+            skippedExternalRedirect += 1;
+          }
+        }
         continue;
       }
       if (seen.has(job.key) || (ledger && isAttemptKeyBlocked(ledger, job.key))) {
@@ -331,7 +715,42 @@ export async function discoverPortalJobs({
         skippedApplied += 1;
         continue;
       }
-      if (nativeOnly && card.externalRedirect) {
+
+      const jobPathname = (() => {
+        try {
+          return new URL(job.url).pathname.replace(/\/$/, '').toLowerCase();
+        } catch {
+          return '';
+        }
+      })();
+      const interceptedMeta =
+        interceptedMetaById.get(String(job.posting_id)) ||
+        (jobPathname ? interceptedMetaByPath.get(jobPathname) : null) ||
+        null;
+
+      const rawTs = interceptedMeta?.rawTimestamp ?? card.rawTimestamp ?? null;
+      const parsedTs = parseExactPostedTimestamp(rawTs, nowMs);
+      const posted_at = parsedTs ? parsedTs.iso : null;
+      const posted_at_exact = Boolean(parsedTs);
+      const posted_label =
+        interceptedMeta?.postedLabel ||
+        card.postedLabel ||
+        (!parsedTs && typeof rawTs === 'string' && rawTs.trim() ? rawTs.trim() : null);
+
+      const cardHrefExternal = Boolean(
+        card.cardExternalHref && !isHostAllowedForSite(card.cardExternalHref, site, { directOnly: true }).allowed,
+      );
+      const isExternalRedirect = Boolean(
+        card.externalRedirect || interceptedMeta?.isExternalRedirect || cardHrefExternal,
+      );
+      const hostCheck = isHostAllowedForSite(rawAbsolute, site, { directOnly: effectiveDirectOnly });
+
+      if (effectiveDirectOnly && (isExternalRedirect || !hostCheck.allowed)) {
+        skippedExternalRedirect += 1;
+        continue;
+      }
+      if (nativeOnly && isExternalRedirect) {
+        skippedExternalRedirect += 1;
         continue;
       }
 
@@ -345,12 +764,19 @@ export async function discoverPortalJobs({
         min_exp_years: card.min_exp_years,
         max_exp_years: card.max_exp_years,
         bodySnippet: card.bodySnippet,
+        posted_at,
+        posted_at_exact,
+        posted_label,
         nativeApply: card.nativeApply,
-        externalRedirect: card.externalRedirect,
+        externalRedirect: isExternalRedirect,
+        is_external_redirect: isExternalRedirect,
         hasStructuredCard: card.hasStructuredCard,
       };
-      const filterCheck = matchesJobFilters(candidate, jobFilters);
+      const filterCheck = matchesJobFilters(candidate, jobFilters, { nowMs });
       if (!filterCheck.allowed) {
+        if (filterCheck.reason === 'timestamp_unavailable') {
+          skippedTimestampUnavailable += 1;
+        }
         skippedFiltered += 1;
         continue;
       }
@@ -391,6 +817,10 @@ export async function discoverPortalJobs({
           ...(candidate.company ? { company: candidate.company } : {}),
           ...(candidate.salary_lpa != null ? { salary_lpa: candidate.salary_lpa } : {}),
           ...(candidate.max_salary_lpa != null ? { max_salary_lpa: candidate.max_salary_lpa } : {}),
+          posted_at: candidate.posted_at,
+          posted_at_exact: candidate.posted_at_exact,
+          posted_label: candidate.posted_label,
+          ...(candidate.is_external_redirect ? { is_external_redirect: true } : {}),
           discovery_mode: 'zero_reload',
         });
         continue;
@@ -399,9 +829,14 @@ export async function discoverPortalJobs({
       try {
         await page.goto(candidate.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
         await page.locator('h1').first().waitFor({ state: 'visible', timeout: 10000 });
+        await Promise.allSettled(pendingMetaParses);
+        if (effectiveDirectOnly && !isHostAllowedForSite(page.url(), site, { directOnly: true }).allowed) {
+          skippedExternalRedirect += 1;
+          continue;
+        }
         const expectedTitle = normalize(await page.locator('h1').first().innerText());
         if (!expectedTitle) continue;
-        if (site === 'naukri' && nativeOnly) {
+        if (site === 'naukri' && (nativeOnly || effectiveDirectOnly)) {
           const snapshot = await page.evaluate(() => {
             const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
             const vis = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
@@ -412,7 +847,45 @@ export async function discoverPortalJobs({
             };
           });
           const cls = classifyObservedPage(snapshot);
-          if (cls.status !== 'native_apply_entry') continue;
+          if (cls.status !== 'native_apply_entry') {
+            if (cls.status === 'employer_redirect_entry') skippedExternalRedirect += 1;
+            continue;
+          }
+        }
+        let posted_at = candidate.posted_at;
+        let posted_at_exact = candidate.posted_at_exact;
+        let posted_label = candidate.posted_label;
+        if (!posted_at_exact) {
+          const detailMeta = interceptedMetaById.get(String(candidate.posting_id)) || null;
+          const pageDate = await page.evaluate(() => {
+            const t = document.querySelector('time[datetime]')?.getAttribute('datetime') ||
+              document.querySelector('[data-created-date]')?.getAttribute('data-created-date') ||
+              null;
+            if (t) return t;
+            for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+              try {
+                const parsed = JSON.parse(script.textContent || '');
+                if (parsed?.datePosted) return parsed.datePosted;
+              } catch {}
+            }
+            return null;
+          }).catch(() => null);
+          const parsedDetail = parseExactPostedTimestamp(detailMeta?.rawTimestamp ?? pageDate, nowMs);
+          if (parsedDetail) {
+            posted_at = parsedDetail.iso;
+            posted_at_exact = true;
+          }
+          if (!posted_label && detailMeta?.postedLabel) {
+            posted_label = detailMeta.postedLabel;
+          }
+        }
+        if (effectiveMaxAgeHours != null || effectiveRequireExactTimestamp) {
+          const detailCheck = matchesJobFilters({ ...candidate, title: expectedTitle, posted_at }, jobFilters, { nowMs });
+          if (!detailCheck.allowed) {
+            if (detailCheck.reason === 'timestamp_unavailable') skippedTimestampUnavailable += 1;
+            skippedFiltered += 1;
+            continue;
+          }
         }
         resolved.push({
           site: candidate.site,
@@ -423,6 +896,10 @@ export async function discoverPortalJobs({
           ...(candidate.company ? { company: candidate.company } : {}),
           ...(candidate.salary_lpa != null ? { salary_lpa: candidate.salary_lpa } : {}),
           ...(candidate.max_salary_lpa != null ? { max_salary_lpa: candidate.max_salary_lpa } : {}),
+          posted_at,
+          posted_at_exact,
+          posted_label,
+          ...(candidate.is_external_redirect ? { is_external_redirect: true } : {}),
           discovery_mode: 'page_inspected',
         });
       } catch {
@@ -433,14 +910,18 @@ export async function discoverPortalJobs({
     return {
       site,
       feed_url: feed,
+      auth_required: false,
       links_found: extractedCards.length,
       skipped_seen: skippedSeen,
       skipped_applied: skippedApplied,
       skipped_filtered: skippedFiltered,
+      skipped_timestamp_unavailable: skippedTimestampUnavailable,
+      skipped_external_redirect: skippedExternalRedirect,
       zero_reload_count: zeroReloadCount,
       jobs: resolved,
     };
   } finally {
+    page.off('response', onResponse);
     if (ownsPage) await page.close().catch(() => null);
   }
 }
@@ -631,6 +1112,9 @@ export async function runAutonomousBatch({
           searchUrl: command.searchUrls?.[site],
           ledgerPath,
           limit: siteLimit,
+          directOnly: command.directOnly === true,
+          ...(command.maxAgeHours !== undefined ? { maxAgeHours: command.maxAgeHours } : {}),
+          requireExactTimestamp: command.requireExactTimestamp === true,
           verifyCardTitles: command.verifyCardTitles,
           fastDiscovery: command.fastDiscovery,
         }), { category: 'setup' });
@@ -683,6 +1167,7 @@ export async function runAutonomousBatch({
           forceProfileCheck: command.forceProfileCheck,
           trimTrackers: effectiveTrimTrackers,
           deferHistoryReconciliation,
+          ...(command.directOnly !== undefined ? { directOnly: command.directOnly } : {}),
           ...(command.useSpaOpportunities !== undefined ? { useSpaOpportunities: command.useSpaOpportunities } : {}),
           ...(command.fillPostApplyQuestionnaire !== undefined ? { fillPostApplyQuestionnaire: command.fillPostApplyQuestionnaire } : {}),
           ...(command.handoverPostApply !== undefined ? { handoverPostApply: command.handoverPostApply } : {}),

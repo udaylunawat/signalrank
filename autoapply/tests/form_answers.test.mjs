@@ -11,6 +11,7 @@ import {
   matchesJobFilters,
   normalizeQuestionKey,
   normalizeSavedAnswerValues,
+  parseExactPostedTimestamp,
   parseExperienceRangeFromText,
   parseSalaryLpaFromText,
   resolveExtendedDeterministicFact,
@@ -710,4 +711,96 @@ test('P1-29: resolveExtendedOptionSelection explicit Yes/No, narrowed shift rege
     resolveExtendedOptionSelection('Work mode preference', ['Non-remote', 'Onsite'], { work_mode: 'Remote' }),
     null,
   );
+});
+
+test('parseExactPostedTimestamp parses ISO/timezone/epoch timestamps and rejects relative labels', () => {
+  const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
+
+  // ISO-8601 UTC & timezone offset (+05:30)
+  const freshIso = parseExactPostedTimestamp('2026-12-07T12:06:00Z', nowMs);
+  assert.ok(freshIso);
+  assert.equal(freshIso.exact, true);
+  assert.equal(freshIso.iso, '2026-12-07T12:06:00.000Z');
+  assert.ok(Math.abs(freshIso.ageHours - 23.9) < 0.01);
+
+  const istIso = parseExactPostedTimestamp('2026-12-08T15:30:00+05:30', nowMs); // 10:00Z -> 2.0h old
+  assert.ok(istIso);
+  assert.equal(istIso.iso, '2026-12-08T10:00:00.000Z');
+  assert.ok(Math.abs(istIso.ageHours - 2.0) < 0.01);
+
+  // Epoch milliseconds (> 1e12) and epoch seconds (1e9..1e12)
+  const epochMsVal = nowMs - Math.round(25.2 * 3_600_000);
+  const parsedMs = parseExactPostedTimestamp(epochMsVal, nowMs);
+  assert.ok(parsedMs);
+  assert.ok(Math.abs(parsedMs.ageHours - 25.2) < 0.01);
+
+  const epochSecVal = Math.floor((nowMs - 6 * 3_600_000) / 1000);
+  const parsedSec = parseExactPostedTimestamp(epochSecVal, nowMs);
+  assert.ok(parsedSec);
+  assert.ok(Math.abs(parsedSec.ageHours - 6.0) < 0.01);
+
+  // Relative labels MUST return null (never treated as exact!)
+  for (const relative of [
+    '1 day ago',
+    'Few hours ago',
+    'Today',
+    'Just now',
+    '30+ days ago',
+    'Posted 2d ago',
+    'Yesterday',
+    '24',
+    '',
+    null,
+    undefined,
+  ]) {
+    assert.equal(parseExactPostedTimestamp(relative, nowMs), null, `Expected null for ${String(relative)}`);
+  }
+});
+
+test('matchesJobFilters enforces exact 24h boundary (23.9h pass vs 25.2h reject) and fail-closed require_exact_timestamp', () => {
+  const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
+  const filters = { max_age_hours: 24, require_exact_timestamp: true };
+
+  // 23.9h old with timezone offset -> ALLOWED
+  const pass239 = matchesJobFilters(
+    { company: 'Stripe', title: 'Staff Engineer', posted_at: '2026-12-07T17:36:00+05:30' },
+    filters,
+    { nowMs },
+  );
+  assert.deepEqual(pass239, { allowed: true, reason: null });
+
+  // 25.2h old (exact Defect #3 scenario: jobAge=1 returned 25.2h-old posting) -> REJECTED
+  const stale252 = matchesJobFilters(
+    { company: 'Stripe', title: 'Staff Engineer', createdDate: nowMs - Math.round(25.2 * 3_600_000) },
+    filters,
+    { nowMs },
+  );
+  assert.equal(stale252.allowed, false);
+  assert.match(stale252.reason, /^stale_posting:25\.2h>24h$/);
+
+  // Relative labels rejected under require_exact_timestamp: true
+  for (const label of ['1 day ago', 'Few hours ago', 'Today']) {
+    const res = matchesJobFilters(
+      { company: 'Acme', title: 'Senior Engineer', posted_at: label },
+      filters,
+      { nowMs },
+    );
+    assert.deepEqual(res, { allowed: false, reason: 'timestamp_unavailable' });
+  }
+
+  // Missing timestamp fails closed under require_exact_timestamp: true
+  const missingStrict = matchesJobFilters(
+    { company: 'Acme', title: 'Senior Engineer' },
+    filters,
+    { nowMs },
+  );
+  assert.deepEqual(missingStrict, { allowed: false, reason: 'timestamp_unavailable' });
+
+  // Missing timestamp still allowed when require_exact_timestamp is false (opt-in strictness)
+  const missingRelaxed = matchesJobFilters(
+    { company: 'Acme', title: 'Senior Engineer' },
+    { max_age_hours: 24, require_exact_timestamp: false },
+    { nowMs },
+  );
+  assert.deepEqual(missingRelaxed, { allowed: true, reason: null });
 });

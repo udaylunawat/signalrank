@@ -9,6 +9,7 @@ import {
   createBenchmarkFilename,
   createHandoverRequester,
   createStageCapture,
+  dispatchPilotCommand,
   parsePilotArgs,
   redactErrorText,
   redactForStdout,
@@ -479,4 +480,181 @@ test('parsePilotArgs tracks paceProfileExplicit and resolveEffectivePaceProfile 
     }),
     'balanced'
   );
+});
+
+test('dispatchPilotCommand reuses selected existing page with 0 context.newPage calls across discover, run, inspect, and reconcile_auto', async () => {
+  const gotoLog = [];
+  const makeFakePage = (initialUrl, heading) => {
+    let currentUrl = initialUrl;
+    return {
+      url: () => currentUrl,
+      title: async () => `${heading} Title`,
+      goto: async (u) => {
+        gotoLog.push({ page: heading, url: u });
+        currentUrl = u;
+      },
+      locator: (sel) => ({
+        first: () => ({ waitFor: async () => null }),
+        allInnerTexts: async () => (sel === 'h1' ? [heading] : ['Apply']),
+      }),
+      evaluate: async () => `${heading} body snippet`,
+      close: async () => {},
+    };
+  };
+
+  const page0 = makeFakePage('https://www.naukri.com/jobs-in-india', 'Page Zero');
+  const page1 = makeFakePage('https://www.naukri.com/mnjuser/profile', 'Page One');
+  let newPageCalls = 0;
+  const fakeContext = {
+    pages: () => [page0, page1],
+    newPage: async () => {
+      newPageCalls += 1;
+      throw new Error('context.newPage should not be called when reusing an existing tab');
+    },
+  };
+
+  const announced = [];
+  let discoverArgs = null;
+  let runArgs = null;
+  let reconcileArgs = null;
+  const runtime = {
+    context: fakeContext,
+    ledgerPath: '/tmp/fake-ledger.json',
+    pilotDir: null,
+    capture: async () => null,
+    portal: (url) => {
+      try {
+        const u = new URL(url);
+        return u.protocol === 'https:' && ['www.naukri.com', 'naukri.com'].includes(u.hostname);
+      } catch {
+        return false;
+      }
+    },
+    announce: (msg) => announced.push(msg),
+    discoverPortalJobsFn: async (args) => {
+      discoverArgs = args;
+      return { site: args.site, jobs: [] };
+    },
+    loadAdapterFn: async () => ({
+      run: async (args) => {
+        runArgs = args;
+        return { status: 'ready' };
+      },
+    }),
+    reconcileFn: async (args) => {
+      reconcileArgs = args;
+      return { status_observed: 'not_applied_observed' };
+    },
+  };
+
+  await dispatchPilotCommand({
+    op: 'discover',
+    page: 1,
+    site: 'naukri',
+    searchUrl: 'https://www.naukri.com/sdet-jobs',
+    directOnly: true,
+    maxAgeHours: 24,
+    requireExactTimestamp: true,
+  }, runtime);
+  assert.equal(discoverArgs.page, page1);
+  assert.equal(discoverArgs.directOnly, true);
+  assert.equal(discoverArgs.maxAgeHours, 24);
+  assert.equal(discoverArgs.requireExactTimestamp, true);
+
+  await dispatchPilotCommand({
+    op: 'run',
+    page: 1,
+    site: 'naukri',
+    jobUrl: 'https://www.naukri.com/job-listings-sdet-123456789012',
+    directOnly: true,
+  }, runtime);
+  assert.equal(runArgs.page, page1);
+
+  await dispatchPilotCommand({
+    op: 'inspect',
+    page: 0,
+    url: 'https://www.naukri.com/job-listings-sdet-123456789012',
+  }, runtime);
+  assert.deepEqual(gotoLog, [{ page: 'Page Zero', url: 'https://www.naukri.com/job-listings-sdet-123456789012' }]);
+  assert.equal(announced[announced.length - 1].url, 'https://www.naukri.com/job-listings-sdet-123456789012');
+
+  await dispatchPilotCommand({
+    op: 'reconcile_auto',
+    page: 0,
+    site: 'naukri',
+    attemptId: 'att-1',
+    jobUrl: 'https://www.naukri.com/job-listings-sdet-123456789012',
+  }, runtime);
+  assert.equal(reconcileArgs.page, page0);
+  assert.equal(newPageCalls, 0);
+});
+
+test('dispatchPilotCommand fails fast with no_cdp_page_selected when no page exists unless newTab is true, and validatePilotCommand enforces directOnly', async () => {
+  let newPageCalls = 0;
+  let closedTemp = false;
+  const emptyContext = {
+    pages: () => [],
+    newPage: async () => {
+      newPageCalls += 1;
+      let currentUrl = 'about:blank';
+      return {
+        url: () => currentUrl,
+        title: async () => 'Temp Tab',
+        goto: async (u) => { currentUrl = u; },
+        locator: () => ({
+          first: () => ({ waitFor: async () => null }),
+          allInnerTexts: async () => ['Temp Heading'],
+        }),
+        evaluate: async () => 'Temp body',
+        close: async () => { closedTemp = true; },
+      };
+    },
+  };
+
+  let discoverReceivedPage = 'unset';
+  const runtime = {
+    context: emptyContext,
+    ledgerPath: '/tmp/fake-ledger.json',
+    pilotDir: null,
+    capture: async () => null,
+    portal: () => true,
+    announce: () => {},
+    discoverPortalJobsFn: async (args) => {
+      discoverReceivedPage = args.page;
+      return { site: args.site, jobs: [] };
+    },
+    loadAdapterFn: async () => ({ run: async () => ({ status: 'ready' }) }),
+    reconcileFn: async () => ({ status_observed: 'not_applied_observed' }),
+  };
+
+  for (const cmd of [
+    { op: 'discover', site: 'naukri' },
+    { op: 'run', site: 'naukri', jobUrl: 'https://www.naukri.com/job-listings-sdet-123456789012' },
+    { op: 'inspect', url: 'https://www.naukri.com/jobs-in-india' },
+    { op: 'reconcile_auto', site: 'naukri', attemptId: 'att-1', jobUrl: 'https://www.naukri.com/job-listings-sdet-123456789012' },
+  ]) {
+    await assert.rejects(() => dispatchPilotCommand(cmd, runtime), /no_cdp_page_selected/);
+  }
+  assert.equal(newPageCalls, 0);
+
+  // Explicit newTab: true opts in cleanly
+  await dispatchPilotCommand({ op: 'discover', site: 'naukri', newTab: true }, runtime);
+  assert.equal(discoverReceivedPage, null);
+
+  await dispatchPilotCommand({ op: 'inspect', url: 'https://www.naukri.com/jobs-in-india', newTab: true }, runtime);
+  assert.equal(newPageCalls, 1);
+  assert.equal(closedTemp, true);
+
+  // directOnly rejects external ATS URLs even if isAllowedPortal permits them
+  assert.throws(
+    () => validatePilotCommand(
+      { op: 'run', site: 'naukri', jobUrl: 'https://jobs.disneycareers.com/job/123', directOnly: true },
+      { enableAts: true, isAllowedPortal: () => true },
+    ),
+    /directOnly/i,
+  );
+  assert.doesNotThrow(() => validatePilotCommand(
+    { op: 'run', site: 'naukri', jobUrl: 'https://www.naukri.com/job-listings-sdet-123456789012', directOnly: true },
+    { enableAts: false, isAllowedPortal: () => true },
+  ));
 });

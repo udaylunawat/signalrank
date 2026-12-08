@@ -1,9 +1,17 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { chromium } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
+import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
+import { classifyObservedPage } from '../autoapply/naukri.mjs';
 import {
   resolveOptionSelection,
+  run as runNaukri,
   tryHandleChatbot,
 } from '../autoapply/pilot_adapters/naukri.mjs';
 
@@ -237,4 +245,316 @@ test('batched Naukri chatbot completes 5 mixed rounds (text, contenteditable, ra
   assert.equal(outcome, 'confirmed_text');
   assert.equal(trace.filter(entry => entry.resolvedAnswer).length, 5);
   assert.ok(elapsedMs < 2000, `Expected <2000ms for 5 mixed rounds, took ${elapsedMs}ms`);
+});
+
+function makeNaukriFixtureEnv(t, overrides = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'naukri-hardening-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  const resumePath = join(dir, 'resume.pdf');
+  const bytes = Buffer.from('%PDF-1.4\nsynthetic test resume\n');
+  writeFileSync(resumePath, bytes);
+  const resumeSha256 = createHash('sha256').update(bytes).digest('hex');
+  const ledger = {
+    candidate: overrides.candidate ?? 'Alex Example',
+    email: overrides.email ?? 'alex.example@example.invalid',
+    sites: overrides.sites ?? {},
+    ...(overrides.job_filters ? { job_filters: overrides.job_filters } : {}),
+    playwright_batch: overrides.playwright_batch ?? {
+      id: 'batch-naukri-hardening-1',
+      limits: { naukri: 5 },
+      deferred: [],
+    },
+  };
+  writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2));
+  return { dir, ledgerPath, resumePath, resumeSha256, batchId: ledger.playwright_batch.id };
+}
+
+async function startNaukriLoopback(t, handler) {
+  const server = http.createServer((req, res) => {
+    const host = req.headers['x-portal-host'] || 'www.naukri.com';
+    const url = new URL(req.url, `https://${host}`);
+    const result = handler(url, req);
+    res.writeHead(result.status ?? 200, {
+      'content-type': 'text/html; charset=utf-8',
+      ...(result.headers ?? {}),
+    });
+    res.end(result.body ?? '');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  const port = server.address().port;
+  return async (context, hosts) => {
+    await context.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (!hosts.includes(url.hostname)) return route.abort();
+      const resp = await fetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, {
+        headers: { 'x-portal-host': url.hostname },
+      });
+      const location = resp.headers.get('location');
+      if (location) {
+        return route.fulfill({ status: resp.status, headers: { location }, body: '' });
+      }
+      return route.fulfill({
+        status: resp.status,
+        contentType: 'text/html; charset=utf-8',
+        body: await resp.text(),
+      });
+    });
+  };
+}
+
+const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
+
+test('Defect #2: classifyObservedPage marks Apply with external ATS href/redirectUrl as employer_redirect_entry', () => {
+  const extHref = classifyObservedPage({
+    headings: ['Staff SDET'],
+    buttons: ['Apply'],
+    applyHref: 'https://jobs.disneycareers.com/job/bengaluru/staff-sdet/12345',
+  });
+  assert.equal(extHref.status, 'employer_redirect_entry');
+  assert.equal(extHref.redirect_url, 'https://jobs.disneycareers.com/job/bengaluru/staff-sdet/12345');
+
+  const extRedirect = classifyObservedPage({
+    headings: ['Staff SDET'],
+    buttons: ['Apply'],
+    redirectUrl: 'https://acme.myworkdayjobs.com/en-US/careers/job/1',
+  });
+  assert.equal(extRedirect.status, 'employer_redirect_entry');
+
+  const nativeRel = classifyObservedPage({
+    headings: ['Staff SDET'],
+    buttons: ['Apply'],
+    applyHref: '/myapply/saveApply',
+  });
+  assert.equal(nativeRel.status, 'native_apply_entry');
+
+  const nativeNaukri = classifyObservedPage({
+    headings: ['Staff SDET'],
+    buttons: ['Apply'],
+    applyHref: 'https://www.naukri.com/myapply/saveApply',
+  });
+  assert.equal(nativeNaukri.status, 'native_apply_entry');
+});
+
+test('Defect #2: Naukri directOnly blocks Apply button with external ATS href BEFORE claiming an attempt', async t => {
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const attachRoute = await startNaukriLoopback(t, url => {
+    if (url.pathname === '/mnjuser/profile') {
+      return {
+        body: '<p>Alex Kumar Example</p><p>ALEX.EXAMPLE@example.invalid</p><p>Resume headline</p><input id="attachCV" type="file" accept=".pdf" />',
+      };
+    }
+    if (url.pathname === '/job-listings-disney-ext-120326501888') {
+      return {
+        body: '<h1>Senior QA Automation Engineer</h1><a id="apply-button" href="https://jobs.disneycareers.com/job/999">Apply</a>',
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+  await attachRoute(ctx, ['naukri.com', 'www.naukri.com', 'jobs.disneycareers.com']);
+
+  const env = makeNaukriFixtureEnv(t);
+  await assert.rejects(
+    () => runNaukri({
+      context: ctx,
+      ledgerPath: env.ledgerPath,
+      capture: noopCapture,
+      benchmark: new PilotBenchmark(),
+      command: {
+        site: 'naukri',
+        execute: true,
+        directOnly: true,
+        batchId: env.batchId,
+        jobUrl: 'https://www.naukri.com/job-listings-disney-ext-120326501888',
+        expectedTitle: 'Senior QA Automation Engineer',
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+      },
+    }),
+    err => {
+      assert.equal(err.status, 'blocked_external_redirect');
+      assert.match(err.message, /blocked_external_redirect/);
+      assert.match(err.message, /jobs\.disneycareers\.com/);
+      return true;
+    },
+  );
+  // Zero attempts claimed in ledger!
+  const ledgerAfter = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  assert.equal(ledgerAfter.playwright_attempts, undefined);
+});
+
+test('Defect #2: Naukri directOnly intercepts post-click same-tab and popup external ATS redirects and never marks confirmed', async t => {
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const attachRoute = await startNaukriLoopback(t, url => {
+    if (url.hostname === 'jobs.disneycareers.com') {
+      // Deliberately contains text that would false-match confirmation if host wasn't guarded!
+      return { body: '<h1>Disney Careers</h1><p>Application submitted on external ATS</p>' };
+    }
+    if (url.hostname === 'acme.myworkdayjobs.com') {
+      return { body: '<h1>Workday External Portal</h1><p>Sign in to continue</p>' };
+    }
+    if (url.pathname === '/mnjuser/profile') {
+      return {
+        body: `<p>Alex Example</p><p>alex.example@example.invalid</p><p>Resume headline</p>
+          <input id="attachCV" type="file" accept=".pdf" />
+          <div id="toast" style="display:none">Resume has been successfully uploaded</div>
+          <script>document.getElementById('attachCV').addEventListener('change', () => { document.getElementById('toast').style.display = 'block'; });</script>`,
+      };
+    }
+    if (url.pathname === '/job-listings-sametab-ext-120326501889') {
+      return {
+        body: `<h1>Lead SDET</h1><button id="apply-button">Apply</button>
+          <script>
+            document.getElementById('apply-button').addEventListener('click', () => {
+              location.href = 'https://jobs.disneycareers.com/en/job/lead-sdet';
+            });
+          </script>`,
+      };
+    }
+    if (url.pathname === '/job-listings-popup-ext-120326501890') {
+      return {
+        body: `<h1>Principal SDET</h1><button id="apply-button">Apply</button>
+          <script>
+            document.getElementById('apply-button').addEventListener('click', () => {
+              window.open('https://acme.myworkdayjobs.com/en-US/careers/job/1', '_blank');
+            });
+          </script>`,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+  await attachRoute(ctx, ['naukri.com', 'www.naukri.com', 'jobs.disneycareers.com', 'acme.myworkdayjobs.com']);
+
+  // 1) Same-tab redirect to external ATS
+  const envSameTab = makeNaukriFixtureEnv(t);
+  await assert.rejects(
+    () => runNaukri({
+      context: ctx,
+      ledgerPath: envSameTab.ledgerPath,
+      capture: noopCapture,
+      benchmark: new PilotBenchmark(),
+      command: {
+        site: 'naukri',
+        execute: true,
+        directOnly: true,
+        batchId: envSameTab.batchId,
+        jobUrl: 'https://www.naukri.com/job-listings-sametab-ext-120326501889',
+        expectedTitle: 'Lead SDET',
+        resumePath: envSameTab.resumePath,
+        resumeSha256: envSameTab.resumeSha256,
+      },
+    }),
+    /external_ats_redirect_detected/,
+  );
+  const ledgerSameTab = JSON.parse(readFileSync(envSameTab.ledgerPath, 'utf8'));
+  assert.equal(ledgerSameTab.playwright_attempts[0].status, 'unconfirmed');
+  const evSameTab = JSON.parse(readFileSync(ledgerSameTab.playwright_attempts[0].evidence_path, 'utf8'));
+  assert.equal(evSameTab.status, 'unconfirmed');
+  assert.equal(evSameTab.confirmation, undefined);
+  assert.equal(evSameTab.external_redirect.host, 'jobs.disneycareers.com');
+
+  // 2) Popup redirect to external ATS (must close popup & never mark confirmed)
+  const envPopup = makeNaukriFixtureEnv(t);
+  const pagesBefore = ctx.pages().length;
+  await assert.rejects(
+    () => runNaukri({
+      context: ctx,
+      ledgerPath: envPopup.ledgerPath,
+      capture: noopCapture,
+      benchmark: new PilotBenchmark(),
+      command: {
+        site: 'naukri',
+        execute: true,
+        directOnly: true,
+        batchId: envPopup.batchId,
+        jobUrl: 'https://www.naukri.com/job-listings-popup-ext-120326501890',
+        expectedTitle: 'Principal SDET',
+        resumePath: envPopup.resumePath,
+        resumeSha256: envPopup.resumeSha256,
+      },
+    }),
+    /external_ats_redirect_detected/,
+  );
+  assert.equal(ctx.pages().length, pagesBefore, 'External ATS popup tab must be closed');
+  const ledgerPopup = JSON.parse(readFileSync(envPopup.ledgerPath, 'utf8'));
+  assert.equal(ledgerPopup.playwright_attempts[0].status, 'unconfirmed');
+  const evPopup = JSON.parse(readFileSync(ledgerPopup.playwright_attempts[0].evidence_path, 'utf8'));
+  assert.equal(evPopup.confirmation, undefined);
+  assert.equal(evPopup.external_redirect.host, 'acme.myworkdayjobs.com');
+  assert.equal(evPopup.external_redirect.source, 'popup');
+});
+
+test('Defect #3: Naukri exact publication timestamp gate blocks 25.2h stale or missing timestamp before claiming', async t => {
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const staleIso = new Date(Date.now() - 25.2 * 3600 * 1000).toISOString();
+  const freshIso = new Date(Date.now() - 4 * 3600 * 1000).toISOString();
+
+  const attachRoute = await startNaukriLoopback(t, url => {
+    if (url.pathname === '/mnjuser/profile') {
+      return {
+        body: '<p>Alex Example</p><p>alex.example@example.invalid</p><p>Resume headline</p><input id="attachCV" type="file" accept=".pdf" />',
+      };
+    }
+    if (url.pathname === '/job-listings-stale-120326501891') {
+      return {
+        body: `<h1>Stale Role</h1><button id="apply-button">Apply</button><script>window.__DATA__={"createdDate":"${staleIso}"};</script>`,
+      };
+    }
+    if (url.pathname === '/job-listings-missing-ts-120326501892') {
+      return {
+        body: '<h1>Relative Role</h1><span>1 day ago</span><button id="apply-button">Apply</button>',
+      };
+    }
+    if (url.pathname === '/job-listings-fresh-120326501893') {
+      return {
+        body: `<h1>Fresh Role</h1><time datetime="${freshIso}">4 hours ago</time><button id="apply-button">Apply</button>`,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+  await attachRoute(ctx, ['naukri.com', 'www.naukri.com']);
+
+  const env = makeNaukriFixtureEnv(t, {
+    job_filters: { max_age_hours: 24, require_exact_timestamp: true },
+  });
+
+  await assert.rejects(() => runNaukri({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: env.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-stale-120326501891',
+      expectedTitle: 'Stale Role',
+      resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  }), /stale_posting/);
+
+  await assert.rejects(() => runNaukri({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: true, batchId: env.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-missing-ts-120326501892',
+      expectedTitle: 'Relative Role',
+      resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  }), /timestamp_unavailable/);
+
+  // Neither rejected job should have claimed an attempt
+  assert.equal(JSON.parse(readFileSync(env.ledgerPath, 'utf8')).playwright_attempts, undefined);
+
+  // Fresh job passes preflight cleanly
+  const ready = await runNaukri({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri', execute: false,
+      jobUrl: 'https://www.naukri.com/job-listings-fresh-120326501893',
+      expectedTitle: 'Fresh Role',
+      resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(ready.status, 'ready');
+  assert.equal(ready.evidence.freshness.exact, true);
 });

@@ -3,8 +3,9 @@ import {
   findSavedFormAnswer, resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
 import {
-  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSavedFormAnswerUse,
-  recordSharedProfileResumeUpload, updatePilotAttempt, upsertSavedFormAnswer,
+  canonicalJob, claimPilotAttempt, hashProfileIdentity, isHostAllowedForSite,
+  matchCandidateIdentity, recordSavedFormAnswerUse, recordSharedProfileResumeUpload,
+  updatePilotAttempt, upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
 import { matchSkillYears, resolveDeterministicFact, resolveOptionSelection } from './naukri.mjs';
 import {
@@ -20,6 +21,7 @@ import {
   shouldReuseSharedProfileResume,
   validatePilotRun,
   verifyExpectedHeading,
+  verifyPortalProfileIdentity,
   writeAdapterEvidence,
 } from './_shared.mjs';
 
@@ -994,6 +996,17 @@ export async function run({
   rateGovernor = null,
 }) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'cutshort', command);
+  const jobFilters = ledger?.job_filters || ledger?.candidate_facts?.job_filters || {};
+  const directOnly = command.directOnly === true || jobFilters.direct_only === true;
+  if (directOnly) {
+    const hostVerdict = isHostAllowedForSite(job.url, 'cutshort', { directOnly: true });
+    if (!hostVerdict.allowed) {
+      const err = new Error(`blocked_external_redirect: Cutshort job URL host not allowed in directOnly mode (${hostVerdict.host || 'unknown'})`);
+      err.status = 'blocked_external_redirect';
+      err.code = 'blocked_external_redirect';
+      throw err;
+    }
+  }
   const resume = reviewedResume(command);
   const ownPage = !reusedPage;
   const page = reusedPage ?? await context.newPage();
@@ -1032,12 +1045,42 @@ export async function run({
         notReadyMessage: 'Cutshort login or setup is required',
         rateGovernor,
       }));
-      await page.waitForFunction(({ name, email }) => {
-        const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
-        const inputs = [...document.querySelectorAll('input')].map(el => el.value ?? '').join(' ');
-        const combined = `${text} ${inputs}`;
-        return combined.includes(name) && combined.toLowerCase().includes(email.toLowerCase());
-      }, { name: ledger.candidate, email: ledger.email }, { timeout: 30000 });
+      const deadline = Date.now() + 30000;
+      let lastObserved = '';
+      let stableSince = 0;
+      let lastIdentityErr = null;
+      let identityVerdict = null;
+      while (Date.now() < deadline) {
+        const snap = await page.evaluate(() => {
+          const text = document.body?.innerText?.replace(/\s+/g, ' ').trim() ?? '';
+          const inputs = [...document.querySelectorAll('input')].map(el => el.value ?? '').join(' ');
+          return { combined: `${text} ${inputs}`.trim(), readyState: document.readyState };
+        });
+        if (snap.combined) {
+          try {
+            identityVerdict = verifyPortalProfileIdentity({
+              observedText: snap.combined,
+              ledger,
+              site: 'cutshort',
+            });
+            break;
+          } catch (err) {
+            lastIdentityErr = err;
+          }
+          if (snap.readyState === 'complete') {
+            if (snap.combined !== lastObserved) {
+              lastObserved = snap.combined;
+              stableSince = Date.now();
+            } else if (Date.now() - stableSince >= 1000) {
+              throw lastIdentityErr;
+            }
+          }
+        }
+        await page.waitForTimeout(100);
+      }
+      if (!identityVerdict) {
+        throw lastIdentityErr ?? Error('Cutshort profile identity mismatch');
+      }
       const url = new URL(page.url());
       if (!['cutshort.io', 'www.cutshort.io'].includes(url.hostname) ||
           !url.pathname.startsWith('/profile/')) {
@@ -1390,10 +1433,23 @@ export async function run({
       await page.goto('https://cutshort.io/profile/candidate-dashboard', {
         waitUntil: 'domcontentloaded', timeout: 45000,
       });
-      await page.waitForFunction(name => {
-        const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
-        return text.includes(name) && /Conversations with companies/i.test(text);
-      }, ledger.candidate, { timeout: 30000 });
+      const histDeadline = Date.now() + 30000;
+      let histVerified = false;
+      while (Date.now() < histDeadline) {
+        const text = await page.evaluate(() => document.body?.innerText?.replace(/\s+/g, ' ').trim() ?? '');
+        if (/Conversations with companies/i.test(text) && matchCandidateIdentity({
+          observedText: text,
+          expectedName: ledger.candidate,
+          requireEmail: false,
+        }).matched) {
+          histVerified = true;
+          break;
+        }
+        await page.waitForTimeout(100);
+      }
+      if (!histVerified) {
+        throw Error('Cutshort dashboard history reconciliation failed');
+      }
       evidence.history = {
         url: page.url(),
         observed_at: new Date().toISOString(),

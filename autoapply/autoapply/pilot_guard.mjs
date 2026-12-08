@@ -623,6 +623,8 @@ const JOB_FILTER_BOOL_KEYS = [
   'exclude_contract',
   'enforce_location_filter',
   'skip_past_interview_dates',
+  'require_exact_timestamp',
+  'direct_only',
 ];
 const JOB_FILTER_NON_NEG_NUM_KEYS = [
   'min_job_max_exp_years',
@@ -639,7 +641,7 @@ function parseOptionalNonNegNumber(val, fieldName) {
   return parsed;
 }
 
-function normalizeJobFilters(rawFilters, existingFilters = null) {
+export function normalizeJobFilters(rawFilters, existingFilters = null) {
   if (!rawFilters || typeof rawFilters !== 'object' || Array.isArray(rawFilters)) {
     throw Error('Invalid jobFilters object');
   }
@@ -669,6 +671,17 @@ function normalizeJobFilters(rawFilters, existingFilters = null) {
   for (const key of JOB_FILTER_NON_NEG_NUM_KEYS) {
     if (Object.hasOwn(merged, key) && merged[key] !== undefined) {
       result[key] = parseOptionalNonNegNumber(merged[key], key);
+    }
+  }
+  if (Object.hasOwn(merged, 'max_age_hours') && merged.max_age_hours !== undefined) {
+    if (merged.max_age_hours === null || merged.max_age_hours === '') {
+      result.max_age_hours = null;
+    } else {
+      const parsed = Number(merged.max_age_hours);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw Error('Invalid max_age_hours; positive finite number required');
+      }
+      result.max_age_hours = parsed;
     }
   }
   if (Object.hasOwn(merged, 'max_per_company_per_batch') && merged.max_per_company_per_batch !== undefined) {
@@ -707,6 +720,9 @@ function cloneJobFilters(filters) {
     if (Object.hasOwn(filters, key) && filters[key] !== undefined) {
       cloned[key] = filters[key] ?? null;
     }
+  }
+  if (Object.hasOwn(filters, 'max_age_hours') && filters.max_age_hours !== undefined) {
+    cloned.max_age_hours = filters.max_age_hours ?? null;
   }
   if (Object.hasOwn(filters, 'max_per_company_per_batch') && filters.max_per_company_per_batch !== undefined) {
     cloned.max_per_company_per_batch = filters.max_per_company_per_batch ?? null;
@@ -1498,4 +1514,155 @@ export function updateAssistedAtsQueueStatus(ledgerPath, key, status, { now = ne
     item.updated_at = now;
     return item;
   });
+}
+
+// --- Cross-Portal Identity Matching & Direct-Only Host Classification ---
+
+export const PORTAL_ALLOWED_HOSTS = Object.freeze({
+  naukri: Object.freeze(['naukri.com']),
+  instahyre: Object.freeze(['instahyre.com']),
+  hirist: Object.freeze(['hirist.com', 'hirist.tech']),
+  cutshort: Object.freeze(['cutshort.io']),
+});
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+function tokenizeIdentityName(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[.,\-_'’()/\\:;!?@#&+]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean);
+}
+
+function escapeIdentityRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Token-normalized candidate identity matcher with optional case-insensitive
+ * whole-token email verification. Never echoes raw name/email PII in reasons.
+ */
+export function matchCandidateIdentity({
+  observedText,
+  expectedName,
+  expectedEmail,
+  requireEmail = true,
+} = {}) {
+  const expectedTokens = tokenizeIdentityName(expectedName);
+  const observedRaw = String(observedText ?? '');
+  const observedForName = observedRaw
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, ' ')
+    .replace(/https?:\/\/\S+/gi, ' ');
+  const observedTokens = tokenizeIdentityName(observedForName);
+  const cleanEmail = typeof expectedEmail === 'string' ? expectedEmail.trim().toLowerCase() : '';
+
+  if (expectedTokens.length === 0 || (requireEmail && !cleanEmail)) {
+    return {
+      matched: false,
+      nameMatched: false,
+      emailMatched: false,
+      reason: 'missing_expected_identity',
+    };
+  }
+
+  let nameMatched = false;
+  if (observedTokens.length > 0) {
+    const observedNorm = observedTokens.join(' ');
+    const expectedNorm = expectedTokens.join(' ');
+    const observedSet = new Set(observedTokens);
+
+    if (observedNorm === expectedNorm) {
+      nameMatched = true;
+    } else if (expectedTokens.length >= 2) {
+      const allExpectedPresent = expectedTokens.every(tok => observedSet.has(tok));
+      const firstLastPresent =
+        expectedTokens.length >= 3 &&
+        observedSet.has(expectedTokens[0]) &&
+        observedSet.has(expectedTokens[expectedTokens.length - 1]);
+      nameMatched = allExpectedPresent || firstLastPresent;
+    } else {
+      // Single-token expected name: require exact whole-word token match (no partial substrings)
+      nameMatched = observedSet.has(expectedTokens[0]);
+    }
+  }
+
+  let emailMatched = false;
+  if (cleanEmail) {
+    const escapedEmail = escapeIdentityRegex(cleanEmail);
+    const emailRe = new RegExp(`(?<![a-z0-9._%+-])${escapedEmail}(?![a-z0-9._%+-])`, 'i');
+    emailMatched = emailRe.test(observedRaw);
+  } else {
+    emailMatched = !requireEmail;
+  }
+
+  const matched = requireEmail ? (nameMatched && emailMatched) : nameMatched;
+  let reason = 'matched';
+  if (!matched) {
+    if (!nameMatched && requireEmail && !emailMatched) {
+      reason = 'name_and_email_mismatch';
+    } else if (requireEmail && !emailMatched) {
+      reason = 'email_mismatch';
+    } else {
+      reason = 'name_mismatch';
+    }
+  }
+
+  return { matched, nameMatched, emailMatched, reason };
+}
+
+/**
+ * Classify whether a URL's host is allowed for a given portal site.
+ * Loopback hosts (`127.0.0.1`, `localhost`, `::1`) are always allowed for local fixtures.
+ */
+export function isHostAllowedForSite(
+  urlString,
+  site,
+  { directOnly = false, allowedHosts = null } = {},
+) {
+  if (typeof urlString !== 'string' || !urlString.trim()) {
+    return { allowed: false, host: null, reason: 'invalid_url' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(urlString.trim());
+  } catch {
+    return { allowed: false, host: null, reason: 'invalid_url' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { allowed: false, host: null, reason: 'invalid_url' };
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) {
+    return { allowed: false, host: null, reason: 'invalid_url' };
+  }
+  if (LOOPBACK_HOSTS.has(host)) {
+    return { allowed: true, host, reason: 'loopback_allowed' };
+  }
+
+  const explicitList = Array.isArray(allowedHosts)
+    ? allowedHosts.map(d => String(d ?? '').trim().toLowerCase().replace(/^\.+/, '')).filter(Boolean)
+    : [];
+
+  let domains = explicitList;
+  if (domains.length === 0) {
+    if (directOnly !== true) {
+      return { allowed: true, host, reason: 'unrestricted' };
+    }
+    const siteKey = String(site ?? '').trim().toLowerCase();
+    domains = PORTAL_ALLOWED_HOSTS[siteKey] ? [...PORTAL_ALLOWED_HOSTS[siteKey]] : [];
+  }
+
+  if (domains.length === 0) {
+    return { allowed: false, host, reason: 'external_host_blocked' };
+  }
+
+  const matchesDomain = domains.some(domain => host === domain || host.endsWith(`.${domain}`));
+  if (matchesDomain) {
+    return { allowed: true, host, reason: 'allowed_portal_host' };
+  }
+  return { allowed: false, host, reason: 'external_host_blocked' };
 }

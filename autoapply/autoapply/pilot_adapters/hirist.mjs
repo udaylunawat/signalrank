@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
-  canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
+  canonicalJob, claimPilotAttempt, hashProfileIdentity, isHostAllowedForSite,
+  matchCandidateIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
 } from '../pilot_guard.mjs';
 import {
   assertPageJobSuitability,
@@ -14,6 +15,7 @@ import {
   setCachedIdentity,
   shouldReuseSharedProfileResume,
   validatePilotRun,
+  verifyPortalProfileIdentity,
 } from './_shared.mjs';
 
 const successMessage = 'Your application has been submitted successfully!';
@@ -111,6 +113,17 @@ export async function run({
   rateGovernor = null,
 }) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'hirist', command);
+  const jobFilters = ledger?.job_filters || ledger?.candidate_facts?.job_filters || {};
+  const directOnly = command.directOnly === true || jobFilters.direct_only === true;
+  if (directOnly) {
+    const hostVerdict = isHostAllowedForSite(job.url, 'hirist', { directOnly: true });
+    if (!hostVerdict.allowed) {
+      const err = new Error(`blocked_external_redirect: Hirist job URL host not allowed in directOnly mode (${hostVerdict.host || 'unknown'})`);
+      err.status = 'blocked_external_redirect';
+      err.code = 'blocked_external_redirect';
+      throw err;
+    }
+  }
   const resume = reviewedResume(command);
   const ownPage = !reusedPage;
   const page = reusedPage ?? await context.newPage();
@@ -142,12 +155,45 @@ export async function run({
         notReadyMessage: 'Hirist login or setup is required',
         rateGovernor,
       }));
-      await page.waitForFunction(({ name, email }) => {
-        const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
-        return text.includes(name) && text.split(/\s+/).includes(email);
-      }, { name: ledger.candidate, email: ledger.email }, { timeout: 30000 });
+      const deadline = Date.now() + 30000;
+      let lastObserved = '';
+      let stableSince = 0;
+      let lastIdentityErr = null;
+      let identityVerdict = null;
+      while (Date.now() < deadline) {
+        const snap = await page.evaluate(() => {
+          const text = document.body?.innerText?.replace(/\s+/g, ' ').trim() ?? '';
+          const inputs = [...document.querySelectorAll('input')].map(el => el.value ?? '').join(' ');
+          return { combined: `${text} ${inputs}`.trim(), readyState: document.readyState };
+        });
+        if (snap.combined) {
+          try {
+            identityVerdict = verifyPortalProfileIdentity({
+              observedText: snap.combined,
+              ledger,
+              site: 'hirist',
+            });
+            break;
+          } catch (err) {
+            lastIdentityErr = err;
+          }
+          if (snap.readyState === 'complete') {
+            if (snap.combined !== lastObserved) {
+              lastObserved = snap.combined;
+              stableSince = Date.now();
+            } else if (Date.now() - stableSince >= 1000) {
+              throw lastIdentityErr;
+            }
+          }
+        }
+        await page.waitForTimeout(100);
+      }
+      if (!identityVerdict) {
+        throw lastIdentityErr ?? Error('Hirist profile identity mismatch');
+      }
       const url = new URL(page.url());
-      if (!['hirist.com', 'www.hirist.com'].includes(url.hostname) || url.pathname !== '/myprofile') {
+      if (!['hirist.com', 'www.hirist.com', 'hirist.tech', 'www.hirist.tech'].includes(url.hostname) ||
+          url.pathname !== '/myprofile') {
         throw Error('Hirist login or setup is required');
       }
       setCachedIdentity(context, 'hirist', { candidate: ledger.candidate, email: ledger.email });
@@ -230,11 +276,36 @@ export async function run({
         notReadyMessage: 'Hirist login or setup is required',
         rateGovernor,
       }));
-      await page.waitForFunction(
-        expectedName => document.querySelector('input[name="name"]')?.value?.includes(expectedName),
-        ledger.candidate,
-        { timeout: 30000 },
-      );
+      const nameDeadline = Date.now() + 30000;
+      let nameMatched = false;
+      let lastInputVal = null;
+      let inputStableSince = 0;
+      while (Date.now() < nameDeadline) {
+        const snap = await page.evaluate(() => ({
+          val: document.querySelector('input[name="name"]')?.value ?? '',
+          readyState: document.readyState,
+        }));
+        if (snap.val && matchCandidateIdentity({
+          observedText: snap.val,
+          expectedName: ledger.candidate,
+          requireEmail: false,
+        }).matched) {
+          nameMatched = true;
+          break;
+        }
+        if (snap.val && snap.readyState === 'complete') {
+          if (snap.val !== lastInputVal) {
+            lastInputVal = snap.val;
+            inputStableSince = Date.now();
+          } else if (Date.now() - inputStableSince >= 1000) {
+            break;
+          }
+        }
+        await page.waitForTimeout(100);
+      }
+      if (!nameMatched) {
+        throw Error('Hirist profile name mismatch on resume upload page');
+      }
       await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => null);
       const file = page.locator('input[type="file"][accept*=".pdf"]');
       await file.waitFor({ state: 'attached', timeout: 30000 });

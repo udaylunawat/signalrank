@@ -24,7 +24,7 @@ async function startLoopbackMultiPortal(t, handler) {
     const host = req.headers['x-portal-host'] || 'localhost';
     const url = new URL(req.url, `https://${host}`);
     const out = handler(url);
-    res.writeHead(out.status ?? 200, { 'content-type': 'text/html; charset=utf-8' });
+    res.writeHead(out.status ?? 200, { 'content-type': out.contentType ?? 'text/html; charset=utf-8' });
     res.end(out.body ?? '');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -38,7 +38,7 @@ async function startLoopbackMultiPortal(t, handler) {
       });
       return route.fulfill({
         status: resp.status,
-        contentType: 'text/html; charset=utf-8',
+        contentType: resp.headers.get('content-type') || 'text/html; charset=utf-8',
         body: await resp.text(),
       });
     });
@@ -743,4 +743,228 @@ test('runAutonomousBatch accounts for draft_aborted and unconfirmed outcomes in 
   assert.equal(result.status, 'batch_draft_aborted');
   assert.equal(result.portal_statuses.greenhouse.status, 'draft_aborted');
   assert.equal(result.portal_statuses.greenhouse.draft_aborted, 1);
+});
+
+test('discoverPortalJobs intercepts Naukri JSON createdDate, filters 25.2h stale listing under max_age_hours=24, keeps 6h listing, and blocks external redirect under directOnly', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-naukri-freshness-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    job_filters: { max_age_hours: 24, require_exact_timestamp: true, direct_only: true },
+  }));
+
+  const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
+  const staleMs = nowMs - Math.round(25.2 * 3_600_000);
+  const freshMs = nowMs - Math.round(6 * 3_600_000);
+  const extMs = nowMs - Math.round(2 * 3_600_000);
+
+  const routePortal = await startLoopbackMultiPortal(t, url => {
+    if (url.pathname === '/jobapi/v3/search') {
+      return {
+        contentType: 'application/json',
+        body: JSON.stringify({
+          jobDetails: [
+            {
+              jobId: '111111111111',
+              jdURL: '/job-listings-stale-sdet-111111111111',
+              createdDate: staleMs,
+              footerPlaceholderLabel: '1 day ago',
+              isExternal: false,
+            },
+            {
+              jobId: '222222222222',
+              jdURL: '/job-listings-fresh-sdet-222222222222',
+              createdDate: freshMs,
+              footerPlaceholderLabel: 'Few hours ago',
+              isExternal: false,
+            },
+            {
+              jobId: '333333333333',
+              jdURL: '/job-listings-disney-sdet-333333333333',
+              createdDate: extMs,
+              footerPlaceholderLabel: '2 hours ago',
+              applyRedirectUrl: 'https://jobs.disneycareers.com/job/999',
+              isExternal: true,
+            },
+          ],
+        }),
+      };
+    }
+    if (url.pathname === '/jobs-in-india') {
+      return {
+        body: `
+          <div id="feed"></div>
+          <script>
+            fetch('/jobapi/v3/search?jobAge=1').then(r => r.json()).then(data => {
+              const feed = document.getElementById('feed');
+              feed.innerHTML = data.jobDetails.map(j => \`
+                <article class="job-tuple">
+                  <a class="title" href="https://www.naukri.com\${j.jdURL}">\${j.jobId === '222222222222' ? 'Fresh SDET' : j.jobId === '111111111111' ? 'Stale SDET' : 'Disney SDET'}</a>
+                  <span class="job-post-day">\${j.footerPlaceholderLabel}</span>
+                  <button>Apply</button>
+                </article>
+              \`).join('');
+            });
+          </script>
+        `,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await routePortal(ctx);
+  const existingPage = await ctx.newPage();
+
+  const discovered = await discoverPortalJobs({
+    context: ctx,
+    page: existingPage,
+    site: 'naukri',
+    ledgerPath,
+    limit: 5,
+    directOnly: true,
+    maxAgeHours: 24,
+    requireExactTimestamp: true,
+    nowMs,
+  });
+
+  assert.equal(ctx.pages().length, 1);
+  assert.equal(discovered.auth_required, false);
+  assert.equal(discovered.links_found, 3);
+  assert.equal(discovered.skipped_external_redirect, 1);
+  assert.equal(discovered.skipped_filtered, 1);
+  assert.equal(discovered.jobs.length, 1);
+  assert.equal(discovered.jobs[0].posting_id, '222222222222');
+  assert.equal(discovered.jobs[0].expectedTitle, 'Fresh SDET');
+  assert.equal(discovered.jobs[0].posted_at, new Date(freshMs).toISOString());
+  assert.equal(discovered.jobs[0].posted_at_exact, true);
+  assert.equal(discovered.jobs[0].posted_label, 'Few hours ago');
+});
+
+test('discoverPortalJobs fails closed on missing timestamps under require_exact_timestamp=true and uses Hirist hirist.tech fallback', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-ts-unavailable-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    job_filters: { max_age_hours: 24, require_exact_timestamp: true },
+  }));
+
+  const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
+  const freshIso = new Date(nowMs - 3 * 3_600_000).toISOString();
+
+  const routePortal = await startLoopbackMultiPortal(t, url => {
+    if (url.hostname.includes('instahyre.com') && url.pathname === '/candidate/opportunities/') {
+      return {
+        body: `
+          <div class="employer-block">
+            <div class="employer-job-name"><h2>Acme - Backend Engineer</h2></div>
+            <span class="chip-location">Bengaluru</span>
+            <span class="posted-date">Few hours ago</span>
+            <ul id="job-skills-881122"><li>Python</li></ul>
+          </div>
+        `,
+      };
+    }
+    if (url.hostname === 'www.hirist.com' && url.pathname === '/jobfeed') {
+      return { body: '<main><h1>Recommended Feed</h1><div class="empty-shell"></div></main>' };
+    }
+    if (url.hostname === 'www.hirist.tech' && url.pathname === '/jobfeed') {
+      return {
+        body: `
+          <article class="job-card">
+            <a class="title" href="/j/exact-time-sdet-1689001">Exact Time SDET</a>
+            <time datetime="${freshIso}">3 hours ago</time>
+          </article>
+          <article class="job-card">
+            <a class="title" href="/j/relative-only-sdet-1689002">Relative Only SDET</a>
+            <span class="posted-date">1 day ago</span>
+          </article>
+        `,
+      };
+    }
+    if (url.pathname === '/j/exact-time-sdet-1689001') {
+      return { body: `<h1>Exact Time SDET</h1><time datetime="${freshIso}">3 hours ago</time>` };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await routePortal(ctx);
+
+  const instahyreRes = await discoverPortalJobs({
+    context: ctx,
+    site: 'instahyre',
+    ledgerPath,
+    limit: 5,
+    nowMs,
+  });
+  assert.equal(instahyreRes.auth_required, false);
+  assert.equal(instahyreRes.links_found, 1);
+  assert.equal(instahyreRes.jobs.length, 0);
+  assert.equal(instahyreRes.skipped_timestamp_unavailable, 1);
+
+  const hiristRes = await discoverPortalJobs({
+    context: ctx,
+    site: 'hirist',
+    ledgerPath,
+    limit: 5,
+    nowMs,
+  });
+  assert.equal(hiristRes.auth_required, false);
+  assert.equal(hiristRes.feed_url, 'https://www.hirist.tech/jobfeed');
+  assert.equal(hiristRes.skipped_timestamp_unavailable, 1);
+  assert.equal(hiristRes.jobs.length, 1);
+  assert.equal(hiristRes.jobs[0].posting_id, '1689001');
+  assert.equal(hiristRes.jobs[0].posted_at, freshIso);
+  assert.equal(hiristRes.jobs[0].posted_at_exact, true);
+});
+
+test('discoverPortalJobs detects Cutshort and Hirist login walls and returns auth_required=true promptly', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-auth-wall-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({ candidate: 'Asha Test', email: 'asha.test@example.invalid' }));
+
+  const routePortal = await startLoopbackMultiPortal(t, url => {
+    if (url.hostname.includes('cutshort.io')) {
+      return {
+        body: '<h1>Candidate login</h1><p>Sign in to view all jobs</p><button>Continue with Google</button>',
+      };
+    }
+    if (url.hostname.includes('hirist.com') && url.pathname === '/jobfeed') {
+      return {
+        body: '<h1>Jobseeker login</h1><form><input type="email" /><input type="password" /><button>Login</button></form>',
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await routePortal(ctx);
+
+  const t0 = performance.now();
+  const cutshortRes = await discoverPortalJobs({ context: ctx, site: 'cutshort', ledgerPath, limit: 3 });
+  const hiristRes = await discoverPortalJobs({ context: ctx, site: 'hirist', ledgerPath, limit: 3 });
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(cutshortRes.auth_required, true);
+  assert.equal(cutshortRes.reason, 'portal_login_required');
+  assert.equal(cutshortRes.links_found, 0);
+  assert.deepEqual(cutshortRes.candidates, []);
+  assert.deepEqual(cutshortRes.jobs, []);
+
+  assert.equal(hiristRes.auth_required, true);
+  assert.equal(hiristRes.reason, 'portal_login_required');
+  assert.equal(hiristRes.links_found, 0);
+  assert.deepEqual(hiristRes.candidates, []);
+  assert.deepEqual(hiristRes.jobs, []);
+
+  assert.ok(elapsedMs < 5000, `Login wall detection should return promptly, took ${elapsedMs}ms`);
 });

@@ -7,13 +7,19 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   MAX_BATCH_SITE_LIMIT,
+  PORTAL_ALLOWED_HOSTS,
   advancePilotBatch, canonicalJob, claimPilotAttempt, exportPreferencesSnapshot,
   hashProfileIdentity, importPreferencesSnapshot, isAttemptKeyBlocked,
-  isSharedProfileResumeCurrent, markAttemptUnconfirmed,
+  isHostAllowedForSite, isSharedProfileResumeCurrent, markAttemptUnconfirmed,
+  matchCandidateIdentity, normalizeJobFilters,
   recordReconciliation, recordSelectorDrift, recordSharedProfileResumeUpload,
   updateCandidatePreferences, updatePilotAttempt, updatePortalRateState,
   upsertAssistedAtsQueueItems, upsertSavedFormAnswer,
 } from '../autoapply/pilot_guard.mjs';
+import {
+  assertPageJobSuitability,
+  verifyPortalProfileIdentity,
+} from '../autoapply/pilot_adapters/_shared.mjs';
 
 const hirist = 'https://www.hirist.com/j/qa-lead-automation-1686002';
 const distinct = 'https://www.hirist.com/j/sdet-automation-1686003';
@@ -777,4 +783,198 @@ test('P1-30: upsertAssistedAtsQueueItems rejects non-http(s) and credentialed UR
   assert.deepEqual(stored.map(item => item.key), ['good-https', 'good-http']);
   const ledger = JSON.parse(readFileSync(f.ledgerPath, 'utf8'));
   assert.equal(ledger.assisted_ats_queue.length, 2);
+});
+
+test('matchCandidateIdentity & verifyPortalProfileIdentity handle middle names, case-insensitive email, and reject partial substrings without leaking PII', () => {
+  // Middle-name variants ("First Last" <-> "First Middle Last" / "First M. Last")
+  const m1 = matchCandidateIdentity({
+    observedText: 'Profile: Alex Kumar Example | Contact: ALEX.EXAMPLE@Example.COM',
+    expectedName: 'Alex Example',
+    expectedEmail: 'alex.example@example.com',
+  });
+  assert.equal(m1.matched, true);
+  assert.equal(m1.nameMatched, true);
+  assert.equal(m1.emailMatched, true);
+  assert.equal(m1.reason, 'matched');
+
+  const m2 = matchCandidateIdentity({
+    observedText: 'Candidate: Alex K. Example (alex.example@example.com)',
+    expectedName: 'Alex Example',
+    expectedEmail: 'alex.example@example.com',
+  });
+  assert.equal(m2.matched, true);
+
+  // Portal displays "First Last" while ledger has "First Middle Last"
+  const m3 = matchCandidateIdentity({
+    observedText: 'Welcome back, Alex Example · alex.example@example.com',
+    expectedName: 'Alex Kumar Example',
+    expectedEmail: 'alex.example@example.com',
+  });
+  assert.equal(m3.matched, true);
+
+  // Partial substring rejection ("Al" must NOT match "Alex", "notalex@..." must NOT match "alex@...")
+  const partialName = matchCandidateIdentity({
+    observedText: 'Profile: Alexander Example · alex.example@example.com',
+    expectedName: 'Al Example',
+    expectedEmail: 'alex.example@example.com',
+  });
+  assert.equal(partialName.matched, false);
+  assert.equal(partialName.nameMatched, false);
+  assert.equal(partialName.reason, 'name_mismatch');
+  assert.ok(!partialName.reason.includes('alex'));
+
+  const spoofedEmail = matchCandidateIdentity({
+    observedText: 'Profile: Alex Example · notalex.example@example.com',
+    expectedName: 'Alex Example',
+    expectedEmail: 'alex.example@example.com',
+  });
+  assert.equal(spoofedEmail.matched, false);
+  assert.equal(spoofedEmail.emailMatched, false);
+  assert.equal(spoofedEmail.reason, 'email_mismatch');
+  assert.ok(!spoofedEmail.reason.includes('example.com'));
+
+  // Tokens inside email address must NOT satisfy nameMatched for a different person!
+  const emailOnlyNameSpoof = matchCandidateIdentity({
+    observedText: 'Jordan Sample alex.example@example.invalid',
+    expectedName: 'Alex Example',
+    expectedEmail: 'alex.example@example.invalid',
+  });
+  assert.equal(emailOnlyNameSpoof.matched, false);
+  assert.equal(emailOnlyNameSpoof.nameMatched, false);
+  assert.equal(emailOnlyNameSpoof.emailMatched, true);
+  assert.equal(emailOnlyNameSpoof.reason, 'name_mismatch');
+
+  // requireEmail: false allows name-only checks (e.g. post-apply cards / name input)
+  const nameOnly = matchCandidateIdentity({
+    observedText: 'Alex Kumar Example',
+    expectedName: 'Alex Example',
+    requireEmail: false,
+  });
+  assert.equal(nameOnly.matched, true);
+
+  // verifyPortalProfileIdentity throws PII-free error on mismatch
+  const ledger = { candidate: 'Alex Example', email: 'alex.example@example.com' };
+  const verified = verifyPortalProfileIdentity({
+    observedText: 'Alex Kumar Example · ALEX.EXAMPLE@EXAMPLE.COM',
+    ledger,
+    site: 'naukri',
+  });
+  assert.equal(verified.verified, true);
+  assert.equal(verified.mixedProfile, false);
+
+  assert.throws(
+    () =>
+      verifyPortalProfileIdentity({
+        observedText: 'Different Person · other@example.invalid',
+        ledger,
+        site: 'hirist',
+      }),
+    err => {
+      assert.match(err.message, /Hirist profile identity mismatch/);
+      assert.ok(!err.message.toLowerCase().includes('alex'));
+      assert.ok(!err.message.toLowerCase().includes('example.com'));
+      return true;
+    },
+  );
+});
+
+test('isHostAllowedForSite & PORTAL_ALLOWED_HOSTS block external ATS hosts under directOnly while allowing native portals & loopback', () => {
+  assert.deepEqual(PORTAL_ALLOWED_HOSTS.naukri, ['naukri.com']);
+  assert.deepEqual(PORTAL_ALLOWED_HOSTS.hirist, ['hirist.com', 'hirist.tech']);
+
+  // Loopback always allowed even under directOnly
+  for (const url of [
+    'http://127.0.0.1:41234/job/1',
+    'http://localhost:8080/apply',
+    'http://[::1]:3000/fixture',
+  ]) {
+    const verdict = isHostAllowedForSite(url, 'naukri', { directOnly: true });
+    assert.equal(verdict.allowed, true);
+    assert.equal(verdict.reason, 'loopback_allowed');
+  }
+
+  // Native portal hosts & subdomains allowed
+  assert.equal(isHostAllowedForSite('https://www.naukri.com/job-listings-123', 'naukri', { directOnly: true }).allowed, true);
+  assert.equal(isHostAllowedForSite('https://www.hirist.tech/j/role-123', 'hirist', { directOnly: true }).allowed, true);
+  assert.equal(isHostAllowedForSite('https://www.instahyre.com/job-123', 'instahyre', { directOnly: true }).allowed, true);
+  assert.equal(isHostAllowedForSite('https://cutshort.io/job/role-1', 'cutshort', { directOnly: true }).allowed, true);
+
+  // External ATS / employer redirect hosts blocked under directOnly
+  for (const externalUrl of [
+    'https://jobs.disneycareers.com/job/bengaluru/staff-engineer/123',
+    'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Role',
+    'https://boards.greenhouse.io/stripe/jobs/12345',
+    'https://jobs.lever.co/example/abc-123',
+    'https://jobs.ashbyhq.com/openai/abc',
+    'https://notnaukri.com/job-listings-123',
+  ]) {
+    const verdict = isHostAllowedForSite(externalUrl, 'naukri', { directOnly: true });
+    assert.equal(verdict.allowed, false);
+    assert.equal(verdict.reason, 'external_host_blocked');
+  }
+});
+
+test('normalizeJobFilters preserves max_age_hours, require_exact_timestamp, direct_only and assertPageJobSuitability enforces them', async t => {
+  const f = fixture(t);
+  const normalized = normalizeJobFilters({
+    max_age_hours: 24,
+    require_exact_timestamp: true,
+    direct_only: true,
+  });
+  assert.equal(normalized.max_age_hours, 24);
+  assert.equal(normalized.require_exact_timestamp, true);
+  assert.equal(normalized.direct_only, true);
+
+  assert.throws(() => normalizeJobFilters({ max_age_hours: 0 }), /positive finite number/);
+  assert.throws(() => normalizeJobFilters({ max_age_hours: -5 }), /positive finite number/);
+  assert.throws(() => normalizeJobFilters({ require_exact_timestamp: 'yes' }), /boolean required/);
+  assert.throws(() => normalizeJobFilters({ direct_only: 1 }), /boolean required/);
+
+  // Persisted & exported through updateCandidatePreferences
+  const updated = updateCandidatePreferences(f.ledgerPath, {
+    jobFilters: { max_age_hours: 24, require_exact_timestamp: true, direct_only: true },
+  });
+  assert.equal(updated.job_filters.max_age_hours, 24);
+  assert.equal(updated.job_filters.require_exact_timestamp, true);
+  assert.equal(updated.job_filters.direct_only, true);
+
+  // assertPageJobSuitability blocks external ATS host when direct_only is true
+  const externalPage = {
+    url: () => 'https://jobs.disneycareers.com/job/sdet/999',
+    evaluate: async () => {
+      throw Error('should not evaluate after host block');
+    },
+  };
+  await assert.rejects(
+    () =>
+      assertPageJobSuitability(externalPage, {
+        site: 'naukri',
+        expectedTitle: 'Senior SDET',
+        ledger: { job_filters: { direct_only: true } },
+      }),
+    /direct-only host guard \(external_host_blocked\)/,
+  );
+
+  // assertPageJobSuitability fails closed when require_exact_timestamp is true and page lacks timestamp
+  const noTsPage = {
+    url: () => 'https://www.naukri.com/job-listings-sdet-123',
+    evaluate: async () => ({
+      site: 'naukri',
+      title: 'Senior SDET',
+      company: 'Acme',
+      location: 'Bengaluru',
+      headerWindow: 'Senior SDET Posted 1 day ago',
+      salaryWindow: 'Senior SDET 30 LPA',
+      postedAt: null,
+    }),
+  };
+  await assert.rejects(
+    () =>
+      assertPageJobSuitability(noTsPage, {
+        site: 'naukri',
+        expectedTitle: 'Senior SDET',
+        ledger: { job_filters: { max_age_hours: 24, require_exact_timestamp: true } },
+      }),
+    /timestamp_unavailable/,
+  );
 });
