@@ -26,12 +26,12 @@ from batch.ingest import (
 def test_resolve_scan_budget_default_vs_deep_search():
     hours, results_wanted, timeout = resolve_scan_budget(deep_search=False)
     assert hours == DEFAULT_SCAN_HOURS_OLD == 72
-    assert results_wanted == DEFAULT_RESULTS_WANTED == 50
+    assert results_wanted == DEFAULT_RESULTS_WANTED == 150
     assert timeout == JOBSPY_REFRESH_TIMEOUT_SECONDS == 90.0
 
     deep_hours, deep_results, deep_timeout = resolve_scan_budget(deep_search=True)
     assert deep_hours == DEEP_SEARCH_HOURS_OLD == 360
-    assert deep_results == DEEP_SEARCH_RESULTS_WANTED == 100
+    assert deep_results == DEEP_SEARCH_RESULTS_WANTED == 300
     assert deep_timeout == DEEP_SEARCH_REFRESH_TIMEOUT_SECONDS == 180.0
 
     # Explicit hours_old >= 360 also activates deep search budget
@@ -66,7 +66,7 @@ def test_profile_deep_search_helpers_preserve_existing_overrides():
 
 
 @pytest.mark.asyncio
-async def test_fetch_free_sources_applies_lookback_cutoff(monkeypatch):
+async def test_fetch_free_sources_preserves_postings_with_faithful_dates(monkeypatch):
     now = datetime.now(UTC)
     recent_job = {
         "job_url": "https://example.com/recent",
@@ -112,21 +112,21 @@ async def test_fetch_free_sources_applies_lookback_cutoff(monkeypatch):
 
     monkeypatch.setattr("batch.ingest._fetch_api", fake_fetch_api)
 
-    # Default 72h excludes 10d and 20d jobs
+    # Free APIs retain all active postings with faithful date_posted regardless of hours_old;
+    # recency filtering happens at query/ranking time instead of dropping catalog jobs at ingest.
     rows_3d, _ = await _fetch_free_sources(["python"], hours_old=72, deep_search=False)
-    urls_3d = {r["job_url"] for r in rows_3d}
-    assert "https://example.com/recent" in urls_3d
-    assert "https://example.com/undated" in urls_3d
-    assert "https://example.com/10d" not in urls_3d
-    assert "https://example.com/20d" not in urls_3d
+    by_url_3d = {r["job_url"]: r for r in rows_3d}
+    assert set(by_url_3d) == {
+        "https://example.com/recent",
+        "https://example.com/10d",
+        "https://example.com/20d",
+        "https://example.com/undated",
+    }
+    assert by_url_3d["https://example.com/10d"]["date_posted"] == ten_day_old_job["date_posted"]
+    assert by_url_3d["https://example.com/undated"]["date_posted"] is None
 
-    # Deep search 360h (15d) includes 10d job, still excludes 20d job
     rows_15d, _ = await _fetch_free_sources(["python"], hours_old=360, deep_search=True)
-    urls_15d = {r["job_url"] for r in rows_15d}
-    assert "https://example.com/recent" in urls_15d
-    assert "https://example.com/10d" in urls_15d
-    assert "https://example.com/undated" in urls_15d
-    assert "https://example.com/20d" not in urls_15d
+    assert {r["job_url"] for r in rows_15d} == set(by_url_3d)
 
 
 @pytest.mark.asyncio

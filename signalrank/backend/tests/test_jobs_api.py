@@ -167,11 +167,18 @@ async def test_get_job_returns_only_the_current_users_latest_result(
         "/api/auth/login", json={"email": "other-job@test.com", "password": "pass"}
     )
     other_token = other_login.json()["access_token"]
-    forbidden = await client.get(
+    other_response = await client.get(
         f"/api/jobs/{job.id}", headers={"Authorization": f"Bearer {other_token}"}
     )
 
-    assert forbidden.status_code == 404
+    assert other_response.status_code == 200
+    other_payload = other_response.json()
+    assert other_payload["id"] == str(job.id)
+    assert other_payload["title"] == "Platform Engineer"
+    assert other_payload["final_score"] is None
+    assert other_payload["run_id"] is None
+    assert other_payload["explanation"] is None
+    assert other_payload["feedback"] is None
 
 
 async def test_get_job_exposes_only_the_latest_completed_run(client, auth_token, db):
@@ -233,7 +240,11 @@ async def test_get_job_exposes_only_the_latest_completed_run(client, auth_token,
         headers={"Authorization": f"Bearer {auth_token}"},
     )
 
-    assert old_result.status_code == 404
+    assert old_result.status_code == 200
+    old_payload = old_result.json()
+    assert old_payload["id"] == str(older_job.id)
+    assert old_payload["final_score"] is None
+    assert old_payload["run_id"] is None
     assert latest_result.status_code == 200
     assert latest_result.json()["run_id"] == str(latest_run.id)
 

@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   Clock3,
   DatabaseZap,
+  Globe,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -20,7 +21,7 @@ import AppShell from "@/components/app-shell";
 import JobCard from "@/components/job-card";
 import { useRunState } from "@/components/run-state-provider";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { ErrorBanner } from "@/components/ui/error-banner";
 import { HowMatchingWorksPopover } from "@/components/ui/score-badge";
 import { api } from "@/lib/api";
@@ -191,6 +192,7 @@ export default function DashboardPage() {
   );
 
   const totalRanked = jobsMeta?.total ?? run?.job_count ?? jobs.length;
+  const catalogTotal = jobsMeta?.catalog_total ?? null;
 
   const completedAt = jobsMeta?.completed_at ?? run?.finished_at ?? null;
   const freshness = useMemo(() => formatRelativeTime(completedAt), [completedAt]);
@@ -658,13 +660,28 @@ export default function DashboardPage() {
                   ? "Add your resume and preferences before starting your first search."
                   : "Run a search to rank roles aligned with your background, skills, and employer preferences."}
               </p>
-              <Button
-                className="mt-5 rounded-xl"
-                onClick={handleTriggerRun}
-                disabled={loading || triggering || isRunActive || !token}
-              >
-                {needsResume ? "Add your resume" : "Refresh matches"}
-              </Button>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                <Button
+                  className="rounded-xl"
+                  onClick={handleTriggerRun}
+                  disabled={loading || triggering || isRunActive || !token}
+                >
+                  {needsResume ? "Add your resume" : "Refresh matches"}
+                </Button>
+                <Link
+                  href="/jobs?scope=catalog&sort=top_companies"
+                  className={buttonVariants({
+                    variant: "outline",
+                    className: "rounded-xl",
+                  })}
+                >
+                  <Globe className="size-4" aria-hidden="true" />
+                  {catalogTotal != null && catalogTotal > 0
+                    ? `Browse All Jobs Catalog (${catalogTotal.toLocaleString()})`
+                    : "Browse All Jobs Catalog"}
+                  <ArrowRight className="size-3.5" aria-hidden="true" />
+                </Link>
+              </div>
             </div>
           )}
         </div>

@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     TypeDecorator,
     UniqueConstraint,
+    desc,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -123,6 +124,9 @@ class JobRaw(Base):
     job_url: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     title: Mapped[str | None] = mapped_column(String(500))
     company: Mapped[str | None] = mapped_column(String(255))
+    canonical_company: Mapped[str | None] = mapped_column(
+        String(255), nullable=True, index=True
+    )
     description: Mapped[str | None] = mapped_column(Text)
     location: Mapped[str | None] = mapped_column(String(255))
     site: Mapped[str | None] = mapped_column(String(100))
@@ -147,7 +151,11 @@ class JobRaw(Base):
         back_populates="job", uselist=False, cascade="all, delete-orphan"
     )
 
-    __table_args__ = (Index("ix_jobs_raw_active_last_seen", "active", "last_seen"),)
+    __table_args__ = (
+        Index("ix_jobs_raw_active_last_seen", "active", "last_seen"),
+        Index("ix_jobs_raw_active_date_posted", "active", desc("date_posted")),
+        Index("ix_jobs_raw_site", "site"),
+    )
 
 
 class JobEnrichment(Base):

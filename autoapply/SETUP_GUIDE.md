@@ -14,11 +14,13 @@ This guide walks through setting up the standalone **AutoApply 2027** workspace 
 ## 1. Prerequisites & Installation
 
 ### System Requirements
-- **Node.js**: `>= 26` (see [`package.json`](package.json))
+- **Node.js**: `>= 26` (see [`package.json`](package.json)). On Windows, if your system Node is older (e.g., Node 22), use a checksum-verified portable Node 26+ archive from `nodejs.org` and prepend it to `$env:PATH`.
 - **Python**: `3.11+` (stdlib only for Python unit tests)
-- **Browser**: Installed **Google Chrome** on macOS (default) or Chromium on Linux
+- **Browser**: Installed **Google Chrome** on macOS or Windows (auto-discovered via `CHROME_PATH` / `PLAYWRIGHT_CHROME_PATH`, `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%`, `%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe`, or Playwright `channel: "chrome"` with Chromium sandbox preserved), or Chromium on Linux
 
 ### Clone & Install Dependencies
+
+**macOS / Linux:**
 
 ```bash
 git clone https://github.com/udaylunawat/signalrank.git
@@ -35,7 +37,39 @@ npm test
 python3 -m unittest discover -s tests -v
 ```
 
-Expected baseline: `161/161` Node tests passing and `24/24` Python tests passing.
+**Windows (PowerShell):**
+
+```powershell
+git clone https://github.com/udaylunawat/signalrank.git
+cd signalrank
+git checkout feat/autoapply-2027
+cd autoapply
+npm ci
+npm test
+python -m unittest discover -s tests -v
+```
+
+> [!NOTE]
+> **Windows & Low-RAM Notes**
+> - `npm test` (`scripts/run_tests.mjs`) automatically uses `--test-concurrency=1` on Windows and low-RAM hosts to prevent browser/memory contention.
+> - Optional browser override on Windows: `$env:CHROME_PATH = "C:\Program Files\Google\Chrome\Application\chrome.exe"` (or `PLAYWRIGHT_CHROME_PATH`). Chromium sandboxing is always kept enabled.
+> - POSIX `0600` secret/ledger permission checks automatically fall back to Windows `icacls` ACL verification (`autoapply/file_permissions.mjs`).
+> - Recovery ZIP archives normalize paths to POSIX (with drive/traversal guards), and SQLite connections close explicitly to avoid `WinError 32` locks.
+
+### Low-Memory Mode (`≤ 8 GiB` Total RAM or `< 1.5 GiB` Available RAM)
+
+AutoApply automatically activates **Low-Memory Mode** on `≤ 8 GiB` laptops or whenever available system RAM drops below `1.5 GiB` (override via `AUTOAPPLY_LOW_MEMORY=1` / `0`, `--low-memory`, or the **Low Memory (1-tab)** toggle in the local dashboard):
+
+```powershell
+# Force Low-Memory Mode explicitly in PowerShell (macOS/Linux: export AUTOAPPLY_LOW_MEMORY=1)
+$env:AUTOAPPLY_LOW_MEMORY = "1"
+node scripts/playwright_pilot.mjs --pilot-dir "$env:AUTOAPPLY_PILOT_DIR" --attach-existing --low-memory
+```
+
+When Low-Memory Mode is active:
+- **Strict 1-tab sequential execution**: Forces `parallelPortals: false` so portals run one at a time in a single reused tab instead of opening concurrent browser tabs per portal.
+- **Lower browser memory**: Forces `trimTrackers: true`, sets `serviceWorkers: "block"`, and passes safe Chromium low-RAM flags (`--renderer-process-limit=2`, `--disable-background-networking`, `--disable-dev-shm-usage`) while keeping the sandbox enabled.
+- **Dashboard 1-tab reuse**: Opening job links from the local dashboard reuses a single named browser tab (`autoapply_job_tab`) instead of spawning a new tab per click.
 
 ---
 

@@ -635,6 +635,10 @@
           <input type="checkbox" id="alertsToggle" />
           <span>Sound &amp; Desktop Alerts</span>
         </label>
+        <label class="toggle-row" for="lowMemoryToggle">
+          <input type="checkbox" id="lowMemoryToggle" />
+          <span>Low Memory (1-tab)</span>
+        </label>
       </div>
     </aside>
 
@@ -1244,6 +1248,50 @@
         }
       });
 
+      // Low Memory (1-tab) mode: persisted in localStorage + auto-detected via navigator.deviceMemory <= 8
+      const LOW_MEMORY_STORAGE_KEY = 'autoapply_low_memory_mode';
+      const SINGLE_JOB_TAB_NAME = 'autoapply_job_tab';
+      const lowMemoryToggle = el('lowMemoryToggle');
+      function detectDefaultLowMemory() {
+        try {
+          const dm = Number(navigator.deviceMemory);
+          return Number.isFinite(dm) && dm > 0 && dm <= 8;
+        } catch {
+          return false;
+        }
+      }
+      function isLowMemoryUiEnabled() {
+        return Boolean(lowMemoryToggle?.checked);
+      }
+      function syncLowMemoryUi() {
+        const btn = el('btnOpenNext5Assisted');
+        if (btn) {
+          btn.textContent = isLowMemoryUiEnabled() ? 'Open Next Job (1-Tab)' : 'Open Next 5 Tabs';
+        }
+      }
+      function openExternalJobUrl(url) {
+        if (!url || !/^https?:\/\//i.test(url)) return null;
+        if (isLowMemoryUiEnabled()) {
+          return window.open(url, SINGLE_JOB_TAB_NAME, 'noopener,noreferrer');
+        }
+        return window.open(url, '_blank', 'noopener,noreferrer');
+      }
+      try {
+        const savedLowMem = localStorage.getItem(LOW_MEMORY_STORAGE_KEY);
+        lowMemoryToggle.checked = savedLowMem === null ? detectDefaultLowMemory() : savedLowMem === '1';
+      } catch {
+        lowMemoryToggle.checked = detectDefaultLowMemory();
+      }
+      syncLowMemoryUi();
+      lowMemoryToggle.addEventListener('change', () => {
+        try {
+          localStorage.setItem(LOW_MEMORY_STORAGE_KEY, lowMemoryToggle.checked ? '1' : '0');
+        } catch {}
+        syncLowMemoryUi();
+        renderOverview();
+        showToast(lowMemoryToggle.checked ? 'Low Memory (1-tab) enabled' : 'Low Memory (1-tab) disabled');
+      });
+
       function playAlertChime() {
         try {
           const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -1612,10 +1660,16 @@
             if (item.apply_url && /^https?:\/\//i.test(item.apply_url)) {
               const link = document.createElement('a');
               link.href = item.apply_url;
-              link.target = '_blank';
+              link.target = isLowMemoryUiEnabled() ? SINGLE_JOB_TAB_NAME : '_blank';
               link.rel = 'noopener noreferrer';
               link.className = 'btn btn-sm';
               link.textContent = 'Open Link';
+              link.addEventListener('click', (event) => {
+                if (isLowMemoryUiEnabled()) {
+                  event.preventDefault();
+                  openExternalJobUrl(item.apply_url);
+                }
+              });
               grp.appendChild(link);
             }
             if (item.status !== 'applied_manual') {
@@ -2524,17 +2578,23 @@
       });
       el('btnOpenNext5Assisted').addEventListener('click', () => {
         const queue = Array.isArray(window.__assistedAtsQueue) ? window.__assistedAtsQueue : [];
+        const lowMem = isLowMemoryUiEnabled();
+        const maxTabs = lowMem ? 1 : 5;
         const candidates = queue
           .filter((item) => item && (item.status || 'manual_apply_recommended') === 'manual_apply_recommended' && item.apply_url && /^https?:\/\//i.test(item.apply_url))
-          .slice(0, 5);
+          .slice(0, maxTabs);
         if (candidates.length === 0) {
           showToast('No pending assisted ATS links to open');
           return;
         }
         for (const item of candidates) {
-          window.open(item.apply_url, '_blank', 'noopener,noreferrer');
+          openExternalJobUrl(item.apply_url);
         }
-        showToast(`Opened ${candidates.length} assisted ATS tab(s)`);
+        showToast(
+          lowMem
+            ? 'Opened next assisted ATS job in reused tab (1-tab mode)'
+            : `Opened ${candidates.length} assisted ATS tab(s)`,
+        );
       });
       el('btnCopySimplifySync').addEventListener('click', async () => {
         try {

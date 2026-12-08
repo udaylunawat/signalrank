@@ -16,6 +16,7 @@ from api.config import is_desktop_mode
 from api.database import get_db
 from api.deps import get_current_user, get_session_user, hash_extension_token
 from api.models import Application, JobRaw, Profile, TailoredResume, User
+from api.routes.profile import build_low_memory_status
 from api.url_utils import normalize_job_url
 
 router = APIRouter(prefix="/api/extension", tags=["extension"])
@@ -188,6 +189,7 @@ async def get_extension_status(
         "token_count": len(tokens),
         "tokens": tokens,
         "server_mode": _server_mode(),
+        **build_low_memory_status(overrides),
     }
 
 

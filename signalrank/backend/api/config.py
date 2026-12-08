@@ -1,14 +1,105 @@
+import ctypes
 import json
 import os
 import secrets
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 APP_ID = "app.signalrank.desktop"
+LOW_MEMORY_RAM_THRESHOLD_GB = 8.0
+
+
+def detect_total_ram_bytes() -> int | None:
+    """Detect total physical RAM in bytes without external dependencies."""
+    if sys.platform.startswith("win"):
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                total = int(status.ullTotalPhys)
+                return total if total > 0 else None
+        except Exception:
+            return None
+        return None
+
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+            return pages * page_size
+    except Exception:
+        pass
+    return None
+
+
+def detect_total_ram_gb() -> float | None:
+    """Detect total physical RAM in GiB rounded to 1 decimal place."""
+    total_bytes = detect_total_ram_bytes()
+    if total_bytes is None or total_bytes <= 0:
+        return None
+    return round(total_bytes / (1024**3), 1)
+
+
+def normalize_low_memory_mode(value: Any) -> str:
+    """Normalize low-memory preference to 'auto', 'on', or 'off'."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value == 1:
+            return "on"
+        if value == 0:
+            return "off"
+        return "auto"
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in {"on", "true", "1", "yes"}:
+            return "on"
+        if cleaned in {"off", "false", "0", "no"}:
+            return "off"
+    return "auto"
+
+
+def resolve_effective_low_memory_mode(
+    user_mode: str | None = None,
+    env_mode: str | None = None,
+    total_ram_gb: float | None = None,
+) -> bool:
+    """Resolve effective low-memory mode with 3-tier precedence:
+    user_mode ('on'/'off') > env_mode ('on'/'off') > hardware RAM <= 8.0 GiB.
+    """
+    norm_user = normalize_low_memory_mode(user_mode)
+    if norm_user == "on":
+        return True
+    if norm_user == "off":
+        return False
+
+    norm_env = normalize_low_memory_mode(env_mode)
+    if norm_env == "on":
+        return True
+    if norm_env == "off":
+        return False
+
+    ram_gb = detect_total_ram_gb() if total_ram_gb is None else total_ram_gb
+    if ram_gb is None:
+        return False
+    return float(ram_gb) <= LOW_MEMORY_RAM_THRESHOLD_GB
 
 
 def desktop_data_dir(configured: str | None = None) -> Path:
@@ -83,6 +174,8 @@ class Settings(BaseSettings):
     signalrank_mode: str = "server"
     signalrank_app_data_dir: str = ""
     signalrank_desktop_bootstrap_token: str = ""
+    signalrank_low_memory_mode: str = "auto"
+    low_memory_mode: str = "auto"
     database_url: str = _default_database_url()
     nextauth_secret: str = load_or_create_desktop_install_secret(
         require_desktop_env=True
@@ -98,6 +191,26 @@ class Settings(BaseSettings):
     job_enrichment_timeout_seconds: float = 30.0
     desktop_job_enrichment_limit: int = 12
     desktop_job_enrichment_timeout_seconds: float = 35.0
+
+    @field_validator("signalrank_low_memory_mode", "low_memory_mode", mode="before")
+    @classmethod
+    def parse_low_memory_mode(cls, value):
+        return normalize_low_memory_mode(value)
+
+    def is_low_memory_mode(self, user_mode: str | None = None) -> bool:
+        env_raw = os.getenv("SIGNALRANK_LOW_MEMORY_MODE")
+        if env_raw is not None and env_raw.strip() != "":
+            env_mode = normalize_low_memory_mode(env_raw)
+        else:
+            env_mode = normalize_low_memory_mode(
+                self.signalrank_low_memory_mode
+                if normalize_low_memory_mode(self.signalrank_low_memory_mode) != "auto"
+                else self.low_memory_mode
+            )
+        return resolve_effective_low_memory_mode(
+            user_mode=user_mode,
+            env_mode=env_mode,
+        )
 
     @field_validator("allowed_origins", mode="before")
     @classmethod

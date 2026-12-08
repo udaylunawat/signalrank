@@ -1,6 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   Check,
   Copy,
@@ -25,10 +31,13 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
 import { api } from "@/lib/api";
 import {
+  getEffectiveLowMemoryMode,
+  getExternalLinkProps,
   getSafeExternalUrl,
   isDesktopRuntime,
   openExternalUrl,
   saveDownload,
+  subscribeLowMemoryMode,
 } from "@/lib/desktop";
 import {
   formatElapsed,
@@ -272,10 +281,16 @@ export default function ApplicationKit({
     [body, subject],
   );
 
+  const lowMemoryMode = useSyncExternalStore(
+    subscribeLowMemoryMode,
+    getEffectiveLowMemoryMode,
+    () => false,
+  );
+
   async function openGmailDesktop() {
     if (!safeGmailUrl) return;
     try {
-      await openExternalUrl(safeGmailUrl);
+      await openExternalUrl(safeGmailUrl, { reuseTab: lowMemoryMode });
       setError(null);
     } catch (openError) {
       setError(friendlyError(openError, "Couldn't open Gmail"));
@@ -521,8 +536,23 @@ export default function ApplicationKit({
               {safeGmailUrl && !isDesktopRuntime() ? (
                 <a
                   href={safeGmailUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                  {...getExternalLinkProps(lowMemoryMode)}
+                  title={
+                    lowMemoryMode
+                      ? "Opens in single reusable tab (Low Memory Mode)"
+                      : undefined
+                  }
+                  onClick={(event) => {
+                    if (
+                      lowMemoryMode &&
+                      !event.metaKey &&
+                      !event.ctrlKey &&
+                      !event.shiftKey
+                    ) {
+                      event.preventDefault();
+                      void openExternalUrl(safeGmailUrl, { reuseTab: true });
+                    }
+                  }}
                   className={cn(buttonVariants({ variant: "default" }))}
                   aria-label={`Open Gmail draft for ${target.title} at ${target.company}`}
                 >

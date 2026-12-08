@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import inspect
 import logging
 import math
@@ -15,7 +16,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from api.config import is_desktop_mode, settings
 from api.db_types import gen_uuid
-from api.models import JobRaw, JobResult, Profile, Run, RunSourceTelemetry
+from api.models import (
+    CompanyReputation,
+    JobRaw,
+    JobResult,
+    Profile,
+    Run,
+    RunSourceTelemetry,
+)
+from batch.context import load_base_config
+from llm.company_reputation import canonicalize_company_name
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +35,8 @@ POLL_SECONDS = 2
 DESKTOP_POLL_SECONDS = 1
 RESULT_INSERT_BATCH_SIZE = 100
 ENRICHMENT_TOP_CANDIDATES = 50
+COMPANY_ENRICHMENT_MAX_UNIQUE = 100
+DESKTOP_COMPANY_ENRICHMENT_MIN_CAP = 40
 
 _queue: asyncio.Queue | None = None
 _run_subscribers: dict[str, set[asyncio.Queue[tuple[str, dict[str, Any]]]]] = {}
@@ -382,29 +394,130 @@ async def _persist_ranked_results(
     return len(rows_to_insert), strong_count, source_counts
 
 
+def _configured_company_aliases() -> dict[str, str]:
+    try:
+        base = load_base_config()
+    except Exception:
+        return {}
+    raw = (base.get("company_scoring", {}) or {}).get("aliases", {}) or {}
+    return {
+        str(k): str(v)
+        for k, v in raw.items()
+        if isinstance(k, str) and isinstance(v, str)
+    }
+
+
 def _extract_enrichment_targets(
     ranked_df: Any,
     limit: int = ENRICHMENT_TOP_CANDIDATES,
+    *,
+    company_limit: int = COMPANY_ENRICHMENT_MAX_UNIQUE,
+    fresh_assessed_canonicals: set[str] | None = None,
+    aliases: dict[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     if ranked_df is None or len(ranked_df) == 0:
         return [], []
-    top_slice = ranked_df.head(limit)
+    effective_aliases = (
+        aliases if aliases is not None else _configured_company_aliases()
+    )
+    skip_canonicals = fresh_assessed_canonicals or set()
+
+    # Keep job enrichment bounded to top-N ranked jobs
     job_ids: list[str] = []
-    companies: list[str] = []
     seen_jobs: set[str] = set()
-    seen_companies: set[str] = set()
-    for row in top_slice.to_dict("records"):
+    for row in ranked_df.head(limit).to_dict("records"):
         jid = _optional_text(row.get("id"))
         if jid and jid not in seen_jobs:
             seen_jobs.add(jid)
             job_ids.append(jid)
+
+    # Expand company enrichment across the entire viable ranked pool, prioritizing
+    # posting frequency + peak semantic score while skipping fresh AI-assessed rows.
+    company_stats: dict[str, dict[str, Any]] = {}
+    for idx, row in enumerate(ranked_df.to_dict("records")):
         company = _optional_text(row.get("company"))
-        if company:
-            company_key = company.strip().casefold()
-            if company_key and company_key not in seen_companies:
-                seen_companies.add(company_key)
-                companies.append(company.strip())
+        if not company:
+            continue
+        cleaned = company.strip()
+        if not cleaned:
+            continue
+        rep_source = _optional_text(row.get("company_reputation_source"))
+        if rep_source in {"ai_assessed", "manual_override"}:
+            continue
+        canonical = (
+            canonicalize_company_name(cleaned, effective_aliases)
+            or cleaned.casefold()
+        )
+        if canonical in skip_canonicals:
+            continue
+        sem = _optional_float(row.get("semantic_score"))
+        sem_val = sem if sem is not None else 0.0
+        entry = company_stats.get(canonical)
+        if entry is None:
+            company_stats[canonical] = {
+                "display": cleaned,
+                "count": 1,
+                "max_sem": sem_val,
+                "first_idx": idx,
+            }
+        else:
+            entry["count"] += 1
+            if sem_val > entry["max_sem"]:
+                entry["max_sem"] = sem_val
+
+    ordered_companies = sorted(
+        company_stats.values(),
+        key=lambda item: (-item["count"], -item["max_sem"], item["first_idx"]),
+    )
+    companies = [item["display"] for item in ordered_companies[: max(0, company_limit)]]
     return job_ids, companies
+
+
+async def _load_fresh_assessed_company_canonicals(
+    db: AsyncSession,
+    ranked_df: Any,
+    aliases: dict[str, str],
+) -> set[str]:
+    if ranked_df is None or len(ranked_df) == 0 or "company" not in getattr(
+        ranked_df, "columns", ()
+    ):
+        return set()
+    canonicals: set[str] = set()
+    for raw in ranked_df["company"].tolist():
+        if isinstance(raw, str) and raw.strip():
+            canon = canonicalize_company_name(raw, aliases)
+            if canon:
+                canonicals.add(canon)
+    if not canonicals:
+        return set()
+    now = _now()
+    fresh: set[str] = set()
+    sorted_canonicals = sorted(canonicals)
+    for start in range(0, len(sorted_canonicals), 500):
+        chunk = sorted_canonicals[start : start + 500]
+        rows = (
+            await db.execute(
+                select(
+                    CompanyReputation.canonical_name,
+                    CompanyReputation.assessment_status,
+                    CompanyReputation.manual_override,
+                    CompanyReputation.expires_at,
+                ).where(CompanyReputation.canonical_name.in_(chunk))
+            )
+        ).all()
+        for row in rows:
+            if row.manual_override:
+                fresh.add(row.canonical_name)
+                continue
+            if row.assessment_status == "assessed" and row.expires_at is not None:
+                exp = (
+                    row.expires_at.replace(tzinfo=UTC)
+                    if row.expires_at.tzinfo is None
+                    else row.expires_at
+                )
+                if exp > now:
+                    fresh.add(row.canonical_name)
+    return fresh
 
 
 async def _run_catalog_refresh(
@@ -415,6 +528,7 @@ async def _run_catalog_refresh(
     force_refresh: bool,
     deep_search: bool = False,
     hours_old: int | None = None,
+    low_memory: bool | None = None,
 ) -> tuple[Any, str | None, datetime]:
     ingest_started_at = _now()
     ingestion_error = None
@@ -431,6 +545,8 @@ async def _run_catalog_refresh(
             kwargs["deep_search"] = deep_search
         if "hours_old" in params and hours_old is not None:
             kwargs["hours_old"] = hours_old
+        if "low_memory" in params and low_memory is not None:
+            kwargs["low_memory"] = low_memory
         catalog_result = await refresh_job_catalog(db, **kwargs)
         logger.info("Refreshed job catalog: %d jobs", _catalog_count(catalog_result))
     except Exception as exc:
@@ -490,9 +606,12 @@ async def _run_concurrent_enrichment(
                 params = inspect.signature(enrich_company_reputations).parameters
                 kwargs: dict[str, Any] = {
                     "max_companies": (
-                        settings.desktop_company_enrichment_limit
+                        max(
+                            settings.desktop_company_enrichment_limit,
+                            DESKTOP_COMPANY_ENRICHMENT_MIN_CAP,
+                        )
                         if is_desktop_mode()
-                        else ENRICHMENT_TOP_CANDIDATES
+                        else COMPANY_ENRICHMENT_MAX_UNIQUE
                     )
                 }
                 if "companies" in params:
@@ -713,6 +832,53 @@ async def _persist_source_telemetry(
     return reports
 
 
+async def _call_score_jobs_for_user(
+    *,
+    db: AsyncSession,
+    user_id: str,
+    resume_text: str,
+    distilled_text: str | None,
+    resume_skills: list[str] | None,
+    config_overrides: dict,
+    low_memory: bool,
+):
+    params = inspect.signature(score_jobs_for_user).parameters
+    kwargs: dict[str, Any] = {
+        "db": db,
+        "user_id": user_id,
+        "resume_text": resume_text,
+        "distilled_text": distilled_text,
+        "resume_skills": resume_skills,
+        "config_overrides": config_overrides,
+    }
+    if "low_memory" in params:
+        kwargs["low_memory"] = low_memory
+    return await score_jobs_for_user(**kwargs)
+
+
+def _release_low_memory_resources() -> None:
+    """Release child pools, vector slabs, and embedding models after a low-memory run."""
+    try:
+        from batch.ingest import shutdown_jobspy_pools
+
+        shutdown_jobspy_pools()
+    except Exception:
+        logger.debug("Low-memory JobSpy pool cleanup skipped", exc_info=True)
+    try:
+        from batch.embedding_cache import clear_memory_cache
+
+        clear_memory_cache()
+    except Exception:
+        logger.debug("Low-memory embedding cache cleanup skipped", exc_info=True)
+    try:
+        from domain.embeddings import unload_embedding_engine
+
+        unload_embedding_engine()
+    except Exception:
+        logger.debug("Low-memory embedding engine unload skipped", exc_info=True)
+    gc.collect()
+
+
 async def _execute_claimed_run(
     run_id: str,
     user_id: str,
@@ -720,6 +886,7 @@ async def _execute_claimed_run(
     session_factory: async_sessionmaker,
 ) -> None:
     _load_run_dependencies()
+    effective_low_memory = settings.is_low_memory_mode()
 
     heartbeat_task = asyncio.create_task(
         _heartbeat(run_id, owner, session_factory),
@@ -774,6 +941,9 @@ async def _execute_claimed_run(
             deep_search = bool(overrides.get("deep_search", False)) or (
                 scan_hours_old is not None and scan_hours_old >= 360
             )
+            effective_low_memory = settings.is_low_memory_mode(
+                overrides.get("low_memory_mode")
+            )
 
             active_catalog_count = (
                 await db.execute(
@@ -793,13 +963,14 @@ async def _execute_claimed_run(
             if active_catalog_count > 0:
                 # Phase 1: Immediate rank on active catalog (<500ms) & publish via SSE
                 await _update_progress(db, run_id, owner, "ranking_jobs", 20)
-                ranked_df = await score_jobs_for_user(
+                ranked_df = await _call_score_jobs_for_user(
                     db=db,
                     user_id=user_id,
                     resume_text=resume_text,
                     distilled_text=distilled_text,
                     resume_skills=resume_skills,
                     config_overrides=config_overrides,
+                    low_memory=effective_low_memory,
                 )
                 job_count, strong_count, source_counts = await _persist_ranked_results(
                     db, run_id, user_id, ranked_df
@@ -842,6 +1013,7 @@ async def _execute_claimed_run(
                         force_refresh=force_refresh,
                         deep_search=deep_search,
                         hours_old=scan_hours_old,
+                        low_memory=effective_low_memory,
                     )
                 )
                 reports = await _persist_source_telemetry(
@@ -869,13 +1041,14 @@ async def _execute_claimed_run(
                         results_ready=True,
                         results_version=results_version,
                     )
-                    ranked_df = await score_jobs_for_user(
+                    ranked_df = await _call_score_jobs_for_user(
                         db=db,
                         user_id=user_id,
                         resume_text=resume_text,
                         distilled_text=distilled_text,
                         resume_skills=resume_skills,
                         config_overrides=config_overrides,
+                        low_memory=effective_low_memory,
                     )
                     (
                         job_count,
@@ -909,6 +1082,7 @@ async def _execute_claimed_run(
                         force_refresh=force_refresh,
                         deep_search=deep_search,
                         hours_old=scan_hours_old,
+                        low_memory=effective_low_memory,
                     )
                 )
                 reports = await _persist_source_telemetry(
@@ -917,13 +1091,14 @@ async def _execute_claimed_run(
                 source_error = _summarize_source_errors(reports)
 
                 await _update_progress(db, run_id, owner, "ranking_jobs", 55)
-                ranked_df = await score_jobs_for_user(
+                ranked_df = await _call_score_jobs_for_user(
                     db=db,
                     user_id=user_id,
                     resume_text=resume_text,
                     distilled_text=distilled_text,
                     resume_skills=resume_skills,
                     config_overrides=config_overrides,
+                    low_memory=effective_low_memory,
                 )
                 job_count, strong_count, source_counts = await _persist_ranked_results(
                     db, run_id, user_id, ranked_df
@@ -944,9 +1119,26 @@ async def _execute_claimed_run(
                     results_version=results_version,
                 )
 
-            # Phase 2 LLM Enrichment (off critical path, concurrent, top 50 candidates)
+            # Phase 2 LLM Enrichment (off critical path, concurrent, expanded unique
+            # uncached companies across viable ranked pool + top 50 jobs)
+            company_aliases = _configured_company_aliases()
+            fresh_assessed = await _load_fresh_assessed_company_canonicals(
+                db, ranked_df, company_aliases
+            )
+            company_cap = (
+                max(
+                    settings.desktop_company_enrichment_limit,
+                    DESKTOP_COMPANY_ENRICHMENT_MIN_CAP,
+                )
+                if is_desktop_mode()
+                else COMPANY_ENRICHMENT_MAX_UNIQUE
+            )
             top_job_ids, top_companies = _extract_enrichment_targets(
-                ranked_df, limit=ENRICHMENT_TOP_CANDIDATES
+                ranked_df,
+                limit=ENRICHMENT_TOP_CANDIDATES,
+                company_limit=company_cap,
+                fresh_assessed_canonicals=fresh_assessed,
+                aliases=company_aliases,
             )
             if top_job_ids or top_companies:
                 await _update_progress(
@@ -981,13 +1173,14 @@ async def _execute_claimed_run(
                         results_ready=True,
                         results_version=results_version,
                     )
-                    ranked_df = await score_jobs_for_user(
+                    ranked_df = await _call_score_jobs_for_user(
                         db=db,
                         user_id=user_id,
                         resume_text=resume_text,
                         distilled_text=distilled_text,
                         resume_skills=resume_skills,
                         config_overrides=config_overrides,
+                        low_memory=effective_low_memory,
                     )
                     (
                         job_count,
@@ -1104,6 +1297,8 @@ async def _execute_claimed_run(
             await heartbeat_task
         except asyncio.CancelledError:
             pass
+        if effective_low_memory:
+            _release_low_memory_resources()
 
 
 async def process_run(

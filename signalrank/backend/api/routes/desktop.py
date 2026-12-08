@@ -16,6 +16,7 @@ from api.config import (
 )
 from api.database import get_db
 from api.models import Profile, User
+from api.routes.profile import build_low_memory_status
 from llm.openrouter import OpenRouterClient
 
 router = APIRouter(prefix="/api/desktop", tags=["desktop"])
@@ -172,6 +173,7 @@ async def desktop_status(db: AsyncSession = Depends(get_db)):
         "resume_uploaded": bool(profile.resume_text),
         "onboarding_complete": bool(profile.onboarding_complete),
         "user_id": user.id,
+        **build_low_memory_status(profile.config_overrides),
     }
 
 

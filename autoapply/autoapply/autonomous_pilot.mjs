@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { resolveLowMemoryMode } from './browser_config.mjs';
 import { classifyObservedPage } from './naukri.mjs';
 import { canonicalJob, isAttemptKeyBlocked } from './pilot_guard.mjs';
 import { PilotBenchmark } from './pilot_benchmark.mjs';
@@ -494,6 +495,13 @@ export async function runAutonomousBatch({
     }
   }
 
+  const lowMemoryMode = resolveLowMemoryMode({
+    lowMemory: command.lowMemory,
+    ...(command.lowMemoryEnv !== undefined ? { env: command.lowMemoryEnv } : {}),
+    ...(command.totalMemBytes !== undefined ? { totalMemBytes: command.totalMemBytes } : {}),
+  });
+  const effectiveTrimTrackers = lowMemoryMode.enabled ? true : command.trimTrackers === true;
+
   const deferHistoryReconciliation = command.fastReconcile !== false;
 
   const discoveryReports = [];
@@ -530,7 +538,7 @@ export async function runAutonomousBatch({
       try {
         const hcPage = await context.newPage();
         try {
-          if (command.trimTrackers === true) await attachSafeTrackerTrimming(hcPage);
+          if (effectiveTrimTrackers) await attachSafeTrackerTrimming(hcPage);
           const hcReport = await benchmark.measure('discover.hiringcafe', () => discoverHiringCafeJobs({
             context,
             page: hcPage,
@@ -578,7 +586,7 @@ export async function runAutonomousBatch({
   }
 
   const effectiveActiveSites = [...new Set([...targetsBySite.keys(), ...siteBudgets.keys()])];
-  const effectiveParallel = command.parallelPortals !== false && effectiveActiveSites.length > 1;
+  const effectiveParallel = !lowMemoryMode.enabled && command.parallelPortals !== false && effectiveActiveSites.length > 1;
 
   async function runPortalLane(site) {
     if (!targetsBySite.has(site) && typeof rateGovernor.isPaused === 'function' && rateGovernor.isPaused(site)) {
@@ -607,7 +615,7 @@ export async function runAutonomousBatch({
 
     try {
       lanePage = await context.newPage();
-      if (command.trimTrackers === true) {
+      if (effectiveTrimTrackers) {
         await attachSafeTrackerTrimming(lanePage);
       }
 
@@ -673,7 +681,7 @@ export async function runAutonomousBatch({
           skipDashboardResumeUpload: command.skipDashboardResumeUpload,
           forceResumeUpload: command.forceResumeUpload,
           forceProfileCheck: command.forceProfileCheck,
-          trimTrackers: command.trimTrackers,
+          trimTrackers: effectiveTrimTrackers,
           deferHistoryReconciliation,
           ...(command.useSpaOpportunities !== undefined ? { useSpaOpportunities: command.useSpaOpportunities } : {}),
           ...(command.fillPostApplyQuestionnaire !== undefined ? { fillPostApplyQuestionnaire: command.fillPostApplyQuestionnaire } : {}),
@@ -829,6 +837,8 @@ export async function runAutonomousBatch({
     status: batchStatus,
     execute,
     parallel_portals: effectiveParallel,
+    trim_trackers: effectiveTrimTrackers,
+    low_memory_mode: lowMemoryMode,
     jobs_discovered: hasExplicitTargets ? targetsBySite.size && [...targetsBySite.values()].reduce((s, a) => s + a.length, 0) : discoveredCount,
     jobs_processed: results.length,
     jobs_submitted: submittedCount,

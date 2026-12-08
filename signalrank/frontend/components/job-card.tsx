@@ -36,9 +36,12 @@ import {
 import { useSession } from "next-auth/react";
 import { api } from "@/lib/api";
 import {
+  getEffectiveLowMemoryMode,
+  getExternalLinkProps,
   getSafeExternalUrl,
   isDesktopRuntime,
   openExternalUrl,
+  subscribeLowMemoryMode,
 } from "@/lib/desktop";
 import {
   APPLICATION_STATUS_LABELS,
@@ -417,6 +420,11 @@ function ViewRoleAction({
   const { data: session } = useSession();
   const token = (session as { accessToken?: string } | null)?.accessToken ?? "";
   const desktopRuntime = useDesktopRuntimeFlag();
+  const lowMemoryMode = useSyncExternalStore(
+    subscribeLowMemoryMode,
+    getEffectiveLowMemoryMode,
+    () => false,
+  );
   const safeJobUrl = getSafeExternalUrl(job.job_url);
   const roleTarget = formatRoleLabel(job.title, job.company);
   const accessibleLabel = `View role: ${roleTarget}`;
@@ -449,15 +457,24 @@ function ViewRoleAction({
   }
 
   if (!desktopRuntime) {
+    const linkProps = getExternalLinkProps(lowMemoryMode);
     return (
       <a
         href={safeJobUrl}
-        target="_blank"
-        rel="noopener noreferrer"
+        {...linkProps}
         aria-label={accessibleLabel}
+        title={
+          lowMemoryMode
+            ? "Opens in single reusable tab (Low Memory Mode)"
+            : undefined
+        }
         onClick={(event) => {
           event.stopPropagation();
           notifyActiveJob();
+          if (lowMemoryMode && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+            event.preventDefault();
+            void openExternalUrl(safeJobUrl, { reuseTab: true });
+          }
         }}
         className={cn(
           buttonVariants({ size, variant }),
@@ -477,7 +494,7 @@ function ViewRoleAction({
     onError?.("");
     notifyActiveJob();
     try {
-      await openExternalUrl(safeJobUrl);
+      await openExternalUrl(safeJobUrl, { reuseTab: lowMemoryMode });
     } catch (err) {
       onError?.(
         err instanceof Error

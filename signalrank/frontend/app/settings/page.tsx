@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { signOut, useSession } from "next-auth/react";
 import {
   Check,
+  Cpu,
   FileText,
   LoaderCircle,
   LogOut,
@@ -18,7 +19,7 @@ import { useRunState } from "@/components/run-state-provider";
 import { Button } from "@/components/ui/button";
 import { TagInput } from "@/components/ui/tag-input";
 import { ApiError, api } from "@/lib/api";
-import { isDesktopMode } from "@/lib/desktop";
+import { isDesktopMode, syncLowMemoryModeCache } from "@/lib/desktop";
 import {
   companyTierLabel,
   friendlyError,
@@ -26,7 +27,7 @@ import {
   RESUME_ACCEPT_LABEL,
 } from "@/lib/ui-constants";
 import { cn } from "@/lib/utils";
-import type { ProfileConfig, ResumeExtraction } from "@/types";
+import type { LowMemoryMode, ProfileConfig, ResumeExtraction } from "@/types";
 
 const COMPANY_TIERS = ["tier_s", "tier_a", "tier_b", "tier_c"] as const;
 
@@ -39,6 +40,7 @@ interface FormSnapshot {
   companyTiers: string[];
   companyFilterMode: "all" | "top_reputed" | "selected_tiers";
   deepSearch: boolean;
+  lowMemoryMode: LowMemoryMode;
 }
 
 function serializeSnapshot(snapshot: FormSnapshot) {
@@ -64,6 +66,8 @@ export default function SettingsPage() {
     "all" | "top_reputed" | "selected_tiers"
   >("all");
   const [deepSearch, setDeepSearch] = useState<boolean>(false);
+  const [lowMemoryMode, setLowMemoryMode] = useState<LowMemoryMode>("auto");
+  const [systemRamGb, setSystemRamGb] = useState<number | null>(null);
   const [initialSerialized, setInitialSerialized] = useState<string>("");
 
   const [hasResume, setHasResume] = useState(false);
@@ -105,6 +109,21 @@ export default function SettingsPage() {
         const nextCompanyFilterMode =
           nextConfig.company_preferences?.filter_mode ?? "all";
         const nextDeepSearch = profile?.deep_search ?? false;
+        const rawLowMemory =
+          response.low_memory_mode ?? profile?.low_memory_mode ?? "auto";
+        const nextLowMemoryMode: LowMemoryMode =
+          rawLowMemory === "on" || rawLowMemory === "off"
+            ? rawLowMemory
+            : "auto";
+        const nextRamGb =
+          response.system_ram_gb ?? profile?.system_ram_gb ?? null;
+        const nextEffectiveLowMemory =
+          response.effective_low_memory_mode ??
+          profile?.effective_low_memory_mode ??
+          (nextLowMemoryMode === "on" ||
+            (nextLowMemoryMode === "auto" &&
+              nextRamGb != null &&
+              nextRamGb <= 8));
 
         setConfig(nextConfig);
         setRoles(nextRoles);
@@ -115,6 +134,9 @@ export default function SettingsPage() {
         setCompanyTiers(nextCompanyTiers);
         setCompanyFilterMode(nextCompanyFilterMode);
         setDeepSearch(nextDeepSearch);
+        setLowMemoryMode(nextLowMemoryMode);
+        setSystemRamGb(nextRamGb);
+        syncLowMemoryModeCache(nextEffectiveLowMemory);
         setHasResume(Boolean(profile?.resume_text || profile?.distilled_text));
         setExtraction(
           (profile as { extracted?: ResumeExtraction } | null)?.extracted ?? null,
@@ -129,6 +151,7 @@ export default function SettingsPage() {
             companyTiers: nextCompanyTiers,
             companyFilterMode: nextCompanyFilterMode,
             deepSearch: nextDeepSearch,
+            lowMemoryMode: nextLowMemoryMode,
           }),
         );
       })
@@ -171,6 +194,7 @@ export default function SettingsPage() {
         companyTiers,
         companyFilterMode,
         deepSearch,
+        lowMemoryMode,
       }),
     [
       roles,
@@ -181,8 +205,13 @@ export default function SettingsPage() {
       companyTiers,
       companyFilterMode,
       deepSearch,
+      lowMemoryMode,
     ],
   );
+
+  const effectiveLowMemoryPreview =
+    lowMemoryMode === "on" ||
+    (lowMemoryMode === "auto" && systemRamGb != null && systemRamGb <= 8);
 
   const isDirty = Boolean(initialSerialized) && currentSerialized !== initialSerialized;
 
@@ -210,6 +239,8 @@ export default function SettingsPage() {
     setExcludedTitles(parsed.excludedTitles);
     setCompanyTiers(parsed.companyTiers);
     setCompanyFilterMode(parsed.companyFilterMode);
+    setDeepSearch(parsed.deepSearch);
+    setLowMemoryMode(parsed.lowMemoryMode);
     setSaved(false);
     setError("");
   }
@@ -298,7 +329,9 @@ export default function SettingsPage() {
         preferred_locations: locations,
         config_overrides: nextConfig,
         deep_search: deepSearch,
+        low_memory_mode: lowMemoryMode,
       });
+      syncLowMemoryModeCache(effectiveLowMemoryPreview);
       setConfig(nextConfig);
       setInitialSerialized(currentSerialized);
       setSaved(true);
@@ -661,6 +694,106 @@ export default function SettingsPage() {
                     Scans up to 15 days back (360h) across job sources for broader coverage (takes slightly longer).
                   </p>
                 </button>
+              </div>
+            </section>
+
+            <section
+              id="performance-memory"
+              className="surface-panel p-5 sm:p-6"
+            >
+              <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="flex items-center gap-2 font-semibold tracking-[-0.02em]">
+                    <Cpu className="size-4 text-primary" aria-hidden="true" />
+                    Performance &amp; Low Memory Mode
+                  </h2>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    {systemRamGb != null
+                      ? `Detected RAM: ${systemRamGb.toFixed(1)} GB — automatically enables on laptops with ≤ 8 GB RAM.`
+                      : "Automatically enables on laptops with ≤ 8 GB RAM to prevent Chrome tab hoarding and reduce backend RAM."}
+                  </p>
+                </div>
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold",
+                    effectiveLowMemoryPreview
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300"
+                      : "border-border bg-muted text-muted-foreground",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      effectiveLowMemoryPreview
+                        ? "bg-emerald-500"
+                        : "bg-muted-foreground",
+                    )}
+                  />
+                  {effectiveLowMemoryPreview
+                    ? "Active · Single-tab reuse"
+                    : "Standard"}
+                </span>
+              </div>
+
+              <div
+                role="radiogroup"
+                aria-label="Low Memory Mode"
+                className="grid gap-3 sm:grid-cols-3"
+              >
+                {(
+                  [
+                    [
+                      "auto",
+                      "Auto (≤ 8 GB)",
+                      "Automatically turns on for laptops with 8 GB RAM or less.",
+                    ],
+                    [
+                      "on",
+                      "On",
+                      "Reuses 1 Chrome tab for jobs, trims caches, and unloads ML models when idle.",
+                    ],
+                    [
+                      "off",
+                      "Off",
+                      "Opens each job in its own tab and keeps full caches warm.",
+                    ],
+                  ] as const
+                ).map(([mode, title, desc]) => {
+                  const selected = lowMemoryMode === mode;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => {
+                        markEdited();
+                        setLowMemoryMode(mode);
+                      }}
+                      className={cn(
+                        "rounded-xl border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+                        selected
+                          ? "border-primary bg-primary/10 text-foreground"
+                          : "border-border bg-background/60 text-muted-foreground hover:border-border/80 hover:text-foreground",
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-foreground">
+                          {title}
+                        </span>
+                        <span
+                          className={cn(
+                            "size-2.5 rounded-full",
+                            selected ? "bg-primary" : "bg-muted-foreground/30",
+                          )}
+                        />
+                      </div>
+                      <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                        {desc}
+                      </p>
+                    </button>
+                  );
+                })}
               </div>
             </section>
 

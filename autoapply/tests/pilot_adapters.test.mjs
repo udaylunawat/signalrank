@@ -877,7 +877,11 @@ test('cutshort adapter falls back to edit-signal Change upload when dashboard la
       };
     }
     if (url.pathname === '/profile/edit-signal/abc123') {
-      return { body: '<span>Change</span><input type="file" accept=".pdf" />' };
+      return {
+        body: `<span>Change</span><input id="editCv" type="file" accept=".pdf" />
+          <div id="editToast" style="display:none">Resume updated</div>
+          <script>document.getElementById('editCv').addEventListener('change', () => { document.getElementById('editToast').style.display = 'block'; });</script>`,
+      };
     }
     if (url.pathname === '/job/SDET-3-GenAI-1zpKRqKQ') {
       return {

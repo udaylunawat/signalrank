@@ -8,7 +8,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from api.config import settings
+from api.config import detect_total_ram_gb, settings
 from api.database import _build_engine, get_db, initialize_database
 from api.desktop_main import _desktop_parent_pid, _process_is_running
 from api.main import app
@@ -83,12 +83,17 @@ async def test_desktop_routes_require_bootstrap_and_create_local_identity(
     session_response = await client.post("/api/desktop/session", headers=headers)
 
     assert status_response.status_code == 200
+    expected_low_mem = settings.is_low_memory_mode("auto")
     assert status_response.json() == {
         "mode": "desktop",
         "provider_configured": False,
         "resume_uploaded": False,
         "onboarding_complete": False,
         "user_id": status_response.json()["user_id"],
+        "low_memory_mode": "auto",
+        "effective_low_memory_mode": expected_low_mem,
+        "system_ram_gb": detect_total_ram_gb(),
+        "max_open_tabs": 1 if expected_low_mem else None,
     }
     assert session_response.status_code == 200
     assert session_response.json()["access_token"]

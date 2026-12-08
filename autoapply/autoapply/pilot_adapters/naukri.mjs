@@ -327,34 +327,93 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
 
 const GREETING_ONLY_RE = /thank you for showing interest|kindly answer all(?: the recruiter'?s questions)?/i;
 
-async function readLatestBotQuestion(drawer) {
-  const botMsgs = drawer.locator('.botMsg, .botItem .msg');
-  const count = await botMsgs.count();
-  if (count > 0) {
-    let sawGreeting = false;
-    for (let i = count - 1; i >= 0; i--) {
-      const msg = normalize(await botMsgs.nth(i).innerText().catch(() => ''));
-      if (!msg) continue;
-      if (GREETING_ONLY_RE.test(msg)) {
-        sawGreeting = true;
-        continue;
-      }
-      return msg;
+/**
+ * Single batched browser-side snapshot of the entire chatbot state.
+ * Replaces ~13 serial Playwright CDP round-trips per chatbot round with ONE page.evaluate().
+ */
+async function snapshotChatbotState(page) {
+  return await page.evaluate(() => {
+    if (/\/myapply\/saveApply/i.test(location.pathname)) {
+      return { status: 'confirmed_save_apply' };
     }
-    if (sawGreeting) return '';
-  }
-  const fallback = normalize(await drawer.innerText().catch(() => ''));
-  if (GREETING_ONLY_RE.test(fallback) && fallback.length < 240) return '';
-  return fallback;
-}
-
-async function inspectDrawerControls(drawer) {
-  return await drawer.evaluate(root => {
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-    const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+    const confirmRe = /\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i;
+    const greetingRe = /thank you for showing interest|kindly answer all(?: the recruiter'?s questions)?/i;
+    const appliedRe = /^(?:already )?applied$/i;
+    const submitRe = /^(?:save|submit|next|send|continue)$/i;
+
+    const isVisible = el => Boolean(
+      el &&
+      el.getClientRects().length > 0 &&
+      getComputedStyle(el).visibility !== 'hidden' &&
+      getComputedStyle(el).display !== 'none',
+    );
+
+    const bodyText = norm(document.body?.innerText);
+    if (confirmRe.test(bodyText)) {
+      return { status: 'confirmed_text_body' };
+    }
+
+    const appliedBtns = document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]');
+    for (const btn of appliedBtns) {
+      if (isVisible(btn) && appliedRe.test(norm(btn.innerText))) {
+        return { status: 'applied_button' };
+      }
+    }
+
+    const drawerCandidates = document.querySelectorAll(
+      '[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]',
+    );
+    let drawer = null;
+    for (const cand of drawerCandidates) {
+      if (isVisible(cand)) {
+        drawer = cand;
+        break;
+      }
+    }
+    if (!drawer) {
+      return { status: 'no_drawer' };
+    }
+
+    const drawerText = norm(drawer.innerText);
+    if (confirmRe.test(drawerText)) {
+      return { status: 'confirmed_text_drawer' };
+    }
+
+    // Read bot messages once for both questionText and prevBotMsgCount
+    const botMsgEls = drawer.querySelectorAll('.botMsg, .botItem .msg');
+    let questionText = '';
+    let prevBotMsgCount = 0;
+    if (botMsgEls.length > 0) {
+      const msgs = [];
+      for (const el of botMsgEls) {
+        const txt = norm(el.innerText);
+        if (txt.length > 1 && !/^[.•·\s]+$/.test(txt)) {
+          prevBotMsgCount += 1;
+        }
+        msgs.push(txt);
+      }
+      let sawGreeting = false;
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const msg = msgs[i];
+        if (!msg) continue;
+        if (greetingRe.test(msg)) {
+          sawGreeting = true;
+          continue;
+        }
+        questionText = msg;
+        break;
+      }
+      if (!questionText && !sawGreeting) {
+        questionText = (greetingRe.test(drawerText) && drawerText.length < 240) ? '' : drawerText;
+      }
+    } else {
+      questionText = (greetingRe.test(drawerText) && drawerText.length < 240) ? '' : drawerText;
+    }
+
     const findLabelEl = el => {
       if (el.id) {
-        const lbl = root.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        const lbl = drawer.querySelector(`label[for="${CSS.escape(el.id)}"]`);
         if (lbl) return lbl;
       }
       if (el.nextElementSibling?.tagName === 'LABEL') return el.nextElementSibling;
@@ -365,26 +424,69 @@ async function inspectDrawerControls(drawer) {
       const lbl = findLabelEl(el);
       return norm(lbl?.innerText || el.value || el.getAttribute('aria-label') || '');
     };
-    const checkboxes = [...root.querySelectorAll('input[type="checkbox"]')].filter(isControlVisible).map(el => ({
-      id: el.id || null, label: labelFor(el), checked: Boolean(el.checked),
-    })).filter(x => x.label);
-    const radios = [...root.querySelectorAll('input[type="radio"], [role="radio"]')].filter(isControlVisible).map(el => ({
-      id: el.id || null,
-      label: labelFor(el) || norm(el.innerText),
-      checked: Boolean(el.checked || el.getAttribute('aria-checked') === 'true'),
-      isRoleRadio: el.getAttribute('role') === 'radio' && el.tagName !== 'INPUT',
-    })).filter(x => x.label);
+
+    const checkboxes = [...drawer.querySelectorAll('input[type="checkbox"]')]
+      .filter(isControlVisible)
+      .map(el => ({
+        id: el.id || null,
+        label: labelFor(el),
+        checked: Boolean(el.checked),
+      }))
+      .filter(x => x.label);
+
+    const radios = [...drawer.querySelectorAll('input[type="radio"], [role="radio"]')]
+      .filter(isControlVisible)
+      .map(el => ({
+        id: el.id || null,
+        label: labelFor(el) || norm(el.innerText),
+        checked: Boolean(el.checked || el.getAttribute('aria-checked') === 'true'),
+        isRoleRadio: el.getAttribute('role') === 'radio' && el.tagName !== 'INPUT',
+      }))
+      .filter(x => x.label);
+
     const chips = checkboxes.length === 0 && radios.length === 0
-      ? [...root.querySelectorAll('[class*="chipInDrawer"], [class*="ssrc"] li, [class*="optionBtn"], button[class*="option"]')]
-          .filter(isVisible).map(el => norm(el.innerText)).filter(Boolean)
+      ? [...drawer.querySelectorAll('[class*="chipInDrawer"], [class*="ssrc"] li, [class*="optionBtn"], button[class*="option"]')]
+          .filter(isVisible)
+          .map(el => norm(el.innerText))
+          .filter(Boolean)
       : [];
-    const textInputs = [...root.querySelectorAll('input[type="text"], input[type="number"], textarea, [contenteditable="true"]')]
-      .filter(isVisible).map(el => ({
-        tag: el.tagName,
-        placeholder: el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || '',
-        value: el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? norm(el.value) : norm(el.innerText),
-      }));
-    return { checkboxes, radios, chips, textInputs };
+
+    const textInputs = [...drawer.querySelectorAll('input[type="text"], input[type="number"], textarea, [contenteditable="true"]')]
+      .filter(isVisible)
+      .map((el, index) => {
+        const isEditableDiv = el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA';
+        return {
+          index,
+          tag: el.tagName,
+          isEditableDiv,
+          placeholder: el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || '',
+          value: isEditableDiv ? norm(el.innerText) : norm(el.value),
+        };
+      });
+
+    let submitExists = false;
+    let submitDisabled = false;
+    const submitCandidates = drawer.querySelectorAll('button, [role="button"], .sendMsg');
+    for (const el of submitCandidates) {
+      if (isVisible(el) && submitRe.test(norm(el.innerText))) {
+        submitExists = true;
+        submitDisabled = Boolean(
+          el.disabled ||
+          el.classList?.contains('disabled') ||
+          el.parentElement?.classList?.contains('disabled'),
+        );
+        break;
+      }
+    }
+
+    return {
+      status: 'active',
+      drawerText,
+      questionText,
+      prevBotMsgCount,
+      controls: { checkboxes, radios, chips, textInputs },
+      submit: { exists: submitExists, disabled: submitDisabled },
+    };
   });
 }
 
@@ -504,46 +606,50 @@ async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, 
     if (nonEmptyMsgs.length > prevCount) return true;
     const latestMsg = nonEmptyMsgs.length > 0 ? nonEmptyMsgs[nonEmptyMsgs.length - 1] : '';
     return Boolean(prevSig && latestMsg && !prevSig.startsWith(`${latestMsg}::`));
-  }, { prevCount: prevBotMsgCount, prevSig: prevSignature }, { timeout, polling: 60 }).catch(() => null);
+  }, { prevCount: prevBotMsgCount, prevSig: prevSignature }, { timeout, polling: 15 }).catch(() => null);
 }
 
 export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
   let previousSignature = '';
+  const drawer = page.locator('[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]').filter({ visible: true }).first();
   for (let round = 0; round < 12; round++) {
-    if (/\/myapply\/saveApply/i.test(page.url())) {
+    const snap = await snapshotChatbotState(page);
+    if (snap.status === 'confirmed_save_apply') {
       trace.push({ round, outcome: 'confirmed_save_apply' });
       return 'confirmed_text';
     }
-    const bodyText = normalize(await page.locator('body').innerText().catch(() => ''));
-    if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(bodyText)) {
+    if (snap.status === 'confirmed_text_body') {
       trace.push({ round, outcome: 'confirmed_text_body' });
       return 'confirmed_text';
     }
-    const appliedBtn = page.locator('#already-applied, .already-applied, button, [role="button"]')
-      .filter({ hasText: /^(?:already )?applied$/i }).filter({ visible: true });
-    if (await appliedBtn.count() > 0) {
+    if (snap.status === 'applied_button') {
       trace.push({ round, outcome: 'applied_button' });
       return 'applied_button';
     }
-
-    const drawer = page.locator('[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]').filter({ visible: true }).first();
-    if (await drawer.count() === 0 || !await drawer.isVisible().catch(() => false)) {
-      if (round < 2) {
-        await page.waitForTimeout(300);
-        continue;
+    if (snap.status === 'no_drawer') {
+      if (round === 0) {
+        // Condition-based short wait: wakes immediately if a delayed drawer opens,
+        // without burning 2x300ms fixed sleeps when the drawer is genuinely hidden/absent.
+        const appeared = await page.waitForFunction(() => {
+          const isVis = el => Boolean(
+            el && el.getClientRects().length > 0 &&
+            getComputedStyle(el).visibility !== 'hidden' &&
+            getComputedStyle(el).display !== 'none',
+          );
+          return [...document.querySelectorAll('[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]')]
+            .some(isVis);
+        }, null, { timeout: 250, polling: 15 }).then(() => true).catch(() => false);
+        if (appeared) continue;
       }
       trace.push({ round, outcome: 'drawer_not_visible' });
       return null;
     }
-
-    const drawerText = normalize(await drawer.innerText().catch(() => ''));
-    if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(drawerText)) {
+    if (snap.status === 'confirmed_text_drawer') {
       trace.push({ round, outcome: 'confirmed_text_drawer' });
       return 'confirmed_text';
     }
 
-    const questionText = await readLatestBotQuestion(drawer);
-    const controls = await inspectDrawerControls(drawer);
+    const { drawerText, questionText, prevBotMsgCount, controls, submit } = snap;
     const controlType = controls.checkboxes.length > 0 ? 'checkbox'
       : controls.radios.length > 0 ? 'radio'
         : controls.chips.length > 0 ? 'chip'
@@ -563,13 +669,13 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
 
     if (controlType === 'none') {
       stepLog.note = 'no_controls_wait';
-      await page.waitForTimeout(500);
+      await page.waitForTimeout(250);
       continue;
     }
 
     if (!questionText) {
       stepLog.note = 'greeting_only_wait';
-      await page.waitForTimeout(500);
+      await page.waitForTimeout(250);
       continue;
     }
 
@@ -693,21 +799,20 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
           stepLog.note = 'checkbox_option_not_found';
           return 'unverified_questionnaire';
         }
+        if (target.checked) continue;
         const cb = target.id
           ? drawer.locator(`input[type="checkbox"][id="${target.id.replace(/"/g, '\\"')}"]`).first()
           : drawer.getByLabel(target.label, { exact: false }).first();
         const labelLoc = target.id
           ? drawer.locator(`label[for="${target.id.replace(/"/g, '\\"')}"]`).first()
           : drawer.locator('label').filter({ hasText: new RegExp(`^\\s*${escapeRegex(target.label)}\\s*$`, 'i') }).first();
+        if (await labelLoc.isVisible().catch(() => false)) {
+          await labelLoc.click();
+        } else {
+          await cb.check({ force: true }).catch(() => labelLoc.click());
+        }
         if (!await cb.isChecked().catch(() => false)) {
-          if (await labelLoc.isVisible().catch(() => false)) {
-            await labelLoc.click();
-          } else {
-            await cb.check({ force: true }).catch(() => labelLoc.click());
-          }
-          if (!await cb.isChecked().catch(() => false)) {
-            await cb.check({ force: true }).catch(() => null);
-          }
+          await cb.check({ force: true }).catch(() => null);
         }
       }
     } else if (controlType === 'radio') {
@@ -717,25 +822,27 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
         stepLog.note = 'radio_option_not_found';
         return 'unverified_questionnaire';
       }
-      if (target.isRoleRadio) {
-        const roleRb = target.id
-          ? drawer.locator(`[role="radio"][id="${target.id.replace(/"/g, '\\"')}"]`).first()
-          : drawer.locator('[role="radio"]').filter({ hasText: new RegExp(`^\\s*${escapeRegex(target.label)}\\s*$`, 'i') }).first();
-        await roleRb.click();
-      } else {
-        const rb = target.id
-          ? drawer.locator(`input[type="radio"][id="${target.id.replace(/"/g, '\\"')}"]`).first()
-          : drawer.getByLabel(target.label, { exact: false }).first();
-        const labelLoc = target.id
-          ? drawer.locator(`label[for="${target.id.replace(/"/g, '\\"')}"]`).first()
-          : drawer.locator('label').filter({ hasText: new RegExp(`^\\s*${escapeRegex(target.label)}\\s*$`, 'i') }).first();
-        if (await labelLoc.isVisible().catch(() => false)) {
-          await labelLoc.click();
+      if (!target.checked) {
+        if (target.isRoleRadio) {
+          const roleRb = target.id
+            ? drawer.locator(`[role="radio"][id="${target.id.replace(/"/g, '\\"')}"]`).first()
+            : drawer.locator('[role="radio"]').filter({ hasText: new RegExp(`^\\s*${escapeRegex(target.label)}\\s*$`, 'i') }).first();
+          await roleRb.click();
         } else {
-          await rb.check({ force: true }).catch(() => labelLoc.click());
-        }
-        if (!await rb.isChecked().catch(() => false)) {
-          await rb.check({ force: true }).catch(() => null);
+          const rb = target.id
+            ? drawer.locator(`input[type="radio"][id="${target.id.replace(/"/g, '\\"')}"]`).first()
+            : drawer.getByLabel(target.label, { exact: false }).first();
+          const labelLoc = target.id
+            ? drawer.locator(`label[for="${target.id.replace(/"/g, '\\"')}"]`).first()
+            : drawer.locator('label').filter({ hasText: new RegExp(`^\\s*${escapeRegex(target.label)}\\s*$`, 'i') }).first();
+          if (await labelLoc.isVisible().catch(() => false)) {
+            await labelLoc.click();
+          } else {
+            await rb.check({ force: true }).catch(() => labelLoc.click());
+          }
+          if (!await rb.isChecked().catch(() => false)) {
+            await rb.check({ force: true }).catch(() => null);
+          }
         }
       }
     } else if (controlType === 'chip') {
@@ -750,17 +857,12 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
     } else if (controlType === 'text') {
       const answer = selectedValues.values[0];
       const inputs = drawer.locator('input[type="text"]:visible, input[type="number"]:visible, textarea:visible, [contenteditable="true"]:visible');
-      const count = await inputs.count();
-      for (let i = 0; i < count; i++) {
-        const inp = inputs.nth(i);
-        const isEditableDiv = await inp.evaluate(el => el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA').catch(() => false);
-        const existing = isEditableDiv
-          ? normalize(await inp.innerText().catch(() => ''))
-          : normalize(await inp.inputValue().catch(() => ''));
-        if (existing) continue;
-        if (isEditableDiv) {
+      for (const item of controls.textInputs) {
+        if (item.value) continue;
+        const inp = inputs.nth(item.index);
+        if (item.isEditableDiv) {
           await inp.click();
-          await inp.pressSequentially(answer, { delay: 12 });
+          await page.keyboard.insertText(answer);
           await inp.evaluate((el, val) => {
             if (!el.textContent?.trim()) el.textContent = val;
             el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -772,13 +874,7 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
       }
     }
 
-    const prevBotMsgCount = await drawer.locator('.botMsg, .botItem .msg').evaluateAll(els =>
-      els.map(el => String(el.innerText ?? '').replace(/\s+/g, ' ').trim())
-        .filter(text => text.length > 1 && !/^[.•·\s]+$/.test(text)).length
-    ).catch(() => 0);
-    const submitBtn = drawer.locator('button:visible, [role="button"]:visible, .sendMsg:visible')
-      .filter({ hasText: /^(?:save|submit|next|send|continue)$/i }).first();
-    if (await submitBtn.count() === 0) {
+    if (!submit.exists) {
       if (controlType === 'radio' || controlType === 'chip') {
         previousSignature = signature;
         await waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature: previousSignature, timeout: 2500 });
@@ -787,13 +883,17 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
       stepLog.note = 'no_submit_btn';
       return 'unverified_questionnaire';
     }
-    let submitDisabled = true;
-    for (let waitIdx = 0; waitIdx < 10; waitIdx++) {
-      submitDisabled = await submitBtn.evaluate(el =>
-        Boolean(el.disabled || el.classList?.contains('disabled') || el.parentElement?.classList?.contains('disabled'))
-      ).catch(() => false);
-      if (!submitDisabled) break;
-      await page.waitForTimeout(50);
+    const submitBtn = drawer.locator('button:visible, [role="button"]:visible, .sendMsg:visible')
+      .filter({ hasText: /^(?:save|submit|next|send|continue)$/i }).first();
+    let submitDisabled = submit.disabled;
+    if (submitDisabled) {
+      for (let waitIdx = 0; waitIdx < 10; waitIdx++) {
+        submitDisabled = await submitBtn.evaluate(el =>
+          Boolean(el.disabled || el.classList?.contains('disabled') || el.parentElement?.classList?.contains('disabled'))
+        ).catch(() => false);
+        if (!submitDisabled) break;
+        await page.waitForTimeout(25);
+      }
     }
     stepLog.submitParentDisabled = submitDisabled;
     previousSignature = signature;
@@ -820,10 +920,22 @@ async function detectObservedProfile(page) {
 async function clickApplyButton(page, applyLocator) {
   const idBtn = page.locator('#apply-button').filter({ hasText: /^Apply$/i }).filter({ visible: true }).first();
   const target = await idBtn.count() > 0 ? idBtn : applyLocator.first();
-  await target.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
-  await page.waitForTimeout(100);
+  const intercepted = await target.evaluate(el => {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) return false;
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    return Boolean(hit && hit !== el && !el.contains(hit));
+  }).catch(() => false);
+  if (intercepted) {
+    await target.evaluate(el => {
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      el.click();
+    });
+    return;
+  }
   try {
-    await target.click({ timeout: 5000 });
+    await target.click({ timeout: 2500 });
   } catch {
     await target.evaluate(el => {
       el.scrollIntoView({ block: 'center', inline: 'center' });

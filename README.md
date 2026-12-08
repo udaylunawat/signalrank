@@ -184,6 +184,71 @@ NEXT_PUBLIC_API_URL=http://localhost:8000
 
 Open `http://localhost:3000` and register a local account.
 
+## Windows Setup
+
+SignalRank and AutoApply both run natively on Windows 10/11 (PowerShell 7+ or Windows PowerShell).
+
+### Requirements on Windows
+
+- **Node.js `>= 26`** for AutoApply (and `>= 20` for SignalRank frontend). If your system Node is older (e.g., Node 22), download a checksum-verified portable Node 26+ archive from `nodejs.org` and prepend its folder to `$env:PATH` in PowerShell.
+- **Python `3.11+`** and **[`uv`](https://docs.astral.sh/uv/)** for the SignalRank backend (`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`).
+- **Google Chrome**: Automatically discovered on Windows without manual configuration — AutoApply checks `CHROME_PATH` / `PLAYWRIGHT_CHROME_PATH` overrides first, then `%PROGRAMFILES%\Google\Chrome\Application\chrome.exe`, `%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe`, `%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe`, and falls back to Playwright `channel: "chrome"` while keeping the Chromium sandbox enabled.
+
+### PowerShell Quick Start
+
+**SignalRank backend & catalog sync:**
+
+```powershell
+cd signalrank\backend
+Copy-Item .env.example .env
+uv sync --extra dev
+uv run python -m batch.catalog_sync
+uv run uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
+
+**SignalRank frontend (production server recommended on `≤ 8 GB` laptops):**
+
+```powershell
+cd signalrank\frontend
+npm ci
+npm run build
+npm run start
+```
+
+**AutoApply install & test verification:**
+
+```powershell
+cd autoapply
+npm ci
+npm test
+python -m unittest discover -s tests -v
+```
+
+> **Windows runtime notes:**
+> - `scripts/run_tests.mjs` automatically detects Windows and low-RAM hosts and sets `--test-concurrency=1` to avoid browser/memory spikes.
+> - Private-file permission checks (`0600` on macOS/Linux) automatically use `icacls` ACL verification on Windows (`autoapply/file_permissions.mjs`).
+> - ZIP recovery archive entries normalize to POSIX paths with drive/traversal guards, and SQLite handles close explicitly to prevent `WinError 32` file-lock errors.
+
+## Low-Memory Devices (`≤ 8 GB RAM` or `< 1.5 GB` Available RAM)
+
+Both **SignalRank** and **AutoApply** include an automatic **Low Memory Mode** designed for `≤ 8 GB` laptops so the app stays responsive and never spawns a pile of Chrome tabs.
+
+### SignalRank Low Memory Mode
+
+- **Automatic detection**: Enables automatically when host RAM is `≤ 8 GB` (override via `SIGNALRANK_LOW_MEMORY_MODE=auto|true|false`).
+- **Manual toggle**: Go to **Settings → Performance & Low Memory Mode** and choose **Auto (`≤ 8 GB`)**, **On**, or **Off** (shows detected host RAM and active status).
+- **What it optimizes**:
+  - **Single-tab Chrome reuse**: Opening roles from `/jobs`, `/tracker`, Application Kit, or keyboard shortcut `o` reuses one named Chrome tab (`signalrank_apply_tab`) instead of spawning unbounded tabs.
+  - **Frontend RAM trim**: Disables hover detail prefetching, caps client caches (LRU 10 details / 2 pages), and lowers page size from `50` to `20`.
+  - **Chrome extension hygiene**: Only attaches the `MutationObserver` on recognized ATS domains or pages containing form controls, and defers base64 PDF prefetching until you click Autofill / Attach Resume.
+  - **Backend RAM trim (~89% lower resting footprint: ~165 MB vs ~1.56 GB)**: Skips startup ML embedding pre-warm, configures SQLite with `8 MB` cache / `mmap_size=0` / `temp_store=FILE`, routes catalog search to pure SQLite FTS5 (`<2 ms`, `~0 MB` transient RAM), and unloads ML models / slabs / JobSpy pools after scans.
+  - **Frontend tip for 8 GB laptops**: Run production `npm run build && npm run start` (~150 MB) instead of `npm run dev` (~826 MB).
+
+### AutoApply Low Memory Mode
+
+- **Automatic detection**: Auto-enables on hosts with `≤ 8 GiB` total RAM or `< 1.5 GiB` available RAM. Force on/off with `AUTOAPPLY_LOW_MEMORY=1` (or `0`), CLI flag `--low-memory`, or the **Low Memory (1-tab)** toggle in the local dashboard.
+- **What it optimizes**: Forces strict **1-tab sequential portal execution** (`parallelPortals=false` instead of concurrent portal lanes), enables `trimTrackers=true` and `serviceWorkers: "block"`, applies safe low-RAM Chromium flags (sandbox kept enabled), and reuses a single named browser tab (`autoapply_job_tab`) in the dashboard.
+
 ## Database migrations
 
 Run migrations from `signalrank/backend`:

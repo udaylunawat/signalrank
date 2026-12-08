@@ -27,6 +27,7 @@ import {
 import { run as runHirist } from '../autoapply/pilot_adapters/hirist.mjs';
 import { tryHandleChatbot } from '../autoapply/pilot_adapters/naukri.mjs';
 import { claimPilotAttempt, updatePilotAttempt } from '../autoapply/pilot_guard.mjs';
+import { assertPrivateFilePermissions } from '../autoapply/file_permissions.mjs';
 
 function makeFixtureEnv(t, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'self-healing-'));
@@ -340,7 +341,7 @@ test('autoReconcileUnconfirmedAttempt reconciles submitted, not_applied, and clo
     jobUrl: 'https://www.hirist.com/j/submitted-role-100101',
   });
   assert.equal(r1.status_observed, 'submitted_observed');
-  assert.equal(statSync(r1.evidence_path).mode & 0o777, 0o600);
+  assertPrivateFilePermissions(r1.evidence_path);
 
   const checkPage = await ctx.newPage();
   t.after(() => checkPage.close());

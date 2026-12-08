@@ -9,6 +9,30 @@ import {
 } from "./shared/protocol";
 
 const DEFAULT_API_BASE = "http://127.0.0.1:8000";
+const LOW_MEMORY_STORAGE_KEY = "sr_low_memory_mode";
+
+async function getLowMemoryMode(): Promise<boolean> {
+  const res = await chrome.storage.local.get(LOW_MEMORY_STORAGE_KEY);
+  return Boolean(res[LOW_MEMORY_STORAGE_KEY]);
+}
+
+async function refreshLowMemoryMode(auth: StoredAuth): Promise<boolean> {
+  try {
+    const resp = await fetch(`${auth.apiBaseUrl}/api/extension/status`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${auth.token}`
+      }
+    });
+    if (!resp.ok) return await getLowMemoryMode();
+    const data = (await resp.json()) as { effective_low_memory_mode?: boolean };
+    const effective = Boolean(data.effective_low_memory_mode);
+    await chrome.storage.local.set({ [LOW_MEMORY_STORAGE_KEY]: effective });
+    return effective;
+  } catch {
+    return await getLowMemoryMode();
+  }
+}
 
 function normalizeBaseUrl(url?: string): string {
   const raw = (url || DEFAULT_API_BASE).trim();
@@ -118,7 +142,8 @@ async function syncBundle(auth: StoredAuth): Promise<ExtensionBundle | null> {
         [STORAGE_KEYS.BUNDLE_FETCHED_AT]: Date.now()
       });
 
-      if (bundle.active_job?.job_id && bundle.active_job.pdf_ready) {
+      const lowMemory = await refreshLowMemoryMode(auth);
+      if (!lowMemory && bundle.active_job?.job_id && bundle.active_job.pdf_ready) {
         const existingPdf = await getPrefetchedPdf();
         if (!existingPdf || existingPdf.jobId !== bundle.active_job.job_id) {
           await prefetchPdfForJob(auth, bundle.active_job.job_id, bundle.active_job.pdf_url);
@@ -140,7 +165,8 @@ async function clearAllLocalState(): Promise<void> {
   await chrome.storage.local.remove([
     STORAGE_KEYS.AUTH,
     STORAGE_KEYS.BUNDLE,
-    STORAGE_KEYS.BUNDLE_FETCHED_AT
+    STORAGE_KEYS.BUNDLE_FETCHED_AT,
+    LOW_MEMORY_STORAGE_KEY
   ]);
   if (chrome.storage.session) {
     await chrome.storage.session.remove(STORAGE_KEYS.PREFETCHED_PDF);
@@ -358,6 +384,7 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo) => {
   if (changeInfo.status !== "complete") return;
   const auth = await getAuth();
   if (!auth) return;
+  if (await getLowMemoryMode()) return;
   const { bundle } = await getBundleCache();
   if (bundle?.active_job?.job_id && bundle.active_job.pdf_ready) {
     const pdf = await getPrefetchedPdf();

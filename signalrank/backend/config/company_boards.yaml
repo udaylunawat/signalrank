@@ -1,0 +1,776 @@
+version: 1
+
+# Curated, role-agnostic public ATS board registry (Greenhouse, Ashby, Lever, SmartRecruiters).
+# All active postings from each board are ingested without profession/title filtering.
+# priority: 1 = fetched in interactive scans + deep search; 2 = fetched in deep search / catalog_sync.
+
+boards:
+  # --- Greenhouse (priority 1: global & India high-signal product leaders) ---
+  - company: Stripe
+    canonical_name: stripe
+    provider: greenhouse
+    slug: stripe
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Databricks
+    canonical_name: databricks
+    provider: greenhouse
+    slug: databricks
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Anthropic
+    canonical_name: anthropic
+    provider: greenhouse
+    slug: anthropic
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Airbnb
+    canonical_name: airbnb
+    provider: greenhouse
+    slug: airbnb
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Cloudflare
+    canonical_name: cloudflare
+    provider: greenhouse
+    slug: cloudflare
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Coinbase
+    canonical_name: coinbase
+    provider: greenhouse
+    slug: coinbase
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Figma
+    canonical_name: figma
+    provider: greenhouse
+    slug: figma
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Vercel
+    canonical_name: vercel
+    provider: greenhouse
+    slug: vercel
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: GitLab
+    canonical_name: gitlab
+    provider: greenhouse
+    slug: gitlab
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Airtable
+    canonical_name: airtable
+    provider: greenhouse
+    slug: airtable
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Rubrik
+    canonical_name: rubrik
+    provider: greenhouse
+    slug: rubrik
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Okta
+    canonical_name: okta
+    provider: greenhouse
+    slug: okta
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Twilio
+    canonical_name: twilio
+    provider: greenhouse
+    slug: twilio
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Discord
+    canonical_name: discord
+    provider: greenhouse
+    slug: discord
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Scale AI
+    canonical_name: scale ai
+    provider: greenhouse
+    slug: scaleai
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: MongoDB
+    canonical_name: mongodb
+    provider: greenhouse
+    slug: mongodb
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Razorpay
+    canonical_name: razorpay
+    provider: greenhouse
+    slug: razorpaysoftwareprivatelimited
+    region: india
+    tier_hint: tier_s
+    priority: 1
+  - company: Groww
+    canonical_name: groww
+    provider: greenhouse
+    slug: groww
+    region: india
+    tier_hint: tier_a
+    priority: 1
+  - company: Datadog
+    canonical_name: datadog
+    provider: greenhouse
+    slug: datadog
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Reddit
+    canonical_name: reddit
+    provider: greenhouse
+    slug: reddit
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Lyft
+    canonical_name: lyft
+    provider: greenhouse
+    slug: lyft
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Instacart
+    canonical_name: instacart
+    provider: greenhouse
+    slug: instacart
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Dropbox
+    canonical_name: dropbox
+    provider: greenhouse
+    slug: dropbox
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Intercom
+    canonical_name: intercom
+    provider: greenhouse
+    slug: intercom
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Robinhood
+    canonical_name: robinhood
+    provider: greenhouse
+    slug: robinhood
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Pinterest
+    canonical_name: pinterest
+    provider: greenhouse
+    slug: pinterest
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Brex
+    canonical_name: brex
+    provider: greenhouse
+    slug: brex
+    region: global
+    tier_hint: tier_a
+    priority: 1
+
+  # --- Ashby (priority 1: high-growth AI & product leaders) ---
+  - company: OpenAI
+    canonical_name: openai
+    provider: ashby
+    slug: openai
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Snowflake
+    canonical_name: snowflake
+    provider: ashby
+    slug: snowflake
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Linear
+    canonical_name: linear
+    provider: ashby
+    slug: linear
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Ramp
+    canonical_name: ramp
+    provider: ashby
+    slug: ramp
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Notion
+    canonical_name: notion
+    provider: ashby
+    slug: notion
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Perplexity
+    canonical_name: perplexity
+    provider: ashby
+    slug: perplexity
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: ElevenLabs
+    canonical_name: elevenlabs
+    provider: ashby
+    slug: elevenlabs
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Cohere
+    canonical_name: cohere
+    provider: ashby
+    slug: cohere
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Deepgram
+    canonical_name: deepgram
+    provider: ashby
+    slug: deepgram
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Sierra
+    canonical_name: sierra
+    provider: ashby
+    slug: sierra
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Supabase
+    canonical_name: supabase
+    provider: ashby
+    slug: supabase
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Zapier
+    canonical_name: zapier
+    provider: ashby
+    slug: zapier
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: Deel
+    canonical_name: deel
+    provider: ashby
+    slug: deel
+    region: global
+    tier_hint: tier_a
+    priority: 1
+
+  # --- Lever (priority 1: global & India product leaders) ---
+  - company: Palantir
+    canonical_name: palantir
+    provider: lever
+    slug: palantir
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: Spotify
+    canonical_name: spotify
+    provider: lever
+    slug: spotify
+    region: global
+    tier_hint: tier_s
+    priority: 1
+  - company: CRED
+    canonical_name: cred
+    provider: lever
+    slug: cred
+    region: india
+    tier_hint: tier_a
+    priority: 1
+  - company: Meesho
+    canonical_name: meesho
+    provider: lever
+    slug: meesho
+    region: india
+    tier_hint: tier_a
+    priority: 1
+  - company: Zeta
+    canonical_name: zeta
+    provider: lever
+    slug: zeta
+    region: india
+    tier_hint: tier_a
+    priority: 1
+
+  # --- SmartRecruiters (priority 1) ---
+  - company: Freshworks
+    canonical_name: freshworks
+    provider: smartrecruiters
+    slug: Freshworks
+    region: india
+    tier_hint: tier_a
+    priority: 1
+  - company: Visa
+    canonical_name: visa
+    provider: smartrecruiters
+    slug: Visa
+    region: global
+    tier_hint: tier_a
+    priority: 1
+  - company: ServiceNow
+    canonical_name: servicenow
+    provider: smartrecruiters
+    slug: ServiceNow
+    region: global
+    tier_hint: tier_a
+    priority: 1
+
+  # --- Greenhouse (priority 2: verified extended registry) ---
+  - company: PlanetScale
+    canonical_name: planetscale
+    provider: greenhouse
+    slug: planetscale
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Netskope
+    canonical_name: netskope
+    provider: greenhouse
+    slug: netskope
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Agoda
+    canonical_name: agoda
+    provider: greenhouse
+    slug: agoda
+    region: apac
+    tier_hint: tier_a
+    priority: 2
+  - company: Uber Freight
+    canonical_name: uber freight
+    provider: greenhouse
+    slug: uberfreight
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: PolyAI
+    canonical_name: polyai
+    provider: greenhouse
+    slug: polyai
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Hume AI
+    canonical_name: hume ai
+    provider: greenhouse
+    slug: humeai
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Speechmatics
+    canonical_name: speechmatics
+    provider: greenhouse
+    slug: speechmatics
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Helsing
+    canonical_name: helsing
+    provider: greenhouse
+    slug: helsing
+    region: europe
+    tier_hint: tier_a
+    priority: 2
+  - company: Celonis
+    canonical_name: celonis
+    provider: greenhouse
+    slug: celonis
+    region: europe
+    tier_hint: tier_a
+    priority: 2
+  - company: Contentful
+    canonical_name: contentful
+    provider: greenhouse
+    slug: contentful
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: HelloFresh
+    canonical_name: hellofresh
+    provider: greenhouse
+    slug: hellofresh
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: N26
+    canonical_name: n26
+    provider: greenhouse
+    slug: n26
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Trade Republic
+    canonical_name: trade republic
+    provider: greenhouse
+    slug: traderepublicbank
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: SumUp
+    canonical_name: sumup
+    provider: greenhouse
+    slug: sumup
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Scandit
+    canonical_name: scandit
+    provider: greenhouse
+    slug: scandit
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Isomorphic Labs
+    canonical_name: isomorphic labs
+    provider: greenhouse
+    slug: isomorphiclabs
+    region: europe
+    tier_hint: tier_s
+    priority: 2
+  - company: PhysicsX
+    canonical_name: physicsx
+    provider: greenhouse
+    slug: physicsx
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Stability AI
+    canonical_name: stability ai
+    provider: greenhouse
+    slug: stabilityai
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Amplemarket
+    canonical_name: amplemarket
+    provider: greenhouse
+    slug: amplemarket
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Cockroach Labs
+    canonical_name: cockroach labs
+    provider: greenhouse
+    slug: cockroachlabs
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Elastic
+    canonical_name: elastic
+    provider: greenhouse
+    slug: elastic
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Mixpanel
+    canonical_name: mixpanel
+    provider: greenhouse
+    slug: mixpanel
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Samsara
+    canonical_name: samsara
+    provider: greenhouse
+    slug: samsara
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Gusto
+    canonical_name: gusto
+    provider: greenhouse
+    slug: gusto
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Chime
+    canonical_name: chime
+    provider: greenhouse
+    slug: chime
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Duolingo
+    canonical_name: duolingo
+    provider: greenhouse
+    slug: duolingo
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Twitch
+    canonical_name: twitch
+    provider: greenhouse
+    slug: twitch
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Squarespace
+    canonical_name: squarespace
+    provider: greenhouse
+    slug: squarespace
+    region: global
+    tier_hint: tier_b
+    priority: 2
+
+  # --- Ashby (priority 2: verified extended registry) ---
+  - company: Vapi
+    canonical_name: vapi
+    provider: ashby
+    slug: vapi
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Bland AI
+    canonical_name: bland ai
+    provider: ashby
+    slug: bland
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Decagon
+    canonical_name: decagon
+    provider: ashby
+    slug: decagon
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: n8n
+    canonical_name: n8n
+    provider: ashby
+    slug: n8n
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Attio
+    canonical_name: attio
+    provider: ashby
+    slug: attio
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Aleph Alpha
+    canonical_name: aleph alpha
+    provider: ashby
+    slug: AlephAlpha
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: DeepL
+    canonical_name: deepl
+    provider: ashby
+    slug: DeepL
+    region: europe
+    tier_hint: tier_a
+    priority: 2
+  - company: Lakera
+    canonical_name: lakera
+    provider: ashby
+    slug: lakera.ai
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Cradle
+    canonical_name: cradle
+    provider: ashby
+    slug: cradlebio
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Photoroom
+    canonical_name: photoroom
+    provider: ashby
+    slug: photoroom
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Synthesia
+    canonical_name: synthesia
+    provider: ashby
+    slug: synthesia
+    region: europe
+    tier_hint: tier_a
+    priority: 2
+  - company: Faculty
+    canonical_name: faculty
+    provider: ashby
+    slug: faculty
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Causaly
+    canonical_name: causaly
+    provider: ashby
+    slug: causaly
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Lovable
+    canonical_name: lovable
+    provider: ashby
+    slug: lovable
+    region: europe
+    tier_hint: tier_a
+    priority: 2
+  - company: Legora
+    canonical_name: legora
+    provider: ashby
+    slug: legora
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Clay Labs
+    canonical_name: clay labs
+    provider: ashby
+    slug: claylabs
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: WorkOS
+    canonical_name: workos
+    provider: ashby
+    slug: workos
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Resend
+    canonical_name: resend
+    provider: ashby
+    slug: resend
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Clerk
+    canonical_name: clerk
+    provider: ashby
+    slug: clerk
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Inngest
+    canonical_name: inngest
+    provider: ashby
+    slug: inngest
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Harvey
+    canonical_name: harvey
+    provider: ashby
+    slug: harvey
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Modal
+    canonical_name: modal
+    provider: ashby
+    slug: modal
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: PostHog
+    canonical_name: posthog
+    provider: ashby
+    slug: posthog
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: LangChain
+    canonical_name: langchain
+    provider: ashby
+    slug: langchain
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Replit
+    canonical_name: replit
+    provider: ashby
+    slug: replit
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Mercor
+    canonical_name: mercor
+    provider: ashby
+    slug: mercor
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Benchling
+    canonical_name: benchling
+    provider: ashby
+    slug: benchling
+    region: global
+    tier_hint: tier_b
+    priority: 2
+  - company: Vanta
+    canonical_name: vanta
+    provider: ashby
+    slug: vanta
+    region: global
+    tier_hint: tier_b
+    priority: 2
+
+  # --- Lever (priority 2: verified extended registry) ---
+  - company: Qonto
+    canonical_name: qonto
+    provider: lever
+    slug: qonto
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Pigment
+    canonical_name: pigment
+    provider: lever
+    slug: pigment
+    region: europe
+    tier_hint: tier_b
+    priority: 2
+  - company: Wealthsimple
+    canonical_name: wealthsimple
+    provider: lever
+    slug: wealthsimple
+    region: global
+    tier_hint: tier_a
+    priority: 2
+  - company: Zoox
+    canonical_name: zoox
+    provider: lever
+    slug: zoox
+    region: global
+    tier_hint: tier_a
+    priority: 2

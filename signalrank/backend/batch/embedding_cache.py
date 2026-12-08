@@ -23,7 +23,19 @@ from domain.embeddings import (
 )
 
 _MAX_SLAB_ENTRIES = 32_768
+LOW_MEMORY_MAX_SLAB_ENTRIES = 4_096
 _INITIAL_SLAB_CAPACITY = 4_096
+
+
+def _effective_max_slab_entries(low_memory: bool | None = None) -> int:
+    if low_memory is None:
+        try:
+            from api.config import settings
+
+            low_memory = settings.is_low_memory_mode()
+        except Exception:
+            low_memory = False
+    return LOW_MEMORY_MAX_SLAB_ENTRIES if low_memory else _MAX_SLAB_ENTRIES
 
 
 class _VectorSlab:
@@ -137,6 +149,29 @@ class _VectorSlab:
         with self._lock:
             self._index.clear()
             self._size = 0
+            initial_cap = max(1, min(_INITIAL_SLAB_CAPACITY, self.max_entries))
+            self._buf = np.empty((initial_cap, self.dim), dtype=np.float32)
+
+    def set_max_entries(self, max_entries: int) -> None:
+        target = max(1, int(max_entries))
+        with self._lock:
+            self.max_entries = target
+            if self._size > target:
+                keep_from = self._size - target
+                kept_buf = np.empty((target, self.dim), dtype=np.float32)
+                kept_buf[:] = self._buf[keep_from : self._size]
+                self._buf = kept_buf
+                self._index = {
+                    key: idx - keep_from
+                    for key, idx in self._index.items()
+                    if idx >= keep_from
+                }
+                self._size = target
+            elif self._buf.shape[0] > target:
+                shrunk = np.empty((target, self.dim), dtype=np.float32)
+                if self._size > 0:
+                    shrunk[: self._size] = self._buf[: self._size]
+                self._buf = shrunk
 
 
 _SLABS_LOCK = threading.Lock()
@@ -144,9 +179,12 @@ _SLABS_BY_ENGINE: WeakKeyDictionary[Any, dict[int, _VectorSlab]] = WeakKeyDictio
 _FALLBACK_SLABS: dict[int, dict[int, _VectorSlab]] = {}
 
 
-def _slab_for_session(db: AsyncSession, dim: int) -> _VectorSlab:
+def _slab_for_session(
+    db: AsyncSession, dim: int, *, low_memory: bool | None = None
+) -> _VectorSlab:
     bind = db.get_bind()
     scope = getattr(bind, "engine", bind)
+    target_max = _effective_max_slab_entries(low_memory)
     with _SLABS_LOCK:
         try:
             by_dim = _SLABS_BY_ENGINE.get(scope)
@@ -158,8 +196,10 @@ def _slab_for_session(db: AsyncSession, dim: int) -> _VectorSlab:
             by_dim = _FALLBACK_SLABS.setdefault(scope_id, {})
         slab = by_dim.get(dim)
         if slab is None:
-            slab = _VectorSlab(dim)
+            slab = _VectorSlab(dim, max_entries=target_max)
             by_dim[dim] = slab
+        elif slab.max_entries != target_max:
+            slab.set_max_entries(target_max)
         return slab
 
 
@@ -193,10 +233,12 @@ class PgEmbeddingCache:
         model_name: str | None = None,
         dim: int = DEFAULT_EMBEDDING_DIM,
         normalize: bool = True,
+        low_memory: bool | None = None,
     ):
         self.db = db
         self.dim = int(dim)
         self.normalize = bool(normalize)
+        self.low_memory = low_memory
         if cfg_fp is not None:
             self.cfg_fp = cfg_fp
         else:
@@ -210,11 +252,13 @@ class PgEmbeddingCache:
         emb_cfg = cfg.get("embeddings", {})
         dim = int(emb_cfg.get("embedding_dim", DEFAULT_EMBEDDING_DIM))
         normalize = bool(emb_cfg.get("text", {}).get("normalize_embeddings", True))
+        low_mem = emb_cfg.get("low_memory") if isinstance(emb_cfg, dict) else None
         return cls(
             db,
             cfg_fp=embedding_model_cache_key(cfg),
             dim=dim,
             normalize=normalize,
+            low_memory=bool(low_mem) if low_mem is not None else None,
         )
 
     def _is_sqlite(self) -> bool:
@@ -250,7 +294,7 @@ class PgEmbeddingCache:
         if not text_fps:
             return {}
         fingerprints = list(dict.fromkeys(text_fps))
-        slab = _slab_for_session(self.db, self.dim)
+        slab = _slab_for_session(self.db, self.dim, low_memory=self.low_memory)
         mem_hits, db_lookup = slab.get_dict(self.cfg_fp, fingerprints)
 
         vectors: dict[str, list[float]] = {
@@ -283,7 +327,7 @@ class PgEmbeddingCache:
             return np.zeros((0, self.dim), dtype=np.float32), []
 
         matrix = np.zeros((n, self.dim), dtype=np.float32)
-        slab = _slab_for_session(self.db, self.dim)
+        slab = _slab_for_session(self.db, self.dim, low_memory=self.low_memory)
         mem_misses = slab.get_into(self.cfg_fp, text_fps, matrix)
         if not mem_misses:
             return matrix, []
@@ -358,7 +402,7 @@ class PgEmbeddingCache:
         await self.db.flush()
 
         if inserted_fps:
-            slab = _slab_for_session(self.db, self.dim)
+            slab = _slab_for_session(self.db, self.dim, low_memory=self.low_memory)
             slab_fps: list[str] = []
             slab_vecs: list[np.ndarray] = []
             for fp, vec in zip(deduped_fps, deduped_vecs):

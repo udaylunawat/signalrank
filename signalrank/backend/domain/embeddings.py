@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import importlib.util
 import logging
@@ -21,6 +22,21 @@ _ENGINE_LOCK = threading.Lock()
 DEFAULT_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_EMBEDDING_DIM = 384
 DEFAULT_MAX_CHARS = 1800
+LOW_MEMORY_BATCH_SIZE = 32
+LOW_MEMORY_TORCH_THREADS = 2
+
+
+def _is_low_memory_for_embeddings(cfg: dict[str, Any] | None = None) -> bool:
+    emb_cfg = (cfg or {}).get("embeddings", {}) if isinstance(cfg, dict) else {}
+    if isinstance(emb_cfg, dict) and "low_memory" in emb_cfg and emb_cfg["low_memory"] is not None:
+        return bool(emb_cfg["low_memory"])
+    user_mode = (cfg or {}).get("low_memory_mode") if isinstance(cfg, dict) else None
+    try:
+        from api.config import settings
+
+        return settings.is_low_memory_mode(user_mode)
+    except Exception:
+        return False
 
 
 def _embedding_model_source(configured: str) -> str:
@@ -78,20 +94,27 @@ def _detect_torch_device() -> str:
     return "cpu"
 
 
-def _resolve_backend_and_device(configured_device: str) -> tuple[str, str]:
+def _resolve_backend_and_device(
+    configured_device: str, *, low_memory: bool = False
+) -> tuple[str, str]:
     """Select the fastest available embedding backend and device."""
-    requested = (
-        os.getenv("SIGNALRANK_EMBEDDING_DEVICE", "").strip().lower()
-        or (configured_device or "auto").strip().lower()
-    )
+    env_requested = os.getenv("SIGNALRANK_EMBEDDING_DEVICE", "").strip().lower()
+    requested = env_requested or (configured_device or "auto").strip().lower()
+    if low_memory and not env_requested:
+        # In Low Memory Mode, prefer lightweight CPU execution to avoid MPS/GPU
+        # unified-memory allocator pool retention on <=8GB laptops.
+        if _module_available("fastembed") and requested in {"auto", "fastembed"}:
+            return "fastembed", "onnx"
+        if requested in {"auto", "mps", "cuda", "cpu"}:
+            return "torch", "cpu"
     if requested == "fastembed":
         if _module_available("fastembed"):
             return "fastembed", "onnx"
-        return "torch", _detect_torch_device()
+        return "torch", "cpu" if low_memory else _detect_torch_device()
     if requested == "onnx":
         if _module_available("onnxruntime") and _module_available("optimum"):
             return "onnx", "cpu"
-        return "torch", _detect_torch_device()
+        return "torch", "cpu" if low_memory else _detect_torch_device()
     if requested in {"cpu", "mps", "cuda"}:
         return "torch", requested
 
@@ -148,6 +171,36 @@ def reset_embedding_engine() -> None:
         _ENGINE = None
 
 
+def unload_embedding_engine() -> None:
+    """Release the singleton embedding engine and reclaim accelerator/Python memory."""
+    global _ENGINE
+    with _ENGINE_LOCK:
+        engine = _ENGINE
+        _ENGINE = None
+        if engine is not None:
+            try:
+                engine.model = None
+                engine._fastembed_model = None
+                engine._initialized = False
+            except Exception:
+                pass
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            mps_mod = getattr(torch_mod, "mps", None)
+            backends_mps = getattr(getattr(torch_mod, "backends", None), "mps", None)
+            if (
+                mps_mod is not None
+                and backends_mps is not None
+                and backends_mps.is_available()
+                and hasattr(mps_mod, "empty_cache")
+            ):
+                mps_mod.empty_cache()
+        except Exception:
+            pass
+
+
 class EmbeddingEngine:
     def __new__(cls, cfg):
         global _ENGINE
@@ -166,27 +219,46 @@ class EmbeddingEngine:
                 return
 
             emb_cfg = cfg["embeddings"]
+            low_memory = _is_low_memory_for_embeddings(cfg)
+            self.low_memory = low_memory
             self.model_name = emb_cfg["model_name"]
             self.embedding_dim = int(emb_cfg.get("embedding_dim", DEFAULT_EMBEDDING_DIM))
             self.normalize = bool(emb_cfg["text"].get("normalize_embeddings", True))
-            self.batch_size = max(1, int(emb_cfg.get("batch_size", 128)))
+            configured_batch_size = max(1, int(emb_cfg.get("batch_size", 128)))
+            self.batch_size = (
+                min(configured_batch_size, LOW_MEMORY_BATCH_SIZE)
+                if low_memory
+                else configured_batch_size
+            )
             model_source = _embedding_model_source(self.model_name)
             configured_device = str(emb_cfg.get("device", "auto"))
 
-            backend, device = _resolve_backend_and_device(configured_device)
+            backend, device = _resolve_backend_and_device(
+                configured_device, low_memory=low_memory
+            )
             self.backend = backend
             self.device = device
             self._use_fp16 = backend == "torch" and device == "mps"
             self._fastembed_model = None
             self.model = None
 
+            if low_memory and self.backend == "torch":
+                try:
+                    import torch
+
+                    torch.set_num_threads(LOW_MEMORY_TORCH_THREADS)
+                except Exception:
+                    pass
+
             logger.info(
-                "[EMBED] Loading model=%s backend=%s device=%s fp16=%s normalize=%s",
+                "[EMBED] Loading model=%s backend=%s device=%s fp16=%s normalize=%s low_memory=%s batch_size=%d",
                 self.model_name,
                 self.backend,
                 self.device,
                 self._use_fp16,
                 self.normalize,
+                self.low_memory,
+                self.batch_size,
             )
 
             if self.backend == "fastembed":

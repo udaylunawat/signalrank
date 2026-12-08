@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import math
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping
@@ -17,6 +18,38 @@ MAX_BATCH_SIZE = 20
 DEFAULT_MAX_CONCURRENCY = 3
 MAX_CONTEXT_LENGTH = 500
 MAX_RATIONALE_LENGTH = 240
+_BOUNDARY_DRIFT_TOLERANCE = 5
+
+_TIER_SCORE_RANGES: dict[str, tuple[int, int]] = {
+    "S": (85, 100),
+    "A": (70, 84),
+    "B": (50, 69),
+    "C": (0, 49),
+}
+_BENIGN_EXTRA_ITEM_KEYS = frozenset(
+    {
+        "display_name",
+        "company",
+        "company_name",
+        "name",
+        "rubric_version",
+        "prompt_version",
+        "notes",
+    }
+)
+_BENIGN_TOP_LEVEL_KEYS = frozenset(
+    {
+        "assessments",
+        "_model",
+        "_metadata",
+        "rubric_version",
+        "prompt_version",
+        "version",
+        "notes",
+        "summary",
+        "model",
+    }
+)
 
 ReputationTier = Literal["S", "A", "B", "C", "unknown"]
 AssessmentStatus = Literal[
@@ -99,9 +132,11 @@ Use only this role-agnostic rubric:
 - public track record and durable standing: 0-20
 - learning and career-development reputation: 0-10
 
-Do not assess candidate fit, job fit, compensation, or hiring likelihood. Do not favor
-a company merely because it is large or well known. Use `unknown` when the supplied
-identity and neutral company context are insufficient for a defensible assessment.
+Do not assess candidate fit, job fit, compensation, or hiring likelihood.
+Well-established product-led, engineering-led, and market-leading employers with strong
+public track records and durable market standing merit S (85-100) or A (70-84) scores.
+Use `unknown` only when the supplied identity and neutral company context are
+insufficient for a defensible assessment.
 
 Known-score tiers are fixed: S=85-100, A=70-84, B=50-69, C=0-49. For `unknown`,
 score must be null. Return one item for every canonical name, in the given order.
@@ -229,11 +264,47 @@ def _unknown_result(
     )
 
 
+def _normalize_raw_tier(raw_tier: Any) -> str | None:
+    if not isinstance(raw_tier, str):
+        return None
+    cleaned = raw_tier.strip()
+    if not cleaned:
+        return None
+    lower = cleaned.casefold()
+    if lower == "unknown":
+        return "unknown"
+    stripped = lower.removeprefix("tier_").upper()
+    if stripped in {"S", "A", "B", "C"}:
+        return stripped
+    return None
+
+
+def _tier_boundary_drift(score: int, claimed_tier: str) -> int:
+    bounds = _TIER_SCORE_RANGES.get(claimed_tier)
+    if bounds is None:
+        return 999
+    lo, hi = bounds
+    if score < lo:
+        return lo - score
+    if score > hi:
+        return score - hi
+    return 0
+
+
+def _clamp_rationale(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if len(cleaned) <= MAX_RATIONALE_LENGTH:
+        return cleaned
+    return cleaned[: MAX_RATIONALE_LENGTH - 1].rstrip() + "…"
+
+
 def _validate_item(
     raw: Any,
     candidate: CompanyCandidate,
     canonical_name: str,
     model_id: str | None,
+    *,
+    aliases: Mapping[str, str] | None = None,
 ) -> CompanyReputation | None:
     required = {
         "canonical_name",
@@ -242,25 +313,36 @@ def _validate_item(
         "confidence",
         "rationale",
     }
-    if not isinstance(raw, dict) or set(raw) != required:
+    if not isinstance(raw, dict):
         return None
-    if raw["canonical_name"] != canonical_name:
+    keys = set(raw)
+    if not required.issubset(keys):
+        return None
+    if keys - required - _BENIGN_EXTRA_ITEM_KEYS:
         return None
 
-    tier = raw["tier"]
+    raw_name = raw["canonical_name"]
+    if not isinstance(raw_name, str):
+        return None
+    if raw_name != canonical_name and (
+        canonicalize_company_name(raw_name, aliases) != canonical_name
+    ):
+        return None
+
+    tier = _normalize_raw_tier(raw["tier"])
     score = raw["score"]
     confidence = raw["confidence"]
     rationale = raw["rationale"]
-    if tier not in {"S", "A", "B", "C", "unknown"}:
+    if tier is None:
         return None
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
         return None
-    if not 0 <= confidence <= 1:
+    if not math.isfinite(confidence) or not 0 <= confidence <= 1:
         return None
     if not isinstance(rationale, str):
         return None
-    rationale = rationale.strip()
-    if not rationale or len(rationale) > MAX_RATIONALE_LENGTH:
+    rationale = _clamp_rationale(rationale)
+    if not rationale:
         return None
 
     if tier == "unknown":
@@ -268,10 +350,20 @@ def _validate_item(
             return None
         status: AssessmentStatus = "unknown"
     else:
-        if isinstance(score, bool) or not isinstance(score, int):
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
             return None
-        if not 0 <= score <= 100 or tier != _expected_tier(score):
+        if isinstance(score, float):
+            if not math.isfinite(score):
+                return None
+            score = int(round(score))
+        if not 0 <= score <= 100:
             return None
+        expected_tier = _expected_tier(score)
+        if tier != expected_tier:
+            if _tier_boundary_drift(score, tier) <= _BOUNDARY_DRIFT_TOLERANCE:
+                tier = expected_tier
+            else:
+                return None
         status = "assessed"
 
     return CompanyReputation(
@@ -305,14 +397,11 @@ def _extract_payload(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
     payload: Any = raw.get("data", raw)
     if not isinstance(payload, dict):
         return None, model_id
-    allowed = {"assessments"}
-    if payload is raw:
-        allowed.update({"_model", "_metadata"})
-    if set(payload) - allowed or set(payload) & {"_error", "_details"}:
+    if set(payload) & {"_error", "_details"}:
         return None, model_id
-    if set(payload) & {"_model", "_metadata"} and "assessments" not in payload:
+    if "assessments" not in payload:
         return None, model_id
-    if set(payload) - {"assessments", "_model", "_metadata"}:
+    if set(payload) - _BENIGN_TOP_LEVEL_KEYS:
         return None, model_id
     return payload, model_id
 
@@ -446,7 +535,13 @@ class CompanyReputationAssessor:
         raw_by_name: dict[str, list[Any]] = {}
         for item in payload["assessments"]:
             if isinstance(item, dict) and isinstance(item.get("canonical_name"), str):
-                raw_by_name.setdefault(item["canonical_name"], []).append(item)
+                raw_name = item["canonical_name"]
+                matched_key = (
+                    raw_name
+                    if raw_name in expected
+                    else canonicalize_company_name(raw_name, self.aliases)
+                )
+                raw_by_name.setdefault(matched_key, []).append(item)
 
         results: dict[str, CompanyReputation] = {}
         for canonical_name, candidate in expected.items():
@@ -464,7 +559,11 @@ class CompanyReputationAssessor:
                 validated = None
             else:
                 validated = _validate_item(
-                    matches[0], candidate, canonical_name, model_id
+                    matches[0],
+                    candidate,
+                    canonical_name,
+                    model_id,
+                    aliases=self.aliases,
                 )
             results[canonical_name] = validated or _unknown_result(
                 candidate,

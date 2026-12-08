@@ -41,23 +41,59 @@ async def _prewarm_embeddings() -> None:
         logger.warning("Embedding engine pre-warm skipped", exc_info=True)
 
 
+async def _load_startup_low_memory_user_mode() -> str | None:
+    if not is_desktop_mode():
+        return None
+    try:
+        from sqlalchemy import select
+
+        from api.models import Profile, User
+        from api.routes.desktop import DESKTOP_USER_EMAIL
+        from api.routes.profile import extract_low_memory_mode
+
+        async with AsyncSessionLocal() as session:
+            row = (
+                await session.execute(
+                    select(Profile.config_overrides)
+                    .join(User, Profile.user_id == User.id)
+                    .where(User.email == DESKTOP_USER_EMAIL)
+                    .limit(1)
+                )
+            ).first()
+            if row is not None:
+                return extract_low_memory_mode(row[0])
+    except Exception:
+        logger.debug(
+            "Could not inspect desktop low_memory_mode during startup", exc_info=True
+        )
+    return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await initialize_database()
-    prewarm_task = asyncio.create_task(
-        _prewarm_embeddings(), name="signalrank-embedding-prewarm"
-    )
+    desktop_user_low_memory_mode = await _load_startup_low_memory_user_mode()
+    low_memory_active = settings.is_low_memory_mode(desktop_user_low_memory_mode)
+    if low_memory_active:
+        prewarm_task = None
+        logger.info("Low Memory Mode active — skipping startup embedding pre-warm")
+    else:
+        prewarm_task = asyncio.create_task(
+            _prewarm_embeddings(), name="signalrank-embedding-prewarm"
+        )
     worker_task = asyncio.create_task(
         worker_loop(AsyncSessionLocal), name="signalrank-durable-worker"
     )
     app.state.prewarm_task = prewarm_task
     app.state.worker_task = worker_task
+    app.state.low_memory_mode = low_memory_active
     try:
         yield
     finally:
-        prewarm_task.cancel()
+        if prewarm_task is not None:
+            prewarm_task.cancel()
         worker_task.cancel()
-        for task in (prewarm_task, worker_task):
+        for task in (t for t in (prewarm_task, worker_task) if t is not None):
             try:
                 await task
             except asyncio.CancelledError:

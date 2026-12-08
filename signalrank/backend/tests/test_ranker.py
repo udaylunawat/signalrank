@@ -795,7 +795,7 @@ async def test_score_jobs_5k_parity_performance_and_non_blocking_sqlite():
             stop.set()
             await hb_task
 
-            assert len(pruned) == 200
+            assert len(pruned) == 1000
             for required_col in ("id", "job_url", "company", "site", "final_score", "explanation", "match_lane"):
                 assert required_col in pruned.columns
             assert all(isinstance(exp, dict) for exp in pruned["explanation"])

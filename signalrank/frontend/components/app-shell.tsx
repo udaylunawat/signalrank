@@ -52,7 +52,7 @@ function getServerThemeSnapshot(): ThemePreference {
 
 const navigation = [
   { href: "/dashboard", label: "Overview", icon: LayoutDashboard },
-  { href: "/jobs", label: "Matches", icon: Radar },
+  { href: "/jobs", label: "Jobs", icon: Radar },
   { href: "/tracker", label: "Tracker", icon: BriefcaseBusiness },
   { href: "/settings", label: "Settings", icon: Settings },
 ];

@@ -351,13 +351,21 @@ async def test_refresh_job_catalog_query_cache_chunked_upserts_and_preembed(monk
 
     import batch.embedding_cache as emb_cache
 
+    async def fake_ats_sources(**kwargs):
+        return [], []
+
     monkeypatch.setattr(ingest, "_fetch_free_sources", fake_free_sources)
+    monkeypatch.setattr(ingest, "_fetch_ats_sources", fake_ats_sources)
     monkeypatch.setattr(ingest, "scrape_jobspy_jobs", fake_jobspy)
     monkeypatch.setattr(emb_cache, "preembed_jobs", fake_preembed)
 
     async with factory() as db:
         first = await ingest.refresh_job_catalog(
-            db, roles=["AI Engineer"], location="India", pre_embed=True
+            db,
+            roles=["AI Engineer"],
+            location="India",
+            pre_embed=True,
+            include_ats=False,
         )
         assert first.jobs_persisted == 250
         assert first.net_new_jobs == 250
@@ -370,7 +378,11 @@ async def test_refresh_job_catalog_query_cache_chunked_upserts_and_preembed(monk
 
         # Second call within TTL hits source_query_cache completely
         second = await ingest.refresh_job_catalog(
-            db, roles=["AI Engineer"], location="India", pre_embed=True
+            db,
+            roles=["AI Engineer"],
+            location="India",
+            pre_embed=True,
+            include_ats=False,
         )
         assert second.all_cached is True
         assert second.net_new_jobs == 0
@@ -385,6 +397,7 @@ async def test_refresh_job_catalog_query_cache_chunked_upserts_and_preembed(monk
             location="India",
             force_refresh=True,
             pre_embed=True,
+            include_ats=False,
         )
         assert third.all_cached is False
         assert third.jobs_persisted == 250

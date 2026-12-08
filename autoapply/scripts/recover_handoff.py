@@ -4,10 +4,12 @@ Symlink records are preserved as target-text files, never followed; inspect
 before restoring any link needed by a selected reference component.
 """
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -17,11 +19,26 @@ EXPECTED = "a045805cc5711428c26d959f2c9cf40cd551d941612ba126d650b7891bdfec35"
 ROOT = Path(__file__).resolve().parents[1]
 PROTOTYPE = Path("sources/original-workflow/can-x20")
 DB = Path("outputs/job_dashboard/applications.sqlite")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def normalize_archive_path(name):
+    """Normalize archive paths to POSIX forward slashes."""
+    if not isinstance(name, str):
+        raise ValueError(f"Unsafe archive path: {name!r}")
+    return name.replace("\\", "/")
 
 
 def safe_path(name):
-    p = PurePosixPath(name)
-    if not name or p.is_absolute() or ".." in p.parts or "\\" in name or p.as_posix() != name:
+    normalized = normalize_archive_path(name)
+    p = PurePosixPath(normalized)
+    if (
+        not normalized
+        or _WINDOWS_DRIVE_RE.match(normalized)
+        or p.is_absolute()
+        or ".." in p.parts
+        or p.as_posix() != normalized
+    ):
         raise ValueError(f"Unsafe archive path: {name!r}")
     return p
 
@@ -42,31 +59,43 @@ def recover(archive, private, expected=EXPECTED):
         snapshot = stage / "handoff"
         snapshot.mkdir()
         with zipfile.ZipFile(archive) as z:
-            manifest = json.loads(z.read("MANIFEST.json"))
+            raw_members = z.namelist()
+            member_by_posix = {}
+            for raw in raw_members:
+                norm_member = normalize_archive_path(raw)
+                if norm_member in member_by_posix:
+                    raise ValueError("Duplicate archive paths")
+                member_by_posix[norm_member] = raw
+            if "MANIFEST.json" not in member_by_posix:
+                raise ValueError("Unexpected or missing archive members")
+            manifest_raw_name = member_by_posix["MANIFEST.json"]
+            manifest = json.loads(z.read(manifest_raw_name))
             entries = manifest["entries"]
-            names = [i["path"] for i in entries]
-            if len(set(names)) != len(names) or len(set(z.namelist())) != len(z.namelist()):
+            names = [normalize_archive_path(i["path"]) for i in entries]
+            if len(set(names)) != len(names) or len(member_by_posix) != len(raw_members):
                 raise ValueError("Duplicate archive paths")
-            if set(z.namelist()) != set(names) | {"MANIFEST.json"}:
+            if set(member_by_posix.keys()) != set(names) | {"MANIFEST.json"}:
                 raise ValueError("Unexpected or missing archive members")
             for entry in entries:
-                name = entry["path"]
+                name = normalize_archive_path(entry["path"])
                 path = safe_path(name)
                 if entry["kind"] not in ("file", "symlink"):
                     raise ValueError("Unsupported archive entry kind")
-                data = z.read(name)
+                data = z.read(member_by_posix[name])
                 if len(data) != entry["bytes"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
                     raise ValueError(f"Manifest mismatch: {name}")
                 dest = snapshot.joinpath(*path.parts)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
-            (snapshot / "MANIFEST.json").write_bytes(z.read("MANIFEST.json"))
+            (snapshot / "MANIFEST.json").write_bytes(z.read(manifest_raw_name))
         copy = stage / "prototype"
         shutil.copytree(snapshot / PROTOTYPE, copy)
-        with sqlite3.connect((copy / DB).resolve().as_uri() + "?mode=ro", uri=True) as source:
+        with closing(
+            sqlite3.connect((copy / DB).resolve().as_uri() + "?mode=ro", uri=True)
+        ) as source:
             if source.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                 raise ValueError("Historical database integrity check failed")
-            with sqlite3.connect(stage / "historical.sqlite") as out:
+            with closing(sqlite3.connect(stage / "historical.sqlite")) as out:
                 source.backup(out)
         for item in (snapshot, copy, stage / "historical.sqlite"):
             item.rename(private / item.name)

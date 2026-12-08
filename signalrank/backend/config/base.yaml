@@ -14,8 +14,13 @@ ranking:
   broader_match_semantic_score: 0.18
   broader_match_score_cap: 64
   max_job_age_days: 30
+  max_results: 1000
   description_max_chars: 12000
-  company_semantic_floor: 0.65
+  stage1_semantic_floor: 0.35
+  company_semantic_floor: 0.45
+  prestige_gate_semantic: 0.45
+  prestige_boost_alpha: 12.0
+  tier_d_penalty: 15.0
   hidden_gem_semantic_threshold: 0.70
   hidden_gem_company_bonus: 60
   contract_penalty: 0.9
@@ -27,11 +32,11 @@ ranking:
     ambiguous_confidence_threshold: 0.85
     ambiguous_score_multiplier: 0.90
   scoring_weights:
-    skills_match: 0.40
-    company_fit: 0.20
-    seniority: 0.15
-    location: 0.15
-    recency: 0.10
+    company_fit: 0.45
+    skills_match: 0.25
+    location: 0.12
+    seniority: 0.10
+    recency: 0.08
   seniority_penalty:
     junior_multiplier: 0.4
     low_yoe_multiplier: 0.5
@@ -48,11 +53,392 @@ ranking:
 
 company_scoring:
   aliases:
+    adobe systems: adobe
+    airbnb inc: airbnb
+    alphabet: google
+    alphabet inc: google
+    amazon web services: amazon
     amazon.com: amazon
-    jpmorganchase: jpmorgan chase
+    amazon.com services llc: amazon
+    anysphere: cursor
+    apple inc: apple
+    aws: amazon
+    bytedance ltd: bytedance
+    cognizant technology solutions: cognizant
+    databricks inc: databricks
+    ernst & young: ey
+    ernst and young: ey
+    eternal: zomato
+    facebook: meta
+    facebook inc: meta
+    flipkart internet: flipkart
+    fractal analytics: fractal
+    ge healthcare: ge healthcare
     google india: google
+    google llc: google
+    hcl technologies: hcl
+    hcltech: hcl
+    infosys limited: infosys
+    jp morgan: jpmorgan chase
+    jpmorgan: jpmorgan chase
+    jpmorganchase: jpmorgan chase
+    l&t technology services ltd: l&t technology services
+    l&t technology services ltd.: l&t technology services
+    ltts: l&t technology services
     meta platforms: meta
+    meta platforms inc: meta
+    microsoft corporation: microsoft
     microsoft india: microsoft
+    netflix inc: netflix
+    razorpay software: razorpay
+    rubrik job board: rubrik
+    salesforce.com: salesforce
+    snowflake inc: snowflake
+    square: block
+    stripe inc: stripe
+    swiggy bundl: swiggy
+    tata consultancy services: tcs
+    tech mahindra limited: tech mahindra
+    temporal technologies: temporal
+    tiktok: bytedance
+    uber technologies: uber
+    ust global: ust
+    wipro limited: wipro
+
+  # Role-agnostic curated employer reputation baseline (manual overrides take
+  # precedence; curated baseline takes precedence over non-manual AI assessments;
+  # AI assessments with confidence >= 0.7 cover long-tail employers not listed here).
+  tier_s:
+    - adobe
+    - airbnb
+    - amazon
+    - anthropic
+    - apple
+    - atlassian
+    - bytedance
+    - cloudflare
+    - databricks
+    - deepmind
+    - figma
+    - google
+    - linkedin
+    - meta
+    - microsoft
+    - netflix
+    - nvidia
+    - openai
+    - palantir
+    - salesforce
+    - shopify
+    - snowflake
+    - spacex
+    - spotify
+    - stripe
+    - uber
+
+  tier_a:
+    - amd
+    - block
+    - bloomberg
+    - browserstack
+    - canva
+    - cisco
+    - coinbase
+    - confluent
+    - cred
+    - crowdstrike
+    - cursor
+    - datadog
+    - discord
+    - doordash
+    - elastic
+    - flipkart
+    - freshworks
+    - github
+    - gitlab
+    - groww
+    - hashicorp
+    - hubspot
+    - instacart
+    - intel
+    - linear
+    - lyft
+    - meesho
+    - mongodb
+    - notion
+    - okta
+    - oracle
+    - paypal
+    - perplexity
+    - phonepe
+    - pinterest
+    - plaid
+    - postman
+    - qualcomm
+    - ramp
+    - razorpay
+    - reddit
+    - revolut
+    - robinhood
+    - sap
+    - scale ai
+    - swiggy
+    - twilio
+    - vercel
+    - wise
+    - wiz
+    - xai
+    - zepto
+    - zerodha
+    - zoho
+    - zomato
+
+  tier_b:
+    - adyen
+    - agoda
+    - airtable
+    - american express
+    - amplemarket
+    - anaplan
+    - arm
+    - asml
+    - astrazeneca
+    - attio
+    - autodesk
+    - automation anywhere
+    - barclays
+    - benchling
+    - black forest labs
+    - blackrock
+    - bland ai
+    - booking.com
+    - box
+    - brex
+    - cadence design systems
+    - canonical
+    - capital one
+    - cardekho
+    - carta
+    - celonis
+    - chargebee
+    - charles schwab
+    - chime
+    - cockroach labs
+    - coda
+    - cohere
+    - contentful
+    - decagon
+    - deel
+    - deepgram
+    - deepl
+    - delivery hero
+    - dell technologies
+    - deutsche bank
+    - docusign
+    - dream11
+    - dropbox
+    - druva
+    - duolingo
+    - dynatrace
+    - ebay
+    - elevenlabs
+    - epic games
+    - equinix
+    - expedia group
+    - fis global
+    - ge healthcare
+    - genesys
+    - getyourguide
+    - gojek
+    - goldman sachs
+    - grab
+    - grafana labs
+    - grammarly
+    - guidewire
+    - gusto
+    - harvey
+    - hasura
+    - hellofresh
+    - helsing
+    - hightouch
+    - hugging face
+    - hume ai
+    - inmobi
+    - intercom
+    - intuit
+    - isomorphic labs
+    - jetbrains
+    - jpmorgan chase
+    - kla
+    - klarna
+    - langchain
+    - lenskart
+    - lindy
+    - london stock exchange
+    - loom
+    - lovable
+    - lseg
+    - makemytrip
+    - marvell technology
+    - mastercard
+    - mercor
+    - mercury
+    - micron technology
+    - miro
+    - mistral ai
+    - mixpanel
+    - modal
+    - monzo
+    - moody's
+    - morgan stanley
+    - msci
+    - n26
+    - n8n
+    - natwest
+    - netapp
+    - netskope
+    - novartis
+    - nykaa
+    - ola
+    - optum
+    - palo alto networks
+    - parloa
+    - paytm
+    - personio
+    - physicsx
+    - pigment
+    - planetscale
+    - policybazaar
+    - polyai
+    - posthog
+    - pubmatic
+    - red hat
+    - replit
+    - retool
+    - rippling
+    - roblox
+    - rubrik
+    - runway
+    - s&p global
+    - samsara
+    - samsung research
+    - scandit
+    - sea
+    - servicenow
+    - siemens
+    - sierra
+    - snap
+    - speechmatics
+    - sprinklr
+    - squarespace
+    - stability ai
+    - standard chartered
+    - state street
+    - sumup
+    - supabase
+    - synopsys
+    - temporal
+    - thoughtworks
+    - trade republic
+    - twitch
+    - uber freight
+    - ubs
+    - ukg
+    - unitedhealth
+    - unity
+    - vanta
+    - vapi
+    - visa
+    - vmware
+    - walmart
+    - warner bros
+    - wayve
+    - webflow
+    - wolters kluwer
+    - workday
+    - workos
+    - zalando
+    - zapier
+    - zoom
+    - zoox
+    - zscaler
+
+  tier_c:
+    - birlasoft
+    - bmc software
+    - boeing
+    - bosch
+    - bridgeai
+    - caterpillar
+    - citi
+    - eaton
+    - expleo
+    - ge aerospace
+    - ge vernova
+    - general electric
+    - general motors
+    - global payments
+    - hewlett packard
+    - honeywell
+    - hp
+    - hpe
+    - hsbc
+    - john deere
+    - kyndryl
+    - lenovo
+    - ltimindtree
+    - luxoft
+    - mahindra
+    - nokia
+    - ntt data
+    - nxp
+    - persistent systems
+    - philips
+    - sabre
+    - teradata
+    - verizon
+    - webengage
+    - wells fargo
+
+  tier_d:
+    - accenture
+    - adecco
+    - atos
+    - capgemini
+    - cgi
+    - cognizant
+    - concentrix
+    - deloitte
+    - dxc technology
+    - epam
+    - epam systems
+    - exl service
+    - ey
+    - fractal
+    - genpact
+    - hcl
+    - hexaware
+    - ibm
+    - infosys
+    - kaseya
+    - kelly services
+    - kpmg
+    - l&t technology services
+    - manpowergroup
+    - mindtree
+    - mphasis
+    - nagarro
+    - pwc
+    - quest global
+    - randstad
+    - robert half
+    - sutherland
+    - tcs
+    - tech mahindra
+    - teleperformance
+    - ust
+    - wipro
+    - yash technologies
 
 skills:
   equivalence_groups: {}

@@ -5,7 +5,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -51,13 +51,19 @@ def receipts():
 
 
 class LedgerTests(unittest.TestCase):
+    @contextmanager
+    def _open_db(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            with db:
+                yield db
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.db = Path(self.tmp.name) / "legacy.sqlite"
         self.url = "http://127.0.0.1:9999/job/1"
         self.pdf = b"synthetic artifact bytes; not a reviewed PDF"
-        with sqlite3.connect(self.db) as db:
+        with self._open_db() as db:
             db.execute(
                 "CREATE TABLE jobs(id TEXT PRIMARY KEY,description TEXT,url TEXT,status TEXT)"
             )
@@ -81,7 +87,7 @@ class LedgerTests(unittest.TestCase):
 
     def test_migration_idempotent_and_legacy_unchanged(self):
         self.ledger.migrate()
-        with sqlite3.connect(self.db) as db:
+        with self._open_db() as db:
             self.assertEqual(
                 db.execute("SELECT * FROM jobs").fetchall(),
                 [("j1", "fixture JD", self.url, "Ready")],
@@ -136,7 +142,7 @@ class LedgerTests(unittest.TestCase):
 
     def test_external_destination_rejected(self):
         external = replace(self.package, destination="https://example.invalid/apply")
-        with sqlite3.connect(self.db) as db:
+        with self._open_db() as db:
             db.execute("UPDATE jobs SET url=?", (external.destination,))
         attempt = self.ledger.claim(external, "a")
         with self.assertRaises(Conflict):
@@ -151,7 +157,7 @@ class LedgerTests(unittest.TestCase):
 
     def receipt_intent(self, server, origin):
         self.package = replace(self.package, destination=origin + "/job/1")
-        with sqlite3.connect(self.db) as db:
+        with self._open_db() as db:
             db.execute("UPDATE jobs SET url=?", (self.package.destination,))
         attempt = self.ledger.claim(self.package, "owner")
         self.ledger.persist_fixture_intent(
@@ -184,7 +190,7 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(
                 h(result["evidence_json"].encode()), result["evidence_sha256"]
             )
-            with sqlite3.connect(self.db) as db:
+            with self._open_db() as db:
                 self.assertEqual(
                     db.execute("SELECT state FROM aa_attempts").fetchone()[0],
                     "verified",
@@ -217,7 +223,7 @@ class LedgerTests(unittest.TestCase):
                     self.ledger.verify_fixture_receipt(
                         attempt, "owner", self.package, origin + "/receipt"
                     )
-            with sqlite3.connect(self.db) as db:
+            with self._open_db() as db:
                 self.assertEqual(
                     db.execute("SELECT state FROM aa_attempts").fetchone()[0],
                     "unconfirmed",
@@ -267,7 +273,7 @@ class LedgerTests(unittest.TestCase):
                     )
                 )
             self.assertEqual(results[0], results[1])
-            with sqlite3.connect(self.db) as db:
+            with self._open_db() as db:
                 self.assertEqual(
                     db.execute("SELECT count(*) FROM aa_receipts").fetchone()[0], 1
                 )
@@ -279,7 +285,7 @@ class LedgerTests(unittest.TestCase):
                 first, "owner", self.package, origin + "/receipt"
             )
             second_package = replace(self.package, job_id="j2")
-            with sqlite3.connect(self.db) as db:
+            with self._open_db() as db:
                 db.execute(
                     "INSERT INTO jobs VALUES ('j2','fixture JD',?,'Ready')",
                     (second_package.destination,),
@@ -297,7 +303,7 @@ class LedgerTests(unittest.TestCase):
                 self.ledger.verify_fixture_receipt(
                     second, "owner", second_package, origin + "/receipt"
                 )
-            with sqlite3.connect(self.db) as db:
+            with self._open_db() as db:
                 self.assertEqual(
                     db.execute(
                         "SELECT state FROM aa_attempts WHERE id=?", (second,)

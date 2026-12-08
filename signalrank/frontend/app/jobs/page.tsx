@@ -7,13 +7,16 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
+import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useSession } from "next-auth/react";
 import {
   ArrowRight,
   Building2,
   Clock3,
+  Cpu,
   Download,
   EyeOff,
   Filter,
@@ -42,9 +45,12 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
 import { api } from "@/lib/api";
 import {
+  getEffectiveLowMemoryMode,
   getSafeExternalUrl,
   openExternalUrl,
   saveDownload,
+  subscribeLowMemoryMode,
+  syncLowMemoryModeCache,
 } from "@/lib/desktop";
 import {
   formatElapsed,
@@ -75,8 +81,46 @@ const jobsPageCache = new Map<string, JobsResponse>();
 const jobDetailCache = new Map<string, JobDetail>();
 const DENSITY_STORAGE_KEY = "signalrank:matches-density";
 const PAGE_LIMIT = 50;
+const LOW_MEMORY_PAGE_LIMIT = 20;
+const LOW_MEMORY_DETAIL_CACHE_MAX = 10;
+const DEFAULT_DETAIL_CACHE_MAX = 100;
+const LOW_MEMORY_PAGE_CACHE_MAX = 2;
+const DEFAULT_PAGE_CACHE_MAX = 10;
 const SEARCH_DEBOUNCE_MS = 250;
 const DEFAULT_LOCATION_CHIPS = ["Remote", "India", "Bengaluru"] as const;
+
+function setBoundedMapEntry<K, V>(
+  cache: Map<K, V>,
+  key: K,
+  value: V,
+  maxSize: number,
+): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  }
+  cache.set(key, value);
+  while (cache.size > maxSize) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
+
+function pruneRecordLru<V>(
+  record: Record<string, V>,
+  keyToAdd: string,
+  valueToAdd: V,
+  maxSize: number,
+): Record<string, V> {
+  const next: Record<string, V> = {};
+  const entries = Object.entries(record).filter(([key]) => key !== keyToAdd);
+  const keepCount = Math.max(0, maxSize - 1);
+  for (const [key, val] of entries.slice(-keepCount)) {
+    next[key] = val;
+  }
+  next[keyToAdd] = valueToAdd;
+  return next;
+}
 
 const TIER_FILTER_OPTIONS = [
   { value: "", label: "All", keys: [] as readonly string[] },
@@ -297,6 +341,19 @@ function JobsPageContent() {
   const locationFilter = (searchParams.get("location") ?? "").trim();
   const urlDensityParam = searchParams.get("density");
 
+  const lowMemoryMode = useSyncExternalStore(
+    subscribeLowMemoryMode,
+    getEffectiveLowMemoryMode,
+    () => false,
+  );
+  const effectivePageLimit = lowMemoryMode ? LOW_MEMORY_PAGE_LIMIT : PAGE_LIMIT;
+  const detailCacheMax = lowMemoryMode
+    ? LOW_MEMORY_DETAIL_CACHE_MAX
+    : DEFAULT_DETAIL_CACHE_MAX;
+  const pageCacheMax = lowMemoryMode
+    ? LOW_MEMORY_PAGE_CACHE_MAX
+    : DEFAULT_PAGE_CACHE_MAX;
+
   const [storedDensity, setStoredDensity] = useState<Density>("comfortable");
   useEffect(() => {
     try {
@@ -445,7 +502,7 @@ function JobsPageContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [locationInput]);
 
-  // Load user's preferred locations for quick location filter chips
+  // Load user's preferred locations and sync effective Low Memory Mode from backend profile
   useEffect(() => {
     if (!token) return;
     let active = true;
@@ -453,6 +510,12 @@ function JobsPageContent() {
       .get(token)
       .then((res) => {
         if (!active) return;
+        const effectiveLowMemory =
+          res.effective_low_memory_mode ??
+          res.profile?.effective_low_memory_mode;
+        if (typeof effectiveLowMemory === "boolean") {
+          syncLowMemoryModeCache(effectiveLowMemory);
+        }
         const locs =
           res.profile?.preferred_locations ??
           res.profile?.config_overrides?.location_scoring
@@ -509,7 +572,7 @@ function JobsPageContent() {
       !locationFilter &&
       !tiers &&
       dateRange === "any";
-    const cacheKey = `${token}:${scope}:${sort}:default`;
+    const cacheKey = `${token}:${scope}:${sort}:${effectivePageLimit}:default`;
     const cached =
       reloadNonce === 0 && isUnfilteredPage1
         ? jobsPageCache.get(cacheKey)
@@ -546,7 +609,7 @@ function JobsPageContent() {
         {
           scope,
           page,
-          limit: PAGE_LIMIT,
+          limit: effectivePageLimit,
           q: urlQuery.trim() || undefined,
           min_score:
             scope === "matches" ? scoreFromFilter(scoreFilter) : undefined,
@@ -604,7 +667,7 @@ function JobsPageContent() {
         }
 
         if (isUnfilteredPage1) {
-          jobsPageCache.set(cacheKey, response);
+          setBoundedMapEntry(jobsPageCache, cacheKey, response, pageCacheMax);
         }
         setJobs(response.jobs);
         setTotal(response.total);
@@ -652,9 +715,11 @@ function JobsPageContent() {
     };
   }, [
     dateRange,
+    effectivePageLimit,
     isScopeExplicit,
     locationFilter,
     page,
+    pageCacheMax,
     reloadNonce,
     scope,
     scoreFilter,
@@ -716,8 +781,10 @@ function JobsPageContent() {
       });
       try {
         const detail = await api.jobs.get(token, jobId);
-        jobDetailCache.set(cacheKey, detail);
-        setDetails((current) => ({ ...current, [jobId]: detail }));
+        setBoundedMapEntry(jobDetailCache, cacheKey, detail, detailCacheMax);
+        setDetails((current) =>
+          pruneRecordLru(current, jobId, detail, detailCacheMax),
+        );
       } catch (err) {
         setDetailErrors((current) => ({
           ...current,
@@ -727,24 +794,27 @@ function JobsPageContent() {
         setDetailLoadingId((current) => (current === jobId ? null : current));
       }
     },
-    [token],
+    [detailCacheMax, token],
   );
 
   const prefetchDetail = useCallback(
     (jobId: string) => {
+      if (lowMemoryMode) return;
       const cacheKey = `${token}:${jobId}`;
       if (!token || jobDetailCache.has(cacheKey)) return;
       api.jobs
         .get(token, jobId)
         .then((detail) => {
-          jobDetailCache.set(cacheKey, detail);
+          setBoundedMapEntry(jobDetailCache, cacheKey, detail, detailCacheMax);
           setDetails((current) =>
-            current[jobId] ? current : { ...current, [jobId]: detail },
+            current[jobId]
+              ? current
+              : pruneRecordLru(current, jobId, detail, detailCacheMax),
           );
         })
         .catch(() => undefined);
     },
-    [token],
+    [detailCacheMax, lowMemoryMode, token],
   );
 
   const activeSourceCounts = useMemo(
@@ -797,7 +867,10 @@ function JobsPageContent() {
     ? hiddenCount
     : Math.max(0, total - hiddenCount);
 
-  const totalPages = Math.max(1, Math.ceil(effectiveTotal / PAGE_LIMIT));
+  const totalPages = Math.max(
+    1,
+    Math.ceil(effectiveTotal / effectivePageLimit),
+  );
   const safePage = Math.min(page, totalPages);
 
   const visibleJobs = useMemo(
@@ -1229,7 +1302,7 @@ function JobsPageContent() {
               })
               .catch(() => {});
           }
-          void openExternalUrl(safeUrl);
+          void openExternalUrl(safeUrl, { reuseTab: lowMemoryMode });
         }
         return;
       }
@@ -1249,6 +1322,7 @@ function JobsPageContent() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
+    lowMemoryMode,
     mobileDetailOpen,
     selectedJob,
     shortcutsOpen,
@@ -1289,8 +1363,8 @@ function JobsPageContent() {
   const freshness = formatRelativeTime(freshnessTimestamp);
 
   const rangeStart =
-    effectiveTotal === 0 ? 0 : (safePage - 1) * PAGE_LIMIT + 1;
-  const rangeEnd = Math.min(effectiveTotal, safePage * PAGE_LIMIT);
+    effectiveTotal === 0 ? 0 : (safePage - 1) * effectivePageLimit + 1;
+  const rangeEnd = Math.min(effectiveTotal, safePage * effectivePageLimit);
 
   const statusAnnouncement = loading
     ? scope === "catalog"
@@ -1315,9 +1389,21 @@ function JobsPageContent() {
       {/* Compact wayfinding header (P1-1, P1-14) */}
       <header className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">
-          <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">
-            {scope === "catalog" ? "Jobs Catalog" : "Matches"}
-          </h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">
+              {scope === "catalog" ? "Jobs Catalog" : "Matches"}
+            </h1>
+            {lowMemoryMode && (
+              <Link
+                href="/settings#performance-memory"
+                title="Low Memory Mode active: reuses 1 Chrome tab for job links and limits caches. Click to change in Settings."
+                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/15 dark:border-emerald-400/30 dark:text-emerald-300"
+              >
+                <Cpu className="size-3 shrink-0" aria-hidden="true" />
+                Low Memory · 1-tab
+              </Link>
+            )}
+          </div>
           <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
             {scope === "matches" && freshness ? (
               <>
@@ -2248,7 +2334,7 @@ function JobsPageContent() {
           </div>
 
           {/* Pagination: hidden when loading or total <= limit (P1-12, P2-6) */}
-          {!loading && effectiveTotal > PAGE_LIMIT && (
+          {!loading && effectiveTotal > effectivePageLimit && (
             <footer className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-4">
               <p className="text-sm text-muted-foreground">
                 Showing{" "}

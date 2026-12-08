@@ -283,7 +283,22 @@ const observer = new MutationObserver(() => {
   scheduleScan();
 });
 
-if (document.body) {
+function hasFormControls(root: Document): boolean {
+  return Boolean(
+    root.querySelector("form, input:not([type='hidden']), textarea, select"),
+  );
+}
+
+function shouldObservePage(): boolean {
+  if (isSignalRankOwnPage(cachedState)) return false;
+  const adapter = detectSiteAdapter(window.location.href, document);
+  if (adapter && adapter.id !== "generic") return true;
+  return hasFormControls(document);
+}
+
+if (document.body && shouldObservePage()) {
   observer.observe(document.body, { childList: true, subtree: true });
 }
-void scanAndMount();
+if (shouldObservePage()) {
+  void scanAndMount();
+}

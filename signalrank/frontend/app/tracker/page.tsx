@@ -1,6 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import Link from "next/link";
 import { useSession } from "next-auth/react";
 import {
@@ -25,9 +32,12 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
 import { api } from "@/lib/api";
 import {
+  getEffectiveLowMemoryMode,
+  getExternalLinkProps,
   getSafeExternalUrl,
   isDesktopRuntime,
   openExternalUrl,
+  subscribeLowMemoryMode,
 } from "@/lib/desktop";
 import {
   ACTIVE_APPLICATION_STATUSES,
@@ -134,6 +144,13 @@ function ApplicationCard({
   const timestamp = getCardTimestamp(application, localUpdatedAt);
   const relativeDate = timestamp ? formatRelativeTime(timestamp.iso) : null;
   const hasNotes = Boolean(application.notes?.trim());
+
+  const lowMemoryMode = useSyncExternalStore(
+    subscribeLowMemoryMode,
+    getEffectiveLowMemoryMode,
+    () => false,
+  );
+  const externalLinkProps = getExternalLinkProps(lowMemoryMode);
 
   return (
     <article
@@ -279,10 +296,24 @@ function ApplicationCard({
             ) : (
               <a
                 href={safeUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label={`Open ${application.title} at ${application.company} (opens in new tab)`}
-                title="Open job posting"
+                {...externalLinkProps}
+                aria-label={`Open ${application.title} at ${application.company} (${lowMemoryMode ? "reuses single tab" : "opens in new tab"})`}
+                title={
+                  lowMemoryMode
+                    ? "Opens in single reusable tab (Low Memory Mode)"
+                    : "Open job posting"
+                }
+                onClick={(event) => {
+                  if (
+                    lowMemoryMode &&
+                    !event.metaKey &&
+                    !event.ctrlKey &&
+                    !event.shiftKey
+                  ) {
+                    event.preventDefault();
+                    onOpenExternal(application, safeUrl);
+                  }
+                }}
                 className="focus-ring grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
               >
                 <ExternalLink className="size-3.5" aria-hidden="true" />
@@ -690,7 +721,7 @@ export default function TrackerPage() {
         .catch(() => {});
     }
     try {
-      await openExternalUrl(safeUrl);
+      await openExternalUrl(safeUrl, { reuseTab: getEffectiveLowMemoryMode() });
     } catch (openError) {
       setError(
         friendlyError(openError, `Couldn’t open link for ${application.title}`),

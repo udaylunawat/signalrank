@@ -76,25 +76,25 @@ export interface ScoreFactorWeight {
 
 export const SCORE_FACTOR_WEIGHTS: readonly ScoreFactorWeight[] = [
   {
-    key: "semantic_score",
-    label: "Role relevance",
-    weightLabel: "30%",
-    weightPct: 30,
-    description: "How closely the job responsibilities align with your background and target roles.",
+    key: "company_score",
+    label: "Employer reputation",
+    weightLabel: "45%",
+    weightPct: 45,
+    description: "Signal around company quality, brand standing, and your employer preferences.",
   },
   {
     key: "skills_score",
-    label: "Skills overlap",
+    label: "Skills match",
     weightLabel: "25%",
     weightPct: 25,
-    description: "Overlap between skills in your resume and requirements in the posting.",
+    description: "Semantic relevance and skill overlap between your resume and the posting.",
   },
   {
-    key: "company_score",
-    label: "Employer reputation",
-    weightLabel: "15%",
-    weightPct: 15,
-    description: "Signal around company quality, engineering reputation, and your employer preferences.",
+    key: "location_score",
+    label: "Location fit",
+    weightLabel: "12%",
+    weightPct: 12,
+    description: "How well the work location or remote policy matches your preferences.",
   },
   {
     key: "seniority_score",
@@ -104,17 +104,10 @@ export const SCORE_FACTOR_WEIGHTS: readonly ScoreFactorWeight[] = [
     description: "Match between the role level and your experience.",
   },
   {
-    key: "location_score",
-    label: "Location fit",
-    weightLabel: "10%",
-    weightPct: 10,
-    description: "How well the work location or remote policy matches your preferences.",
-  },
-  {
     key: "recency_score",
     label: "Freshness",
-    weightLabel: "10%",
-    weightPct: 10,
+    weightLabel: "8%",
+    weightPct: 8,
     description: "Newer listings score higher so you can apply earlier.",
   },
 ] as const;
@@ -126,10 +119,19 @@ export const COMPANY_TIER_LABELS: Record<CompanyReputationTier, string> = {
   C: "Standard",
 };
 
-export function companyTierLabel(tier: string | null | undefined): string | null {
+export function normalizeCompanyTier(
+  tier: string | null | undefined,
+): CompanyReputationTier | null {
   if (!tier) return null;
-  const upper = (tier ?? "").trim().toUpperCase() as CompanyReputationTier;
-  return COMPANY_TIER_LABELS[upper] ?? null;
+  const cleaned = tier.trim().replace(/^tier_/i, "").toUpperCase();
+  if (cleaned === "SS" || cleaned === "S") return "S";
+  if (cleaned === "A" || cleaned === "B" || cleaned === "C") return cleaned;
+  return null;
+}
+
+export function companyTierLabel(tier: string | null | undefined): string | null {
+  const normalized = normalizeCompanyTier(tier);
+  return normalized ? COMPANY_TIER_LABELS[normalized] : null;
 }
 
 export const APPLICATION_STATUSES: readonly ApplicationStatus[] = [

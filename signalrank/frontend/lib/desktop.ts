@@ -44,7 +44,79 @@ export function getSafeExternalUrl(rawUrl: string | null | undefined): string | 
   return normalizeExternalUrl(rawUrl);
 }
 
-export async function openExternal(url: string) {
+export const LOW_MEMORY_STORAGE_KEY = "signalrank:low-memory-effective";
+export const LOW_MEMORY_CHANGE_EVENT = "signalrank:low-memory-change";
+export const REUSABLE_JOB_TAB_NAME = "signalrank_apply_tab";
+
+export function getEffectiveLowMemoryMode(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const stored = window.localStorage.getItem(LOW_MEMORY_STORAGE_KEY);
+    if (stored === "true") return true;
+    if (stored === "false") return false;
+  } catch {
+    // Ignore storage access errors in private browsing contexts
+  }
+  const deviceMemory = (navigator as Navigator & { deviceMemory?: number })
+    .deviceMemory;
+  return (
+    typeof deviceMemory === "number" &&
+    Number.isFinite(deviceMemory) &&
+    deviceMemory > 0 &&
+    deviceMemory <= 8
+  );
+}
+
+export function syncLowMemoryModeCache(effective: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      LOW_MEMORY_STORAGE_KEY,
+      effective ? "true" : "false",
+    );
+  } catch {
+    // Ignore storage write errors
+  }
+  window.dispatchEvent(new Event(LOW_MEMORY_CHANGE_EVENT));
+}
+
+export function subscribeLowMemoryMode(callback: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const onStorage = (event: StorageEvent) => {
+    if (!event.key || event.key === LOW_MEMORY_STORAGE_KEY) callback();
+  };
+  window.addEventListener("storage", onStorage);
+  window.addEventListener(LOW_MEMORY_CHANGE_EVENT, callback);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    window.removeEventListener(LOW_MEMORY_CHANGE_EVENT, callback);
+  };
+}
+
+export function getExternalLinkProps(lowMemory: boolean): {
+  target: string;
+  rel?: string;
+  referrerPolicy?: "no-referrer";
+} {
+  if (lowMemory) {
+    // Omitting `noopener`/`noreferrer` from `rel` is required so browsers reuse
+    // the named tab (`signalrank_apply_tab`); `referrerPolicy="no-referrer"`
+    // still strips the Referer header.
+    return {
+      target: REUSABLE_JOB_TAB_NAME,
+      referrerPolicy: "no-referrer",
+    };
+  }
+  return {
+    target: "_blank",
+    rel: "noopener noreferrer",
+  };
+}
+
+export async function openExternal(
+  url: string,
+  options: { reuseTab?: boolean } = {},
+) {
   const safeUrl = normalizeExternalUrl(url);
   if (!safeUrl) {
     throw new Error("This role does not have a secure link we can open.");
@@ -52,6 +124,18 @@ export async function openExternal(url: string) {
   if (isDesktopRuntime()) {
     const result = await tauriInvoke<void>("open_external", { url: safeUrl });
     if (result.handled) return;
+  }
+  const reuseTab = options.reuseTab ?? getEffectiveLowMemoryMode();
+  if (reuseTab) {
+    const win = window.open(safeUrl, REUSABLE_JOB_TAB_NAME);
+    if (win) {
+      try {
+        win.focus();
+      } catch {
+        // Ignore cross-origin focus restrictions
+      }
+    }
+    return;
   }
   // Per the HTML spec, window.open returns null when `noopener` is set even on success.
   window.open(safeUrl, "_blank", "noopener,noreferrer");

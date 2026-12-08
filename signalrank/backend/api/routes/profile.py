@@ -1,10 +1,12 @@
 from copy import deepcopy
+from typing import Literal
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.config import detect_total_ram_gb, normalize_low_memory_mode, settings
 from api.database import get_db
 from api.deps import get_current_user
 from api.models import Profile, User
@@ -42,6 +44,36 @@ def apply_deep_search_to_overrides(
     return overrides
 
 
+def extract_low_memory_mode(config_overrides: dict | None) -> str:
+    """Resolve persisted low_memory_mode preference ('auto' | 'on' | 'off') from config_overrides."""
+    if not isinstance(config_overrides, dict):
+        return "auto"
+    if "low_memory_mode" in config_overrides:
+        return normalize_low_memory_mode(config_overrides["low_memory_mode"])
+    return "auto"
+
+
+def apply_low_memory_mode_to_overrides(
+    config_overrides: dict | None, low_memory_mode: str
+) -> dict:
+    """Persist normalized low_memory_mode inside config_overrides without clobbering other keys."""
+    overrides = deepcopy(config_overrides or {})
+    overrides["low_memory_mode"] = normalize_low_memory_mode(low_memory_mode)
+    return overrides
+
+
+def build_low_memory_status(config_overrides: dict | None) -> dict[str, object]:
+    """Build shared low-memory status fields for profile, desktop, and extension endpoints."""
+    mode = extract_low_memory_mode(config_overrides)
+    effective = settings.is_low_memory_mode(mode)
+    return {
+        "low_memory_mode": mode,
+        "effective_low_memory_mode": effective,
+        "system_ram_gb": detect_total_ram_gb(),
+        "max_open_tabs": 1 if effective else None,
+    }
+
+
 class ProfileUpdate(BaseModel):
     resume_text: str | None = None
     distilled_text: str | None = None
@@ -54,6 +86,7 @@ class ProfileUpdate(BaseModel):
     preferred_locations: list[str] | None = None
     config_overrides: dict | None = None
     deep_search: bool | None = None
+    low_memory_mode: Literal["auto", "on", "off"] | None = None
     onboarding_complete: bool | None = None
 
     @field_validator("config_overrides")
@@ -97,9 +130,13 @@ async def get_profile(
 ):
     result = await db.execute(select(Profile).where(Profile.user_id == current_user.id))
     profile = result.scalar_one_or_none()
+    low_memory_status = build_low_memory_status(
+        profile.config_overrides if profile else None
+    )
     return {
         "user_id": current_user.id,
         "email": current_user.email,
+        **low_memory_status,
         "profile": (
             {
                 "resume_text": profile.resume_text if profile else None,
@@ -113,6 +150,7 @@ async def get_profile(
                 "deep_search": extract_deep_search(profile.config_overrides)
                 if profile
                 else False,
+                **low_memory_status,
                 "onboarding_draft": profile.onboarding_draft if profile else None,
                 "resume_parse_status": profile.resume_parse_status if profile else None,
                 "resume_parse_error": profile.resume_parse_error if profile else None,
@@ -145,6 +183,7 @@ async def update_profile(
     existing_overrides = deepcopy(profile.config_overrides or {})
     updates = body.model_dump(exclude_unset=True)
     deep_search_update = updates.pop("deep_search", None)
+    low_memory_mode_update = updates.pop("low_memory_mode", None)
     for field, value in updates.items():
         setattr(profile, field, value)
 
@@ -162,6 +201,10 @@ async def update_profile(
             ] = locations
         if deep_search_update is not None:
             overrides = apply_deep_search_to_overrides(overrides, deep_search_update)
+        if low_memory_mode_update is not None:
+            overrides = apply_low_memory_mode_to_overrides(
+                overrides, low_memory_mode_update
+            )
         profile.config_overrides = overrides
     else:
         overrides = deepcopy(profile.config_overrides or {})
@@ -174,8 +217,18 @@ async def update_profile(
         ):
             if protected_key in existing_overrides:
                 overrides[protected_key] = existing_overrides[protected_key]
+        if "low_memory_mode" in existing_overrides and "low_memory_mode" not in overrides:
+            overrides["low_memory_mode"] = existing_overrides["low_memory_mode"]
         if deep_search_update is not None:
             overrides = apply_deep_search_to_overrides(overrides, deep_search_update)
+        if low_memory_mode_update is not None:
+            overrides = apply_low_memory_mode_to_overrides(
+                overrides, low_memory_mode_update
+            )
+        elif "low_memory_mode" in overrides:
+            overrides["low_memory_mode"] = normalize_low_memory_mode(
+                overrides["low_memory_mode"]
+            )
         profile.config_overrides = overrides
 
     await db.commit()

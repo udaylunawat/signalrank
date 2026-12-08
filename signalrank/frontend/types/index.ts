@@ -3,6 +3,8 @@ export interface User {
   email: string;
 }
 
+export type LowMemoryMode = "auto" | "on" | "off";
+
 export interface DesktopStatus {
   provider_configured: boolean;
   resume_uploaded: boolean;
@@ -11,6 +13,10 @@ export interface DesktopStatus {
   active_model?: string | null;
   degraded?: boolean;
   message?: string | null;
+  low_memory_mode?: LowMemoryMode;
+  effective_low_memory_mode?: boolean;
+  system_ram_gb?: number | null;
+  max_open_tabs?: number | null;
 }
 
 export interface Profile {
@@ -23,7 +29,17 @@ export interface Profile {
   preferred_locations?: string[] | null;
   config_overrides: ProfileConfig | null;
   onboarding_complete: boolean;
+  deep_search?: boolean;
+  low_memory_mode?: LowMemoryMode;
+  effective_low_memory_mode?: boolean;
+  system_ram_gb?: number | null;
+  max_open_tabs?: number | null;
 }
+
+export type ProfileUpdate = Partial<Profile> & {
+  deep_search?: boolean;
+  low_memory_mode?: LowMemoryMode;
+};
 
 export interface ProfileConfig {
   profile_intent?: {
@@ -52,6 +68,10 @@ export interface ProfileResponse {
   user_id: string;
   email: string;
   profile: Profile | null;
+  low_memory_mode?: LowMemoryMode;
+  effective_low_memory_mode?: boolean;
+  system_ram_gb?: number | null;
+  max_open_tabs?: number | null;
 }
 
 export type JobsScope = "matches" | "catalog";
@@ -318,6 +338,10 @@ export interface ExtensionStatus {
   connected: boolean;
   token_count: number;
   server_mode?: string;
+  low_memory_mode?: LowMemoryMode;
+  effective_low_memory_mode?: boolean;
+  system_ram_gb?: number | null;
+  max_open_tabs?: number | null;
   tokens?: Array<{
     id: string;
     label?: string;

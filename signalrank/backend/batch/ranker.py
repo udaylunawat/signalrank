@@ -12,7 +12,13 @@ import pandas as pd
 from api.models import CompanyReputation as CompanyReputationModel
 from api.models import JobEnrichment, JobFeedback, JobRaw
 from domain.additive_scoring import CONTRACT_SIGNALS
-from domain.company import CompanyScorer
+from domain.company import (
+    CURATED_TIER_SCORES,
+    DEFAULT_COMPANY_SCORE,
+    CompanyScorer,
+    normalize_company_tier,
+    resolve_effective_company_reputation,
+)
 from domain.embeddings import (
     build_job_embedding_text,
     build_resume_embedding_text,
@@ -29,8 +35,13 @@ from batch.embedding_cache import PgEmbeddingCache
 
 logger = logging.getLogger(__name__)
 
-TOP_N = 200
+TOP_N = 1000
+LOW_MEMORY_DESCRIPTION_MAX_CHARS = 3_000
+LOW_MEMORY_MAX_RESULTS = 400
 _PRUNE_MIN_ROWS = 400
+DIRECT_ATS_SITES = frozenset(
+    {"greenhouse", "ashby", "lever", "smartrecruiters", "amazon"}
+)
 _ROLE_GENERIC_WORDS = frozenset(
     {
         "associate",
@@ -106,15 +117,7 @@ _CONTRACT_RE = re.compile(
     "|".join(re.escape(signal) for signal in CONTRACT_SIGNALS)
 )
 
-_COMPANY_TIER_SCORES: dict[object, float] = {
-    "tier_s": 100.0,
-    "tier_a": 85.0,
-    "tier_b": 65.0,
-    "tier_c": 45.0,
-    "tier_d": 15.0,
-    "preferred": 100.0,
-    "deprioritized": 15.0,
-}
+_COMPANY_TIER_SCORES: dict[object, float] = dict(CURATED_TIER_SCORES)
 
 _RECENCY_XP = np.array([0.0, 7.0, 14.0, 30.0, 60.0], dtype=np.float64)
 _RECENCY_FP = np.array([100.0, 80.0, 60.0, 30.0, 10.0], dtype=np.float64)
@@ -268,13 +271,122 @@ def _classify_companies_cached(
     return out
 
 
+def _resolve_max_results(cfg: dict, top_n: int | None = None) -> int:
+    if top_n is not None:
+        return max(1, int(top_n))
+    configured = cfg.get("ranking", {}).get("max_results", TOP_N)
+    try:
+        parsed = int(configured)
+    except (TypeError, ValueError):
+        return TOP_N
+    return max(1, parsed)
+
+
+def _configured_company_aliases(cfg: dict) -> dict[str, str]:
+    raw_aliases = (cfg.get("company_scoring", {}) or {}).get("aliases", {}) or {}
+    return {
+        str(k): str(v)
+        for k, v in raw_aliases.items()
+        if isinstance(k, str) and isinstance(v, str)
+    }
+
+
+def _resolve_effective_reputations_batch(
+    df: pd.DataFrame,
+    scorer: CompanyScorer,
+) -> tuple[list[str], np.ndarray, list[float], list[str], list[str | None]]:
+    """Resolve effective company tier/score/confidence/source/rationale with per-tuple caching."""
+    n = len(df)
+    if n == 0:
+        return [], np.empty(0, dtype=np.float64), [], [], []
+
+    companies = df["company"].tolist()
+    has_ai_tier = "ai_company_tier" in df.columns
+    has_ai_score = "ai_company_score" in df.columns
+    has_ai_conf = "company_reputation_confidence" in df.columns
+    has_ai_rationale = "company_reputation_rationale" in df.columns
+    has_ai_status = "ai_assessment_status" in df.columns
+    has_manual = "ai_manual_override" in df.columns
+
+    ai_tiers = df["ai_company_tier"].tolist() if has_ai_tier else [None] * n
+    ai_scores = df["ai_company_score"].tolist() if has_ai_score else [None] * n
+    ai_confs = (
+        df["company_reputation_confidence"].tolist() if has_ai_conf else [None] * n
+    )
+    ai_rationales = (
+        df["company_reputation_rationale"].tolist() if has_ai_rationale else [None] * n
+    )
+    ai_statuses = df["ai_assessment_status"].tolist() if has_ai_status else [None] * n
+    ai_manuals = df["ai_manual_override"].tolist() if has_manual else [False] * n
+
+    out_tiers: list[str] = ["default"] * n
+    out_scores = np.empty(n, dtype=np.float64)
+    out_confs: list[float] = [0.0] * n
+    out_sources: list[str] = ["default"] * n
+    out_rationales: list[str | None] = [None] * n
+
+    cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for i in range(n):
+        comp_raw = companies[i]
+        comp_str = comp_raw if isinstance(comp_raw, str) else ""
+        tier_val = ai_tiers[i]
+        score_val = ai_scores[i]
+        conf_val = ai_confs[i]
+        rat_val = ai_rationales[i]
+        stat_val = ai_statuses[i]
+        man_val = bool(ai_manuals[i]) if ai_manuals[i] is not None else False
+
+        if isinstance(score_val, float) and math.isnan(score_val):
+            score_val = None
+        if isinstance(conf_val, float) and math.isnan(conf_val):
+            conf_val = None
+        if isinstance(rat_val, float) and math.isnan(rat_val):
+            rat_val = None
+        if isinstance(stat_val, float) and math.isnan(stat_val):
+            stat_val = None
+        if isinstance(tier_val, float) and math.isnan(tier_val):
+            tier_val = None
+
+        key = (comp_str, tier_val, score_val, conf_val, rat_val, stat_val, man_val)
+        resolved = cache.get(key)
+        if resolved is None:
+            ai_rep = (
+                {
+                    "reputation_tier": tier_val,
+                    "reputation_score": score_val,
+                    "confidence": conf_val,
+                    "rationale": rat_val,
+                    "assessment_status": stat_val,
+                    "manual_override": man_val,
+                }
+                if (
+                    tier_val is not None
+                    or score_val is not None
+                    or stat_val is not None
+                    or man_val
+                )
+                else None
+            )
+            resolved = resolve_effective_company_reputation(comp_str, ai_rep, scorer)
+            cache[key] = resolved
+
+        out_tiers[i] = resolved["company_tier"]
+        out_scores[i] = float(resolved["company_score"])
+        out_confs[i] = float(resolved["confidence"])
+        out_sources[i] = str(resolved["source"])
+        out_rationales[i] = resolved["rationale"]
+
+    return out_tiers, out_scores, out_confs, out_sources, out_rationales
+
+
 def _build_initial_frame_and_canonicals(
     rows: list[Any],
+    aliases: dict[str, str] | None = None,
 ) -> tuple[pd.DataFrame, list[object], dict[str, str], list[str]]:
     frame = pd.DataFrame(rows, columns=_LOAD_COLUMNS)
     raw_companies = frame["company"].tolist()
     unique_raw = {c for c in raw_companies if isinstance(c, str) and c}
-    raw_to_canonical = {c: canonicalize_company_name(c) for c in unique_raw}
+    raw_to_canonical = {c: canonicalize_company_name(c, aliases) for c in unique_raw}
     unique_canonicals = sorted({canon for canon in raw_to_canonical.values() if canon})
     return frame, raw_companies, raw_to_canonical, unique_canonicals
 
@@ -283,7 +395,7 @@ def _attach_reputation_columns(
     frame: pd.DataFrame,
     raw_companies: list[object],
     raw_to_canonical: dict[str, str],
-    reputations: dict[str, tuple[float | None, str, float, str | None]],
+    reputations: dict[str, tuple[float | None, str, float, str | None, str | None, bool]],
 ) -> pd.DataFrame:
     if reputations:
         raw_to_rep = {
@@ -294,19 +406,32 @@ def _attach_reputation_columns(
         ai_tiers: list[str] = ["unknown"] * n
         ai_confs: list[float] = [0.0] * n
         ai_rationales: list[str | None] = [None] * n
+        ai_statuses: list[str | None] = [None] * n
+        ai_manuals: list[bool] = [False] * n
         for i, comp in enumerate(raw_companies):
             rep = raw_to_rep.get(comp) if isinstance(comp, str) else None
             if rep is not None:
-                ai_scores[i], ai_tiers[i], ai_confs[i], ai_rationales[i] = rep
+                (
+                    ai_scores[i],
+                    ai_tiers[i],
+                    ai_confs[i],
+                    ai_rationales[i],
+                    ai_statuses[i],
+                    ai_manuals[i],
+                ) = rep
         frame["ai_company_score"] = ai_scores
         frame["ai_company_tier"] = ai_tiers
         frame["company_reputation_confidence"] = ai_confs
         frame["company_reputation_rationale"] = ai_rationales
+        frame["ai_assessment_status"] = ai_statuses
+        frame["ai_manual_override"] = ai_manuals
     else:
         frame["ai_company_score"] = None
         frame["ai_company_tier"] = "unknown"
         frame["company_reputation_confidence"] = 0.0
         frame["company_reputation_rationale"] = None
+        frame["ai_assessment_status"] = None
+        frame["ai_manual_override"] = False
     return frame
 
 
@@ -315,11 +440,27 @@ async def load_jobs_dataframe(
     *,
     max_age_days: int | None = None,
     description_max_chars: int | None = None,
+    aliases: dict[str, str] | None = None,
 ) -> pd.DataFrame:
     filters = [JobRaw.active.is_(True)]
     if max_age_days:
         cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
-        filters.append(
+        is_direct_ats = func.lower(func.coalesce(JobRaw.site, "")).in_(DIRECT_ATS_SITES)
+        ats_fresh = and_(
+            is_direct_ats,
+            or_(
+                JobRaw.last_seen >= cutoff,
+                and_(
+                    JobRaw.last_seen.is_(None),
+                    or_(
+                        JobRaw.date_posted.is_(None),
+                        JobRaw.date_posted >= cutoff,
+                    ),
+                ),
+            ),
+        )
+        standard_fresh = and_(
+            ~is_direct_ats,
             or_(
                 JobRaw.date_posted >= cutoff,
                 and_(
@@ -329,8 +470,9 @@ async def load_jobs_dataframe(
                         JobRaw.last_seen >= cutoff,
                     ),
                 ),
-            )
+            ),
         )
+        filters.append(or_(ats_fresh, standard_fresh))
 
     description = JobRaw.description
     if description_max_chars:
@@ -361,16 +503,18 @@ async def load_jobs_dataframe(
         .outerjoin(JobEnrichment, JobEnrichment.job_id == JobRaw.id)
         .where(*filters)
     )
-    rows = result.all()
+    rows = await asyncio.to_thread(lambda: result.tuples().all())
     if not rows:
         return pd.DataFrame(columns=_LOAD_COLUMNS)
 
     # Offload DataFrame construction + unique company canonicalization off event loop
     frame, raw_companies, raw_to_canonical, unique_canonicals = await asyncio.to_thread(
-        _build_initial_frame_and_canonicals, rows
+        _build_initial_frame_and_canonicals, rows, aliases
     )
 
-    reputations: dict[str, tuple[float | None, str, float, str | None]] = {}
+    reputations: dict[
+        str, tuple[float | None, str, float, str | None, str | None, bool]
+    ] = {}
     for start in range(0, len(unique_canonicals), 500):
         chunk = unique_canonicals[start : start + 500]
         rep_rows = await db.execute(
@@ -380,6 +524,8 @@ async def load_jobs_dataframe(
                 CompanyReputationModel.reputation_tier,
                 CompanyReputationModel.confidence,
                 CompanyReputationModel.rationale,
+                CompanyReputationModel.assessment_status,
+                CompanyReputationModel.manual_override,
             ).where(CompanyReputationModel.canonical_name.in_(chunk))
         )
         for row in rep_rows.all():
@@ -388,6 +534,8 @@ async def load_jobs_dataframe(
                 row.reputation_tier,
                 row.confidence,
                 row.rationale,
+                row.assessment_status,
+                bool(row.manual_override),
             )
 
     if reputations:
@@ -403,8 +551,59 @@ async def load_jobs_dataframe(
         frame["ai_company_tier"] = "unknown"
         frame["company_reputation_confidence"] = 0.0
         frame["company_reputation_rationale"] = None
+        frame["ai_assessment_status"] = None
+        frame["ai_manual_override"] = False
 
     return frame
+
+
+def _effective_age_keep_mask(
+    df: pd.DataFrame, max_age_days: float
+) -> np.ndarray:
+    """Fast, GIL-friendly age filter honoring evergreen direct ATS `last_seen`."""
+    n = len(df)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=float(max_age_days))
+    posted = df["date_posted"].tolist()
+    seen = df["last_seen"].tolist()
+    sites = df["site"].tolist() if "site" in df.columns else None
+
+    site_cache: dict[str, bool] = {}
+    keep = np.ones(n, dtype=bool)
+    for i in range(n):
+        is_ats = False
+        if sites is not None:
+            s = sites[i]
+            if isinstance(s, str):
+                hit = site_cache.get(s)
+                if hit is None:
+                    hit = s.strip().lower() in DIRECT_ATS_SITES
+                    site_cache[s] = hit
+                is_ats = hit
+
+        p_val = posted[i]
+        l_val = seen[i]
+        p_missing = (
+            p_val is None
+            or p_val is pd.NaT
+            or (isinstance(p_val, float) and math.isnan(p_val))
+        )
+        l_missing = (
+            l_val is None
+            or l_val is pd.NaT
+            or (isinstance(l_val, float) and math.isnan(l_val))
+        )
+        val = (p_val if l_missing else l_val) if is_ats else (l_val if p_missing else p_val)
+        if val is None or val is pd.NaT or (isinstance(val, float) and math.isnan(val)):
+            continue
+        if isinstance(val, datetime):
+            dt = val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+            if dt < cutoff:
+                keep[i] = False
+        else:
+            ts = pd.to_datetime(val, utc=True, errors="coerce")
+            if not pd.isna(ts) and ts.to_pydatetime() < cutoff:
+                keep[i] = False
+    return keep
 
 
 def _apply_pre_filters(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
@@ -415,13 +614,7 @@ def _apply_pre_filters(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     keep = np.ones(n, dtype=bool)
     max_age_days = cfg.get("ranking", {}).get("max_job_age_days", 30)
     if max_age_days and "date_posted" in df.columns and "last_seen" in df.columns:
-        posted = pd.to_datetime(df["date_posted"], utc=True, errors="coerce")
-        seen = pd.to_datetime(df["last_seen"], utc=True, errors="coerce")
-        effective_date = posted.fillna(seen)
-        cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=max_age_days)
-        keep &= (effective_date.isna() | (effective_date >= cutoff)).to_numpy(
-            dtype=bool, copy=False
-        )
+        keep &= _effective_age_keep_mask(df, float(max_age_days))
 
     company_preferences = cfg.get("company_preferences", {})
     filter_mode = company_preferences.get("filter_mode", "all")
@@ -439,19 +632,16 @@ def _apply_pre_filters(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
     scorer: CompanyScorer | None = None
     if filter_mode == "top_reputed":
-        known_tier = (
-            df["ai_company_tier"].isin(["S", "A"]).to_numpy(dtype=bool, copy=False)
-            if "ai_company_tier" in df.columns
-            else np.zeros(n, dtype=bool)
-        )
-        confidence = (
-            pd.to_numeric(df["company_reputation_confidence"], errors="coerce")
-            .fillna(0.0)
-            .to_numpy(dtype=np.float64, copy=False)
-            if "company_reputation_confidence" in df.columns
-            else np.zeros(n, dtype=np.float64)
-        )
         scorer = CompanyScorer(cfg)
+        eff_tiers, _, eff_confs, _, _ = _resolve_effective_reputations_batch(
+            df, scorer
+        )
+        known_tier = np.fromiter(
+            (t in {"tier_s", "tier_a"} for t in eff_tiers),
+            dtype=bool,
+            count=n,
+        )
+        confidence = np.asarray(eff_confs, dtype=np.float64)
         preferred_match = _match_companies_mask(
             df["company"], scorer, preferred_companies
         )
@@ -462,15 +652,16 @@ def _apply_pre_filters(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
         and "any" not in selected_tiers
     ):
         scorer = CompanyScorer(cfg)
-        selected_ai_tiers = {
-            tier.removeprefix("tier_").upper() for tier in selected_tiers
+        normalized_selected = {
+            normalize_company_tier(tier)
+            for tier in selected_tiers
+            if normalize_company_tier(tier) != "default"
         }
-        tier_match = (
-            df["ai_company_tier"]
-            .isin(selected_ai_tiers)
-            .to_numpy(dtype=bool, copy=False)
-            if "ai_company_tier" in df.columns
-            else np.zeros(n, dtype=bool)
+        eff_tiers, _, _, _, _ = _resolve_effective_reputations_batch(df, scorer)
+        tier_match = np.fromiter(
+            (t in normalized_selected for t in eff_tiers),
+            dtype=bool,
+            count=n,
         )
         preferred_match = _match_companies_mask(
             df["company"], scorer, preferred_companies
@@ -765,19 +956,23 @@ def _compute_company_score_vectorized(
     semantic_floor: float,
     gem_threshold: float,
     gem_bonus: float,
+    effective_base_score: np.ndarray | None = None,
 ) -> np.ndarray:
     n = len(tier_list)
-    base_company = np.fromiter(
-        (_COMPANY_TIER_SCORES.get(t, 40.0) for t in tier_list),
-        dtype=np.float64,
-        count=n,
-    )
-    if ai_company_score is not None:
-        company_score = np.where(
-            np.isfinite(ai_company_score), ai_company_score, base_company
-        )
+    if effective_base_score is not None:
+        company_score = effective_base_score.astype(np.float64, copy=True)
     else:
-        company_score = base_company
+        base_company = np.fromiter(
+            (_COMPANY_TIER_SCORES.get(t, DEFAULT_COMPANY_SCORE) for t in tier_list),
+            dtype=np.float64,
+            count=n,
+        )
+        if ai_company_score is not None:
+            company_score = np.where(
+                np.isfinite(ai_company_score), ai_company_score, base_company
+            )
+        else:
+            company_score = base_company
 
     if semantic_floor > 0:
         company_score = np.where(
@@ -859,6 +1054,11 @@ def _apply_additive_scoring(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     skills_score = np.clip(sem * 100.0 + skill_bonus, 0.0, 100.0)
 
     tier_list = df["company_tier"].tolist()
+    effective_base_score = (
+        df["_effective_company_base_score"].to_numpy(dtype=np.float64, copy=False)
+        if "_effective_company_base_score" in df.columns
+        else None
+    )
     ai_score = (
         pd.to_numeric(df["ai_company_score"], errors="coerce").to_numpy(
             dtype=np.float64, copy=False
@@ -881,9 +1081,10 @@ def _apply_additive_scoring(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
         ai_score,
         sem,
         preferred_mask,
-        semantic_floor=float(ranking_cfg.get("company_semantic_floor", 0.60)),
+        semantic_floor=float(ranking_cfg.get("company_semantic_floor", 0.45)),
         gem_threshold=float(ranking_cfg.get("hidden_gem_semantic_threshold", 0.70)),
         gem_bonus=float(ranking_cfg.get("hidden_gem_company_bonus", 60)),
+        effective_base_score=effective_base_score,
     )
 
     sen = df["seniority_score"].to_numpy(dtype=np.float64, copy=False)
@@ -932,6 +1133,57 @@ def _apply_additive_scoring(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     df["recency_score"] = recency_score
     df["final_score"] = final_score
     df["is_contract"] = is_contract
+    return df
+
+
+def _compute_prestige_bonus_vectorized(
+    sem: np.ndarray,
+    company_score: np.ndarray,
+    *,
+    gate_semantic: float,
+    alpha: float,
+    baseline_score: float = DEFAULT_COMPANY_SCORE,
+) -> np.ndarray:
+    if alpha <= 0.0:
+        return np.zeros(len(sem), dtype=np.float64)
+    denom = max(1e-9, 100.0 - baseline_score)
+    eligible = (sem >= gate_semantic) & (company_score > baseline_score)
+    return np.where(
+        eligible,
+        alpha * np.minimum(1.0, (company_score - baseline_score) / denom),
+        0.0,
+    )
+
+
+def _apply_prestige_and_tier_d_adjustments(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """Apply Stage-2 gated prestige boost and explicit Tier-D dampener."""
+    n = len(df)
+    if n == 0 or "final_score" not in df.columns:
+        df["prestige_bonus"] = pd.Series(dtype=np.float64)
+        df["tier_d_penalty"] = pd.Series(dtype=np.float64)
+        return df
+
+    ranking_cfg = cfg.get("ranking", {}) or {}
+    gate_sem = float(ranking_cfg.get("prestige_gate_semantic", 0.45))
+    alpha = float(ranking_cfg.get("prestige_boost_alpha", 0.0))
+    tier_d_pen_val = float(ranking_cfg.get("tier_d_penalty", 0.0))
+
+    sem = df["semantic_score"].to_numpy(dtype=np.float64, copy=False)
+    comp = df["company_score"].to_numpy(dtype=np.float64, copy=False)
+    prestige_bonus = _compute_prestige_bonus_vectorized(
+        sem, comp, gate_semantic=gate_sem, alpha=alpha
+    )
+
+    if tier_d_pen_val > 0.0 and "company_tier" in df.columns:
+        is_tier_d = (df["company_tier"] == "tier_d").to_numpy(dtype=bool, copy=False)
+        tier_d_pen = np.where(is_tier_d, tier_d_pen_val, 0.0)
+    else:
+        tier_d_pen = np.zeros(n, dtype=np.float64)
+
+    scores = df["final_score"].to_numpy(dtype=np.float64, copy=False)
+    df["final_score"] = np.clip(scores + prestige_bonus - tier_d_pen, 0.0, 100.0)
+    df["prestige_bonus"] = prestige_bonus
+    df["tier_d_penalty"] = tier_d_pen
     return df
 
 
@@ -1014,15 +1266,48 @@ def _apply_listing_quality(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     return out
 
 
+def _order_by_rank_keys(
+    df: pd.DataFrame, *, include_lane: bool
+) -> pd.DataFrame:
+    if "final_score" not in df.columns or df.empty:
+        return df
+    out = df
+    sort_cols: list[str] = []
+    ascending: list[bool] = []
+    temp_cols: list[str] = []
+
+    if include_lane and "match_lane" in out.columns:
+        out["_match_lane_priority"] = np.where(out["match_lane"] == "primary", 0, 1)
+        sort_cols.append("_match_lane_priority")
+        ascending.append(True)
+        temp_cols.append("_match_lane_priority")
+
+    sort_cols.append("final_score")
+    ascending.append(False)
+
+    if "company_score" in out.columns:
+        sort_cols.append("company_score")
+        ascending.append(False)
+
+    if "date_posted" in out.columns:
+        parsed_dates = pd.to_datetime(out["date_posted"], utc=True, errors="coerce")
+        date_ns = parsed_dates.astype("int64").to_numpy(copy=True)
+        date_ns[parsed_dates.isna().to_numpy(copy=False)] = -(2**62)
+        out["_sort_date_ns"] = date_ns
+        sort_cols.append("_sort_date_ns")
+        ascending.append(False)
+        temp_cols.append("_sort_date_ns")
+
+    ordered = out.sort_values(sort_cols, ascending=ascending, kind="mergesort")
+    if temp_cols:
+        ordered = ordered.drop(columns=temp_cols, errors="ignore")
+    return ordered
+
+
 def _order_match_lanes(df: pd.DataFrame) -> pd.DataFrame:
     if "match_lane" not in df.columns or "final_score" not in df.columns:
         return df
-    out = df
-    out["_match_lane_priority"] = np.where(out["match_lane"] == "primary", 0, 1)
-    return out.sort_values(
-        ["_match_lane_priority", "final_score"],
-        ascending=[True, False],
-    )
+    return _order_by_rank_keys(df, include_lane=True)
 
 
 def _order_ranked_jobs(
@@ -1030,7 +1315,7 @@ def _order_ranked_jobs(
 ) -> pd.DataFrame:
     if prioritize_primary_lane:
         return _order_match_lanes(df)
-    return df.sort_values("final_score", ascending=False)
+    return _order_by_rank_keys(df, include_lane=False)
 
 
 def _finite_float(value: Any, default: float = 0.0) -> float:
@@ -1131,6 +1416,11 @@ def _build_explanation(row: pd.Series | dict[str, Any]) -> dict:
                 row.get("listing_quality_multiplier"), 3, default=1.0
             ),
         },
+        "company_reputation_source": str(
+            row.get("company_reputation_source") or "default"
+        ),
+        "prestige_bonus": _safe_round(row.get("prestige_bonus", 0.0), 2),
+        "tier_d_penalty": _safe_round(row.get("tier_d_penalty", 0.0), 2),
     }
 
 
@@ -1795,15 +2085,13 @@ def _score_candidates_sync(
 
     # Compute lightweight metadata on surviving pool (often 4x smaller already!)
     scorer = CompanyScorer(cfg)
-    static_tiers = _classify_companies_cached(df["company"], scorer)
-    if "ai_company_tier" in df.columns:
-        ai_tiers = df["ai_company_tier"].tolist()
-        company_tiers = [
-            f"tier_{t.casefold()}" if t in {"S", "A", "B", "C"} else static_t
-            for t, static_t in zip(ai_tiers, static_tiers)
-        ]
-    else:
-        company_tiers = static_tiers
+    (
+        company_tiers,
+        effective_base_scores,
+        effective_confs,
+        effective_sources,
+        effective_rationales,
+    ) = _resolve_effective_reputations_batch(df, scorer)
 
     loc_list = df["location"].tolist()
     loc_cache: dict[str, float] = {}
@@ -1828,13 +2116,6 @@ def _score_candidates_sync(
         skills_lo = np.clip(sem_lo * 100.0, 0.0, 100.0)
         skills_hi = np.clip(sem_hi * 100.0 + 12.0, 0.0, 100.0)
 
-        ai_score = (
-            pd.to_numeric(df["ai_company_score"], errors="coerce").to_numpy(
-                dtype=np.float64, copy=False
-            )
-            if "ai_company_score" in df.columns
-            else None
-        )
         preferred_companies = _split_preference_values(
             cfg.get("company_preferences", {}).get("preferred_companies", [])
         )
@@ -1843,27 +2124,29 @@ def _score_candidates_sync(
             if preferred_companies
             else None
         )
-        sem_floor = float(ranking_cfg.get("company_semantic_floor", 0.60))
+        sem_floor = float(ranking_cfg.get("company_semantic_floor", 0.45))
         gem_thresh = float(ranking_cfg.get("hidden_gem_semantic_threshold", 0.70))
         gem_bonus = float(ranking_cfg.get("hidden_gem_company_bonus", 60))
 
         comp_lo = _compute_company_score_vectorized(
             company_tiers,
-            ai_score,
+            None,
             sem_lo,
             preferred_mask,
             semantic_floor=sem_floor,
             gem_threshold=gem_thresh,
             gem_bonus=gem_bonus,
+            effective_base_score=effective_base_scores,
         )
         comp_hi = _compute_company_score_vectorized(
             company_tiers,
-            ai_score,
+            None,
             sem_hi,
             preferred_mask,
             semantic_floor=sem_floor,
             gem_threshold=gem_thresh,
             gem_bonus=gem_bonus,
+            effective_base_score=effective_base_scores,
         )
 
         scfg = ranking_cfg.get("seniority_penalty", {})
@@ -1927,6 +2210,26 @@ def _score_candidates_sync(
         score_lo = base_lo * contract_mult * quality_mult
         score_hi = base_hi * contract_mult * quality_mult
 
+        gate_sem = float(ranking_cfg.get("prestige_gate_semantic", 0.45))
+        prestige_alpha = float(ranking_cfg.get("prestige_boost_alpha", 0.0))
+        tier_d_pen_val = float(ranking_cfg.get("tier_d_penalty", 0.0))
+        pb_lo = _compute_prestige_bonus_vectorized(
+            sem_lo, comp_lo, gate_semantic=gate_sem, alpha=prestige_alpha
+        )
+        pb_hi = _compute_prestige_bonus_vectorized(
+            sem_hi, comp_hi, gate_semantic=gate_sem, alpha=prestige_alpha
+        )
+        if tier_d_pen_val > 0.0:
+            tier_d_pen = np.fromiter(
+                (tier_d_pen_val if t == "tier_d" else 0.0 for t in company_tiers),
+                dtype=np.float64,
+                count=n,
+            )
+        else:
+            tier_d_pen = np.zeros(n, dtype=np.float64)
+        score_lo = np.clip(score_lo + pb_lo - tier_d_pen, 0.0, 100.0)
+        score_hi = np.clip(score_hi + pb_hi - tier_d_pen, 0.0, 100.0)
+
         confirmed_primary = (sem_all >= min_sem) & (role_scores >= 0.75) & (~is_contradictory)
         guaranteed_broader = (sem_all < min_sem) | is_contradictory | (
             (~confirmed_primary) if phrase_checked else np.zeros(n, dtype=bool)
@@ -1977,6 +2280,10 @@ def _score_candidates_sync(
             matched_roles = [matched_roles[i] for i in keep_pos]
             role_methods = [role_methods[i] for i in keep_pos]
             company_tiers = [company_tiers[i] for i in keep_pos]
+            effective_base_scores = effective_base_scores[keep_pos]
+            effective_confs = [effective_confs[i] for i in keep_pos]
+            effective_sources = [effective_sources[i] for i in keep_pos]
+            effective_rationales = [effective_rationales[i] for i in keep_pos]
             loc_weights = loc_weights[keep_pos]
             recency_scores = recency_scores[keep_pos]
             is_contract = is_contract[keep_pos]
@@ -2002,6 +2309,10 @@ def _score_candidates_sync(
         df["match_lane"] = "primary"
 
     df["company_tier"] = company_tiers
+    df["_effective_company_base_score"] = effective_base_scores
+    df["company_reputation_confidence"] = effective_confs
+    df["company_reputation_source"] = effective_sources
+    df["company_reputation_rationale"] = effective_rationales
     df["location_weight"] = loc_weights
     df["recency_score"] = recency_scores
     df["is_contract"] = is_contract
@@ -2035,6 +2346,7 @@ def _score_candidates_sync(
 
     df = _apply_additive_scoring(df, cfg)
     df = _apply_listing_quality(df, cfg)
+    df = _apply_prestige_and_tier_d_adjustments(df, cfg)
     df = _apply_role_lane_cap(df, cfg)
     return df
 
@@ -2139,6 +2451,7 @@ def _finalize_top_n_and_explanations(
             break
 
     top_df = ordered.iloc[kept_positions].reset_index(drop=True)
+    top_df = top_df.drop(columns=["_effective_company_base_score"], errors="ignore")
     records = top_df.to_dict("records")
     top_df["explanation"] = [_build_explanation(rec) for rec in records]
     return top_df
@@ -2153,6 +2466,28 @@ def _run_scoring_pipeline_sync(
     prioritize_primary_lane: bool,
     top_n: int = TOP_N,
 ) -> pd.DataFrame:
+    ranking_cfg = cfg.get("ranking", {})
+    min_sem = float(ranking_cfg.get("min_semantic_score", 0.20))
+    rescue_sem = float(ranking_cfg.get("broader_match_semantic_score", 0.18))
+    hard_floor = min(min_sem, rescue_sem)
+    sem_arr = df["semantic_score"].to_numpy(dtype=np.float64, copy=False)
+    viable = sem_arr >= hard_floor
+    if not viable.any():
+        return pd.DataFrame(columns=["final_score"])
+    if not viable.all():
+        df = df.loc[viable].copy()
+        sem_arr = df["semantic_score"].to_numpy(dtype=np.float64, copy=False)
+
+    # Stage-1 fast pre-prune: when viable pool exceeds max_results and at least
+    # max_results candidates meet stage1_semantic_floor, prune < stage1_floor
+    # before heavy regex/skill/YoE scoring (~2.6x faster on 15k corpora while
+    # preserving 100% small-corpus recall).
+    stage1_floor = float(ranking_cfg.get("stage1_semantic_floor", 0.0))
+    if stage1_floor > hard_floor and len(df) > top_n:
+        stage1_mask = sem_arr >= stage1_floor
+        if not stage1_mask.all() and int(stage1_mask.sum()) >= top_n:
+            df = df.loc[stage1_mask].copy()
+
     df = _score_candidates_sync(
         df,
         cfg,
@@ -2179,19 +2514,48 @@ async def score_jobs_for_user(
     distilled_text: str | None = None,
     resume_skills: list[str] | None = None,
     prioritize_primary_lane: bool = True,
+    max_results: int | None = None,
+    low_memory: bool | None = None,
 ) -> pd.DataFrame:
     ctx = build_context(user_id, resume_text, config_overrides)
     cfg = ctx.config
 
+    if low_memory is None:
+        try:
+            from api.config import settings
+
+            user_low_mem = (
+                config_overrides.get("low_memory_mode")
+                if isinstance(config_overrides, dict)
+                else None
+            )
+            effective_low_memory = settings.is_low_memory_mode(user_low_mem)
+        except Exception:
+            effective_low_memory = False
+    else:
+        effective_low_memory = bool(low_memory)
+
     ranking_cfg = cfg.get("ranking", {})
-    embedding_cfg = cfg.get("embeddings", {}).get("text", {})
+    embedding_cfg = cfg.setdefault("embeddings", {})
+    embedding_text_cfg = embedding_cfg.get("text", {})
+    effective_top_n = _resolve_max_results(cfg, top_n=max_results)
+    desc_max_chars = int(
+        ranking_cfg.get(
+            "description_max_chars",
+            embedding_text_cfg.get("max_chars", 12_000),
+        )
+        or 12_000
+    )
+    if effective_low_memory:
+        embedding_cfg["low_memory"] = True
+        desc_max_chars = min(desc_max_chars, LOW_MEMORY_DESCRIPTION_MAX_CHARS)
+        effective_top_n = min(effective_top_n, LOW_MEMORY_MAX_RESULTS)
+    aliases = _configured_company_aliases(cfg)
     df = await load_jobs_dataframe(
         db,
         max_age_days=ranking_cfg.get("max_job_age_days"),
-        description_max_chars=ranking_cfg.get(
-            "description_max_chars",
-            embedding_cfg.get("max_chars", 12_000),
-        ),
+        description_max_chars=desc_max_chars,
+        aliases=aliases,
     )
     if df.empty:
         return pd.DataFrame(columns=["final_score"])
@@ -2210,25 +2574,23 @@ async def score_jobs_for_user(
         distilled_text=distilled_text,
     )
 
-    # Lossless early prune: jobs below min(min_sem, rescue_sem) can never pass
-    # _apply_semantic_gates regardless of target_role_score or skill_overlap.
+    # Lossless early exit before DB feedback lookup: jobs below min(min_sem, rescue_sem)
+    # can never pass _apply_semantic_gates regardless of target_role_score or skill_overlap.
     min_sem = float(ranking_cfg.get("min_semantic_score", 0.20))
     rescue_sem = float(ranking_cfg.get("broader_match_semantic_score", 0.18))
     hard_floor = min(min_sem, rescue_sem)
     sem_arr = df["semantic_score"].to_numpy(dtype=np.float64, copy=False)
-    viable = sem_arr >= hard_floor
-    if not viable.any():
+    if not (sem_arr >= hard_floor).any():
         return pd.DataFrame(columns=["final_score"])
-    if not viable.all():
-        df = df.loc[viable].copy()
 
     # Fetch user feedback (indexed by user_id; skips DB when non-UUID) so exact
     # branch-and-bound pruning accounts for feedback bonuses/penalties too.
     feedback = await _fetch_user_feedback(db, user_id)
 
-    # Funnel Stage 3 & 4: exact branch-and-bound pruning, role fit, skill evidence,
-    # YoE/seniority, vectorized additive scoring, dedup to TOP_N, and explanations
-    # ONLY for surviving <=200 rows — all off the asyncio event loop.
+    # Funnel Stage 3 & 4: viable/stage-1 pruning, exact branch-and-bound pruning,
+    # role fit, skill evidence, YoE/seniority, vectorized additive scoring,
+    # dedup to max_results, and explanations ONLY for surviving rows — all off
+    # the asyncio event loop.
     return await asyncio.to_thread(
         _run_scoring_pipeline_sync,
         df,
@@ -2236,5 +2598,5 @@ async def score_jobs_for_user(
         resume_skills,
         feedback,
         prioritize_primary_lane=prioritize_primary_lane,
-        top_n=TOP_N,
+        top_n=effective_top_n,
     )

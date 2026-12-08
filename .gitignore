@@ -8,6 +8,10 @@
 *.csv
 *.parquet
 *.db
+*.db-wal
+*.db-shm
+*.db.*-backup
+.local_data/
 *.duckdb*
 .benchmark/
 

@@ -11,6 +11,7 @@ import type {
   OnboardingStatus,
   Profile,
   ProfileResponse,
+  ProfileUpdate,
   Run,
   DesktopStatus,
   AutofillFacts,
@@ -261,8 +262,11 @@ export const api = {
 
   profile: {
     get: (token: string) =>
-      request<ProfileResponse & { profile: Profile & { deep_search?: boolean } }>("/api/profile", { token }),
-    patch: (token: string, data: Partial<Profile> & { deep_search?: boolean }) =>
+      request<ProfileResponse & { profile: (Profile & { deep_search?: boolean }) | null }>(
+        "/api/profile",
+        { token },
+      ),
+    patch: (token: string, data: ProfileUpdate) =>
       request<{ status: string }>("/api/profile", {
         method: "PATCH",
         token,

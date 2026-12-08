@@ -169,3 +169,72 @@ test('P1-17: tryHandleChatbot ignores hidden chatbot_Drawer, avoids "No" matchin
   const roleRadioRes = await tryHandleChatbot(page, { skill_experience_years: { Playwright: 4 } }, roleRadioTrace, {});
   assert.equal(roleRadioRes, 'confirmed_text');
 });
+
+test('batched Naukri chatbot completes 5 mixed rounds (text, contenteditable, radio, chip) well under 2000ms', async t => {
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+
+  await page.setContent(`
+    <div class="chatbot_Drawer">
+      <div class="botMsg">What is your total work experience in years?</div>
+      <input type="text" id="chatInput" />
+      <button id="sendBtn" class="sendMsg">Save</button>
+    </div>
+    <script>
+      const drawer = document.querySelector('.chatbot_Drawer');
+      let step = 0;
+      function bindSave(btnId, validator) {
+        document.getElementById(btnId).addEventListener('click', () => {
+          if (validator && !validator()) return;
+          step++;
+          if (step === 1) {
+            drawer.innerHTML = '<div class="botMsg">What is your current CTC in LPA?</div>'
+              + '<div id="ce" contenteditable="true"></div>'
+              + '<div id="wrap" class="send disabled"><div id="save1" class="sendMsg">Save</div></div>';
+            const ce = document.getElementById('ce');
+            ce.addEventListener('input', () => {
+              if (ce.innerText.trim()) document.getElementById('wrap').classList.remove('disabled');
+            });
+            bindSave('save1', () => !document.getElementById('wrap').classList.contains('disabled') && ce.innerText.trim() === '24');
+          } else if (step === 2) {
+            drawer.innerHTML = '<div class="botMsg">Do you have hands-on experience in Playwright?</div>'
+              + '<div role="radiogroup"><div role="radio" id="rYes" aria-checked="false" onclick="this.setAttribute(\\'aria-checked\\',\\'true\\')">Yes</div>'
+              + '<div role="radio" id="rNo" aria-checked="false" onclick="this.setAttribute(\\'aria-checked\\',\\'true\\')">No</div></div>'
+              + '<button id="save2" class="sendMsg">Save</button>';
+            bindSave('save2', () => document.getElementById('rYes').getAttribute('aria-checked') === 'true');
+          } else if (step === 3) {
+            drawer.innerHTML = '<div class="botMsg">What is your notice period?</div>'
+              + '<div class="chipInDrawer" id="c15">15 Days</div><div class="chipInDrawer" id="c30">30 Days</div>';
+            document.getElementById('c30').addEventListener('click', () => {
+              step++;
+              drawer.innerHTML = '<div class="botMsg">What is your current city?</div>'
+                + '<input type="text" id="cityInput" /><button id="save4" class="sendMsg">Save</button>';
+              bindSave('save4', () => document.getElementById('cityInput').value.trim() === 'Pune');
+            });
+          } else if (step === 5) {
+            drawer.innerHTML = '<div class="botMsg">You have successfully applied to "Senior SDET"</div>';
+          }
+        });
+      }
+      bindSave('sendBtn', () => document.getElementById('chatInput').value.trim() === '6');
+    </script>
+  `);
+
+  const facts = {
+    experience_years: 6,
+    current_ctc_lpa: 24,
+    notice_days: 30,
+    notice_period_label: '30 days',
+    city: 'Pune',
+    skill_experience_years: { Playwright: 4 },
+  };
+  const trace = [];
+  const start = Date.now();
+  const outcome = await tryHandleChatbot(page, facts, trace);
+  const elapsedMs = Date.now() - start;
+
+  assert.equal(outcome, 'confirmed_text');
+  assert.equal(trace.filter(entry => entry.resolvedAnswer).length, 5);
+  assert.ok(elapsedMs < 2000, `Expected <2000ms for 5 mixed rounds, took ${elapsedMs}ms`);
+});

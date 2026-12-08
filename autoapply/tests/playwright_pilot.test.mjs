@@ -18,6 +18,10 @@ import {
   validatePilotCommand,
 } from '../scripts/playwright_pilot.mjs';
 import { buildCompatArgv } from '../scripts/nikita_playwright_pilot.mjs';
+import {
+  assertPrivateFilePermissions,
+  parseWindowsIcaclsOutput,
+} from '../autoapply/file_permissions.mjs';
 
 test('parsePilotArgs parses CLI flags and derives capturesDir and ledgerPath from --pilot-dir', () => {
   const parsed = parsePilotArgs([
@@ -360,11 +364,61 @@ test('createStageCapture in full mode writes 0o600 PNGs via buffer and strips qu
   assert.ok(pngFile);
   assert.ok(jsonFile);
 
-  const mode = statSync(join(capturesDir, pngFile)).mode & 0o777;
-  assert.equal(mode, 0o600);
+  assertPrivateFilePermissions(join(capturesDir, pngFile));
 
   const metadata = JSON.parse(readFileSync(join(capturesDir, jsonFile), 'utf8'));
   assert.equal(metadata.url, 'https://www.hirist.com/j/sdet-12345');
+});
+
+test('assertPrivateFilePermissions verifies Windows icacls private ACLs and rejects Everyone/Users grants', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'win-acl-check-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const samplePath = join(dir, 'sample.png');
+  // Create file via existing capture path helper or plain write
+  const fakePrivateIcacls = [
+    'C:\\Users\\alice\\AppData\\Local\\Temp\\pilot\\sample.png NT AUTHORITY\\SYSTEM:(I)(F)',
+    '                                                          BUILTIN\\Administrators:(I)(F)',
+    '                                                          DESKTOP-WIN\\alice:(I)(F)',
+    '',
+    'Successfully processed 1 files; Failed processing 0 files',
+  ].join('\r\n');
+  const fakeBroadIcacls = [
+    'C:\\Shared\\sample.png BUILTIN\\Users:(I)(RX)',
+    '                       DESKTOP-WIN\\alice:(I)(F)',
+    '                       Everyone:(R)',
+    '',
+    'Successfully processed 1 files; Failed processing 0 files',
+  ].join('\r\n');
+
+  const parsedPrivate = parseWindowsIcaclsOutput(fakePrivateIcacls, { currentUser: 'alice' });
+  assert.equal(parsedPrivate.isPrivate, true);
+  assert.equal(parsedPrivate.broadAllows.length, 0);
+  assert.equal(parsedPrivate.hasCurrentUserGrant, true);
+
+  const parsedBroad = parseWindowsIcaclsOutput(fakeBroadIcacls, { currentUser: 'alice' });
+  assert.equal(parsedBroad.isPrivate, false);
+  assert.equal(parsedBroad.broadAllows.length, 2);
+
+  // Exercise assertPrivateFilePermissions Windows branch with mocked icacls
+  const existingFile = resolve('package.json');
+  const ok = assertPrivateFilePermissions(existingFile, {
+    platform: 'win32',
+    currentUser: 'alice',
+    execFileSyncFn: () => fakePrivateIcacls,
+  });
+  assert.equal(ok.platform, 'win32');
+  assert.equal(ok.acl.isPrivate, true);
+
+  assert.throws(
+    () =>
+      assertPrivateFilePermissions(existingFile, {
+        platform: 'win32',
+        currentUser: 'alice',
+        execFileSyncFn: () => fakeBroadIcacls,
+      }),
+    /broad Windows ACL access/
+  );
+  assert.equal(typeof samplePath, 'string');
 });
 
 test('redactForStdout redacts value_preview in filledFields/filled_fields and redactErrorText strips PII/queries', () => {

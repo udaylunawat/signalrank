@@ -2,7 +2,7 @@
 import {mkdirSync,realpathSync,existsSync,chmodSync} from 'node:fs';
 import {resolve,dirname,sep} from 'node:path';
 import {chromium} from './browser_runtime.mjs';
-import {browserOptions} from './browser_config.mjs';
+import {browserOptions,getLowMemoryChromiumArgs,resolveLowMemoryMode} from './browser_config.mjs';
 
 export function privateProfile(profileDir='private/naukri-playwright-profile'){
  const root=resolve('private');mkdirSync(root,{recursive:true,mode:0o700});const actualRoot=realpathSync(root);
@@ -14,17 +14,22 @@ export function privateProfile(profileDir='private/naukri-playwright-profile'){
  mkdirSync(target,{recursive:true,mode:0o700});chmodSync(target,0o700);return target;
 }
 
-export async function openSession({profileDir,storageState,headless=false,serviceWorkers='allow'}={}){
- const options=browserOptions({headless});
+export async function openSession({profileDir,storageState,headless=false,serviceWorkers='allow',lowMemory,env=process.env,totalMemBytes}={}){
+ const lowMemoryMode=resolveLowMemoryMode({lowMemory,env,totalMemBytes});
+ const effectiveServiceWorkers=lowMemoryMode.enabled?'block':serviceWorkers;
+ const options=browserOptions({headless,env,lowMemory:lowMemoryMode.enabled,totalMemBytes});
+ if(lowMemoryMode.enabled){
+  options.args=[...new Set([...(options.args??[]),...getLowMemoryChromiumArgs()])];
+ }
  if(storageState){
   // An explicitly supplied Playwright state file is consumed locally by the API.
   const browser=await chromium.launch(options);
-  try{const context=await browser.newContext({storageState,serviceWorkers});return {context,version:browser.version(),mode:'provided_storage_state',close:()=>browser.close()};}
+  try{const context=await browser.newContext({storageState,serviceWorkers:effectiveServiceWorkers});return {context,version:browser.version(),mode:'provided_storage_state',lowMemoryMode,close:()=>browser.close()};}
   catch(error){await browser.close();throw error;}
  }
  const path=privateProfile(profileDir);
- const context=await chromium.launchPersistentContext(path,{...options,serviceWorkers});
- return {context,version:context.browser()?.version()??'unknown',mode:'dedicated_persistent_profile',close:()=>context.close()};
+ const context=await chromium.launchPersistentContext(path,{...options,serviceWorkers:effectiveServiceWorkers});
+ return {context,version:context.browser()?.version()??'unknown',mode:'dedicated_persistent_profile',lowMemoryMode,close:()=>context.close()};
 }
 
 export async function authenticated(page){

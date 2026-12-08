@@ -23,9 +23,18 @@ function isAllowedPortalUrl(rawUrl, allowedHosts) {
   }
 }
 
+const INTERNAL_ID_START = 900000000;
+
 export async function openApprovedCdpBridge(
   upstreamUrl,
-  { timeoutMs = 180000, probeTimeoutMs = 1500, allowedHosts = null, log = () => {} } = {},
+  {
+    timeoutMs = 180000,
+    probeTimeoutMs = 1500,
+    probeRetries = 1,
+    probeRetryDelayMs = 150,
+    allowedHosts = null,
+    log = () => {},
+  } = {},
 ) {
   const endpoint = assertLoopbackEndpoint(upstreamUrl);
   const allowedHostSet = allowedHosts ? new Set([...allowedHosts].map(h => String(h).toLowerCase())) : null;
@@ -47,6 +56,7 @@ export async function openApprovedCdpBridge(
   });
 
   const internalWaiters = new Map();
+  const expiredInternalIds = new Map();
   let clientSocket = null;
   let handshakeActive = true;
   const inflight = new Map();
@@ -55,32 +65,89 @@ export async function openApprovedCdpBridge(
   const responsiveTargetIds = new Set();
   const unresponsiveTargetIds = new Set();
   const ignoredSessionIds = new Set();
-  let nextInternalId = 900000000;
+  let nextInternalId = INTERNAL_ID_START;
+
+  function recordExpiredInternal(id, method) {
+    expiredInternalIds.set(id, { method, expiredAt: Date.now() });
+    if (expiredInternalIds.size > 512) {
+      const oldestKey = expiredInternalIds.keys().next().value;
+      if (oldestKey !== undefined) expiredInternalIds.delete(oldestKey);
+    }
+  }
 
   function fireAndForget(method, params = {}, sessionId = undefined) {
     if (upstream.readyState !== 1) return;
     const id = ++nextInternalId;
     internalWaiters.set(id, { method, resolve: () => {}, reject: () => {} });
     const payload = sessionId ? { id, sessionId, method, params } : { id, method, params };
-    upstream.send(JSON.stringify(payload));
+    try {
+      upstream.send(JSON.stringify(payload));
+    } catch {
+      internalWaiters.delete(id);
+    }
   }
 
-  function sendInternal(method, params = {}, { sessionId, waitMs = timeoutMs } = {}) {
+  function sendInternal(method, params = {}, { sessionId, waitMs = timeoutMs, signal } = {}) {
     const id = ++nextInternalId;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+      };
+      const settleResolve = val => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         internalWaiters.delete(id);
-        reject(Error(`Timed out on ${method}`));
+        resolve(val);
+      };
+      const settleReject = (err, { expired = false } = {}) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        internalWaiters.delete(id);
+        if (expired) recordExpiredInternal(id, method);
+        reject(err);
+      };
+      const onAbort = () => {
+        settleReject(Error(`Aborted ${method}`), { expired: true });
+      };
+      const timer = setTimeout(() => {
+        settleReject(Error(`Timed out on ${method}`), { expired: true });
       }, waitMs);
+
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+      if (upstream.readyState !== 1) {
+        settleReject(Error(`Upstream CDP socket not open for ${method}`));
+        return;
+      }
+
       internalWaiters.set(id, {
         method,
-        resolve: val => { clearTimeout(timer); resolve(val); },
-        reject: err => { clearTimeout(timer); reject(err); },
+        resolve: settleResolve,
+        reject: err => settleReject(err),
       });
       const payload = sessionId ? { id, sessionId, method, params } : { id, method, params };
-      upstream.send(JSON.stringify(payload));
+      try {
+        upstream.send(JSON.stringify(payload));
+      } catch (err) {
+        settleReject(err);
+      }
     });
   }
+
+  upstream.once('close', () => {
+    for (const waiter of [...internalWaiters.values()]) {
+      waiter.reject(Error(`Upstream CDP closed while waiting on ${waiter.method}`));
+    }
+    internalWaiters.clear();
+  });
 
   function shouldAllowRootTarget(targetInfo) {
     if (!targetInfo) return false;
@@ -104,6 +171,23 @@ export async function openApprovedCdpBridge(
       internalWaiters.delete(msg.id);
       if (msg.error) waiter.reject(Error(`${waiter.method}: ${msg.error.message ?? 'CDP error'}`));
       else waiter.resolve(msg.result);
+      return;
+    }
+
+    // Discard late replies for timed-out/aborted internal probes so they never leak to Playwright.
+    if (
+      msg.id !== undefined
+      && (expiredInternalIds.has(msg.id)
+        || (typeof msg.id === 'number' && msg.id > INTERNAL_ID_START))
+    ) {
+      const expiredEntry = expiredInternalIds.get(msg.id);
+      expiredInternalIds.delete(msg.id);
+      if (expiredEntry?.method === 'Target.attachToTarget' && msg.result?.sessionId) {
+        const lateSessionId = msg.result.sessionId;
+        ignoredSessionIds.add(lateSessionId);
+        fireAndForget('Target.detachFromTarget', { sessionId: lateSessionId });
+      }
+      log({ status: 'cdp_late_probe_reply_discarded', id: msg.id, method: expiredEntry?.method ?? 'internal' });
       return;
     }
 
@@ -151,26 +235,48 @@ export async function openApprovedCdpBridge(
   const portalCandidates = [];
   for (const info of targetsResult?.targetInfos ?? []) {
     typeCounts[info.type ?? 'unknown'] = (typeCounts[info.type ?? 'unknown'] ?? 0) + 1;
-    if (info.type === 'page' && isAllowedPortalUrl(info.url, allowedHostSet)) {
+    if (info.type === 'page' && info.targetId && isAllowedPortalUrl(info.url, allowedHostSet)) {
       portalCandidates.push(info.targetId);
     }
   }
 
-  if (portalCandidates.length > 0) {
-    await Promise.all(portalCandidates.map(async targetId => {
+  async function probeSingleTarget(targetId) {
+    const maxAttempts = Math.max(1, 1 + Math.max(0, Number(probeRetries) || 0));
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       let probeSession = null;
+      const controller = new AbortController();
       try {
-        const attached = await sendInternal('Target.attachToTarget', { targetId, flatten: true }, { waitMs: probeTimeoutMs });
+        const attached = await sendInternal(
+          'Target.attachToTarget',
+          { targetId, flatten: true },
+          { waitMs: probeTimeoutMs, signal: controller.signal },
+        );
         probeSession = attached?.sessionId ?? null;
         if (!probeSession) throw Error('No sessionId');
-        await sendInternal('Page.getFrameTree', {}, { sessionId: probeSession, waitMs: probeTimeoutMs });
+        ignoredSessionIds.add(probeSession);
+        await sendInternal(
+          'Page.getFrameTree',
+          {},
+          { sessionId: probeSession, waitMs: probeTimeoutMs, signal: controller.signal },
+        );
         responsiveTargetIds.add(targetId);
+        return;
       } catch {
-        unresponsiveTargetIds.add(targetId);
+        controller.abort();
+        if (attempt + 1 < maxAttempts && probeRetryDelayMs > 0) {
+          await new Promise(resolve => setTimeout(resolve, probeRetryDelayMs));
+        }
       } finally {
-        if (probeSession) fireAndForget('Target.detachFromTarget', { sessionId: probeSession });
+        if (probeSession) {
+          fireAndForget('Target.detachFromTarget', { sessionId: probeSession });
+        }
       }
-    }));
+    }
+    unresponsiveTargetIds.add(targetId);
+  }
+
+  if (portalCandidates.length > 0) {
+    await Promise.allSettled(portalCandidates.map(targetId => probeSingleTarget(targetId)));
   }
 
   log({

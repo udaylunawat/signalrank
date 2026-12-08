@@ -200,17 +200,32 @@ async function attachPdfViaTrigger(page, trigger, resume) {
     await clickWithOverlayGuard(page, trigger.first());
     const chooser = await chooserPromise;
     if (chooser) {
+      const resumeFileName = basename(resume.path);
       const uploadDone = Promise.race([
         page.waitForResponse(
-          r => ['POST', 'PUT'].includes(r.request().method()) && r.status() < 400 && !/mixpanel|hubspot|google|analytics|segment/i.test(r.url()),
+          r => ['POST', 'PUT'].includes(r.request().method()) && !/mixpanel|hubspot|google|analytics|segment/i.test(r.url()),
           { timeout: 6000 },
-        ).catch(() => null),
+        ).then(r => (r.status() < 400 ? 'http_ok' : null)).catch(() => null),
         page.getByText(/uploaded|updated/i).waitFor({ state: 'visible', timeout: 6000 }).then(() => 'toast').catch(() => null),
+        page.waitForFunction(
+          fn => {
+            const text = String(document.body?.innerText ?? '').replace(/\s+/g, ' ');
+            if (/updating resume|uploading/i.test(text)) return false;
+            return Boolean(
+              (fn && text.includes(fn)) ||
+              /\.(?:pdf|docx?)\s+(?:Change|View|Remove)\b/i.test(text),
+            );
+          },
+          resumeFileName,
+          { timeout: 6000, polling: 25 },
+        ).then(() => 'dom_filename').catch(() => null),
       ]);
-      await chooser.setFiles({ name: basename(resume.path), mimeType: 'application/pdf', buffer: resume.buffer });
+      await chooser.setFiles({ name: resumeFileName, mimeType: 'application/pdf', buffer: resume.buffer });
       const uploadResult = await uploadDone;
       await page.getByText('Updating resume...', { exact: false }).waitFor({ state: 'hidden', timeout: 20000 }).catch(() => null);
-      await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => null);
+      if (uploadResult !== 'dom_filename') {
+        await page.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => null);
+      }
       return { confirmed: Boolean(uploadResult), via: 'filechooser', bytes: resume.buffer.length, shared_profile_asset: true };
     }
     file = page.locator('input[type="file"][accept*=".pdf"], input[type="file"]').first();
