@@ -22,14 +22,15 @@ export async function run(params) {
         // Modern Greenhouse boards sometimes hide the form behind an "Apply" button/tab
         const formVisible = await page.locator('#application_form, input[name*="first_name" i], #first_name').first()
           .isVisible().catch(() => false);
-        if (!formVisible) {
-          const applyBtn = page.locator('#apply_button, button:has-text("Apply"), a:has-text("Apply for this job")').first();
-          if (await applyBtn.isVisible().catch(() => false)) {
-            await applyBtn.click();
-            await page.locator('#application_form, input[name*="first_name" i], #first_name, form').first()
-              .waitFor({ state: 'visible', timeout: 8000 }).catch(() => null);
-          }
+        if (formVisible) return false;
+        const applyBtn = page.locator('#apply_button, button:has-text("Apply"), a:has-text("Apply for this job")').first();
+        if (await applyBtn.isVisible().catch(() => false)) {
+          await applyBtn.click();
+          await page.locator('#application_form, input[name*="first_name" i], #first_name, form').first()
+            .waitFor({ state: 'visible', timeout: 8000 }).catch(() => null);
+          return true;
         }
+        return false;
       },
       submitLocator(page) {
         return resolveFirstMatchingLocator(

@@ -83,7 +83,7 @@ async function startLoopbackFixture(t, handler) {
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
 
-describe('pilot adapters loopback suite', { concurrency: 6 }, () => {
+describe('pilot adapters loopback suite', { concurrency: 3 }, () => {
 before(async () => {
   sharedBrowser = await acquireTestBrowser();
 });

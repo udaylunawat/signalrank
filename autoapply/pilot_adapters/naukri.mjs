@@ -524,6 +524,8 @@ async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, 
 
 export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
   let previousSignature = '';
+  let emptyPromptWaits = 0;
+  let noControlWaits = 0;
   for (let round = 0; round < 12; round++) {
     if (/\/myapply\/saveApply/i.test(page.url())) {
       trace.push({ round, outcome: 'confirmed_save_apply' });
@@ -578,16 +580,26 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
 
     if (controlType === 'none') {
       stepLog.note = 'no_controls_wait';
+      noControlWaits += 1;
+      if (noControlWaits >= 4) {
+        return 'unverified_questionnaire';
+      }
       await drawer.locator('input, textarea, [contenteditable="true"], [role="radio"], [role="checkbox"], [class*="chip"]')
-        .first().waitFor({ state: 'visible', timeout: 500 }).catch(() => null);
+        .first().waitFor({ state: 'visible', timeout: 350 }).catch(() => null);
       continue;
     }
+    noControlWaits = 0;
 
     if (!questionText) {
       stepLog.note = 'greeting_only_wait';
-      await waitForChatbotStepUpdate(page, { prevBotMsgCount: 0, prevSignature: '', timeout: 500 }).catch(() => null);
+      emptyPromptWaits += 1;
+      if (emptyPromptWaits >= 2) {
+        return 'unverified_questionnaire';
+      }
+      await waitForChatbotStepUpdate(page, { prevBotMsgCount: 0, prevSignature: '', timeout: 250 }).catch(() => null);
       continue;
     }
+    emptyPromptWaits = 0;
 
     const signature = `${questionText}::${controlType}::${optionLabels.join('|')}`;
     if (questionText && signature === previousSignature) {
@@ -846,7 +858,7 @@ async function clickApplyButton(page, applyLocator) {
   const target = await idBtn.count() > 0 ? idBtn : applyLocator.first();
   await target.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
   try {
-    await target.click({ timeout: 5000 });
+    await target.click({ timeout: 400 });
   } catch {
     await target.evaluate(el => {
       el.scrollIntoView({ block: 'center', inline: 'center' });
@@ -1134,7 +1146,7 @@ export async function run({
         return;
       }
       await rateGovernor?.waitIfCoolingDown?.('naukri');
-      await page.goto('https://www.naukri.com/mnjuser/profile', { waitUntil: 'load', timeout: 45000 });
+      await page.goto('https://www.naukri.com/mnjuser/profile', { waitUntil: 'domcontentloaded', timeout: 45000 });
       recordGates(await pauseForHumanGate(page, {
         site: 'naukri',
         stage: 'resume_upload',
@@ -1201,19 +1213,19 @@ export async function run({
       if (!evidence.resume_upload?.skipped) {
         await rateGovernor?.waitIfCoolingDown?.('naukri');
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      }
-      recordGates(await pauseForHumanGate(page, {
-        site: 'naukri',
-        stage: 'final_job_validation',
-        jobUrl: job.url,
-        requestHandover,
-        reloadUrl: job.url,
-        notReadyMessage: 'Naukri login or setup is required',
-        rateGovernor,
-      }));
-      const fresh = await inspectJob(page, job, command.expectedTitle);
-      if (fresh.status !== 'native_apply_entry') {
-        throw Error('Naukri posting switched away from native Apply');
+        recordGates(await pauseForHumanGate(page, {
+          site: 'naukri',
+          stage: 'final_job_validation',
+          jobUrl: job.url,
+          requestHandover,
+          reloadUrl: job.url,
+          notReadyMessage: 'Naukri login or setup is required',
+          rateGovernor,
+        }));
+        const fresh = await inspectJob(page, job, command.expectedTitle);
+        if (fresh.status !== 'native_apply_entry') {
+          throw Error('Naukri posting switched away from native Apply');
+        }
       }
     });
     const resolvedApply = await resolveControlWithLadder(page, {

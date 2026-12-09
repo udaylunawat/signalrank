@@ -385,7 +385,7 @@ describe('Simplify Copilot & ATS pure-logic unit tests', () => {
   });
 });
 
-describe('Simplify-first Playwright 127.0.0.1 loopback integration tests', { concurrency: 6 }, () => {
+describe('Simplify-first Playwright 127.0.0.1 loopback integration tests', { concurrency: 3 }, () => {
   let sharedBrowser;
   before(async () => {
     sharedBrowser = await acquireTestBrowser();

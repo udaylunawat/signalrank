@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { availableParallelism } from 'node:os';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,7 +36,6 @@ function parseArgs(argv) {
     }
     if (token.startsWith('-')) {
       flags.push(token);
-      // Forward value token for flags taking a separate argument
       if (
         (token === '--test-concurrency' || token === '--test-name-pattern' ||
           token === '--test-reporter' || token === '--test-reporter-destination' ||
@@ -53,31 +52,44 @@ function parseArgs(argv) {
   return { flags, files, hasConcurrencyFlag };
 }
 
-function needsSharedBrowser(testFiles) {
-  if (process.env.AUTOAPPLY_TEST_BROWSER_WS_ENDPOINT) return false;
-  if (process.env.AUTOAPPLY_DISABLE_SHARED_BROWSER === '1') return false;
+function countBrowserTestFiles(testFiles) {
+  if (process.env.AUTOAPPLY_TEST_BROWSER_WS_ENDPOINTS || process.env.AUTOAPPLY_TEST_BROWSER_WS_ENDPOINT) {
+    return 0;
+  }
+  if (process.env.AUTOAPPLY_DISABLE_SHARED_BROWSER === '1') return 0;
+  let count = 0;
   for (const file of testFiles) {
     const abs = resolve(REPO_ROOT, file);
     try {
-      if (!statSync(abs).isFile()) return true;
+      if (!statSync(abs).isFile()) {
+        count += 1;
+        continue;
+      }
       const src = readFileSync(abs, 'utf8');
-      if (BROWSER_IMPORT_RE.test(src)) return true;
+      if (BROWSER_IMPORT_RE.test(src)) count += 1;
     } catch {
-      return true;
+      count += 1;
     }
   }
-  return false;
+  return count;
 }
 
-async function launchSharedBrowserServer() {
+async function launchBrowserServerPool(poolSize) {
+  if (poolSize <= 0) return [];
   const [{ chromium }, { browserOptions }] = await Promise.all([
     import('../autoapply/browser_runtime.mjs'),
     import('../autoapply/browser_config.mjs'),
   ]);
-  return chromium.launchServer({
+  const launchOpts = {
     ...browserOptions({ headless: true }),
     host: '127.0.0.1',
-  });
+  };
+  const settled = await Promise.allSettled(
+    Array.from({ length: poolSize }, () => chromium.launchServer(launchOpts)),
+  );
+  return settled
+    .filter(item => item.status === 'fulfilled' && item.value)
+    .map(item => item.value);
 }
 
 async function main() {
@@ -85,19 +97,29 @@ async function main() {
   const targetFiles = files.length > 0 ? files : discoverDefaultTestFiles();
 
   const cpuCount = typeof availableParallelism === 'function' ? availableParallelism() : 4;
-  const optimalConcurrency = Math.min(Math.max(4, cpuCount), 10);
+  const maxPoolSize = Math.min(8, Math.max(4, cpuCount - 2));
+  const browserFiles = countBrowserTestFiles(targetFiles);
+  const poolSize = Math.min(browserFiles, maxPoolSize);
+  const optimalConcurrency = Math.min(Math.max(4, maxPoolSize), 8);
 
-  let browserServer = null;
+  let browserServers = [];
+  let poolDir = null;
   const childEnv = { ...process.env };
 
-  if (needsSharedBrowser(targetFiles)) {
+  if (poolSize > 0) {
     try {
-      browserServer = await launchSharedBrowserServer();
-      childEnv.AUTOAPPLY_TEST_BROWSER_WS_ENDPOINT = browserServer.wsEndpoint();
+      browserServers = await launchBrowserServerPool(poolSize);
+      if (browserServers.length > 0) {
+        const endpoints = browserServers.map(srv => srv.wsEndpoint());
+        poolDir = mkdtempSync(join(tmpdir(), 'autoapply-browser-pool-'));
+        childEnv.AUTOAPPLY_TEST_BROWSER_WS_ENDPOINTS = endpoints.join(',');
+        childEnv.AUTOAPPLY_TEST_BROWSER_WS_ENDPOINT = endpoints[0];
+        childEnv.AUTOAPPLY_TEST_BROWSER_POOL_DIR = poolDir;
+      }
     } catch {
       // Graceful fallback: if Chromium cannot launch in a restricted environment,
       // proceed so non-browser tests still execute cleanly.
-      browserServer = null;
+      browserServers = [];
     }
   }
 
@@ -105,10 +127,15 @@ async function main() {
   const cleanup = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    if (browserServer) {
-      const srv = browserServer;
-      browserServer = null;
-      await srv.close().catch(() => null);
+    if (browserServers.length > 0) {
+      const servers = browserServers;
+      browserServers = [];
+      await Promise.allSettled(servers.map(srv => srv.close().catch(() => null)));
+    }
+    if (poolDir) {
+      const dirToRemove = poolDir;
+      poolDir = null;
+      try { rmSync(dirToRemove, { recursive: true, force: true }); } catch {}
     }
   };
 

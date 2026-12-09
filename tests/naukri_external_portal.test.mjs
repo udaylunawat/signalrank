@@ -347,7 +347,7 @@ test('resolveExternalPortalRedirect handles static URL, popup tab, same-tab navi
   assert.equal(sameTabRes.targetPage, sameTabPage);
 });
 
-describe('loopback browser external portal handoffs', { concurrency: 4 }, () => {
+describe('loopback browser external portal handoffs', { concurrency: 2 }, () => {
   let sharedBrowser;
   before(async () => {
     sharedBrowser = await acquireTestBrowser();

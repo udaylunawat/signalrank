@@ -111,7 +111,7 @@ async function startLoopback(t, handler) {
   };
 }
 
-describe('ATS adapters loopback suite', { concurrency: 6 }, () => {
+describe('ATS adapters loopback suite', { concurrency: 3 }, () => {
 before(async () => {
   sharedBrowser = await acquireTestBrowser();
 });

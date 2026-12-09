@@ -999,7 +999,7 @@ export async function runSimplifyFirstPass(page, {
     );
     const stepMs = Math.max(15, Math.min(40, Number(pollIntervalMs) || SIMPLIFY_DEFAULT_POLL_MS));
 
-    settled = await page.evaluate(({
+    const settleResult = await page.evaluate(({
       rootSelectors,
       initDigest,
       initEvents,
@@ -1122,6 +1122,11 @@ export async function runSimplifyFirstPass(page, {
       firstChangeTimeout: effectiveFirstChange,
       tickMs: stepMs,
     }).catch(() => false);
+    settled = Boolean(
+      settleResult === true ||
+      settleResult?.settled === true ||
+      (settleResult?.isDone === true && !settleResult?.isBusy),
+    );
   } finally {
     await cleanupActivityObserver(page);
   }

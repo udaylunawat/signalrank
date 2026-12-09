@@ -44,7 +44,7 @@ async function startLoopbackMultiPortal(t, handler) {
   };
 }
 
-describe('autonomous pilot suite', { concurrency: 4 }, () => {
+describe('autonomous pilot suite', { concurrency: 2 }, () => {
 after(async () => {
   if (sharedBrowserPromise) {
     const browser = await sharedBrowserPromise.catch(() => null);

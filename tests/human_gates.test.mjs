@@ -85,7 +85,7 @@ async function startLoopbackFixture(t, handler) {
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
 
-describe('human gates loopback suite', { concurrency: 4 }, () => {
+describe('human gates loopback suite', { concurrency: 2 }, () => {
 before(async () => {
   sharedBrowser = await acquireTestBrowser();
 });
