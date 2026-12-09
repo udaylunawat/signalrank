@@ -269,8 +269,8 @@ export function normalizeHiringCafeItem(raw) {
 function extractJobsArrayFromApiPayload(payload) {
   if (!payload || typeof payload !== 'object') return [];
   if (Array.isArray(payload)) return payload;
-  for (const key of ['results', 'jobs', 'hits', 'data', 'items']) {
-    if (Array.isArray(payload[key])) return payload[key];
+  for (const key of ['ssrHits', 'results', 'jobs', 'hits', 'data', 'items']) {
+    if (Array.isArray(payload[key]) && payload[key].length > 0) return payload[key];
   }
   return [];
 }
@@ -385,18 +385,36 @@ export async function discoverHiringCafeJobs({
   page.on('response', onResponse);
   try {
     await page.goto(feedUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await Promise.race([
-      apiCapturedPromise,
-      page.locator('[data-job-id], a[data-apply-url], a[href*="/job/"], a[href*="/viewjob/"], a:has-text("Apply Directly"), button:has-text("Apply Directly"), input[type="password"], [class*="captcha" i], [id*="captcha" i]').first()
-        .waitFor({ state: 'visible', timeout: 12000 })
-        .catch(() => null),
-    ]);
-    // Brief event-driven settle so any in-flight JSON parse callback completes.
+    let nextDataSsrCaptured = false;
+    const nextData = await page.evaluate(() => {
+      const el = document.querySelector('script#__NEXT_DATA__');
+      if (!el?.textContent) return null;
+      try {
+        return JSON.parse(el.textContent);
+      } catch {
+        return null;
+      }
+    }).catch(() => null);
+    const nextDataItems = extractJobsArrayFromApiPayload(nextData?.props?.pageProps);
+    if (nextDataItems.length > 0 && nextDataItems.some(it => it && typeof it === 'object' && (it.apply_url || it.applyUrl || it.job_information || it.v5_processed_job_data))) {
+      capturedApiItems.push(...nextDataItems);
+      nextDataSsrCaptured = true;
+    }
+
     if (capturedApiItems.length === 0) {
       await Promise.race([
         apiCapturedPromise,
-        new Promise(resolve => setTimeout(resolve, 150)),
+        page.locator('[data-job-id], a[data-apply-url], a[href*="/job/"], a[href*="/viewjob/"], a:has-text("Apply Directly"), button:has-text("Apply Directly"), input[type="password"], [class*="captcha" i], [id*="captcha" i]').first()
+          .waitFor({ state: 'visible', timeout: 12000 })
+          .catch(() => null),
       ]);
+      // Brief event-driven settle so any in-flight JSON parse callback completes.
+      if (capturedApiItems.length === 0) {
+        await Promise.race([
+          apiCapturedPromise,
+          new Promise(resolve => setTimeout(resolve, 150)),
+        ]);
+      }
     }
 
     let pagesScanned = 1;
@@ -427,7 +445,7 @@ export async function discoverHiringCafeJobs({
     }
 
     let rawItems = capturedApiItems;
-    let discoverySource = 'passive_api';
+    let discoverySource = nextDataSsrCaptured ? 'next_data_ssr' : 'passive_api';
 
     if (rawItems.length === 0) {
       discoverySource = 'dom_fallback';

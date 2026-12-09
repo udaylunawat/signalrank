@@ -10,6 +10,7 @@ import {
   formatApplyHelp,
   openLoopbackInBrowser,
   parseApplyArgs,
+  probeLoopbackCdpUrl,
   releaseExecutorLock,
   runOneCommandApply,
   runPreflightChecks,
@@ -999,4 +1000,58 @@ test('parseApplyArgs requires --enable-ats for ATS/OpeningsFirst sites and defau
   ], {});
   assert.deepEqual(targetsOnly.sites, []);
   assert.ok(targetsOnly.targetsFile.endsWith('targets.jsonl'));
+});
+
+test('probeLoopbackCdpUrl handles Chrome 136+ 404, rejects non-CDP 404s, and prefers confirmed 200 OK ports', async () => {
+  const cdp404 = await probeLoopbackCdpUrl('http://127.0.0.1:9222', {
+    fetchFn: async () => ({
+      ok: false,
+      status: 404,
+      headers: new Headers({ 'content-type': 'text/html', 'content-length': '0' }),
+      text: async () => '',
+    }),
+  });
+  assert.equal(cdp404, 'ws://127.0.0.1:9222/devtools/browser');
+
+  for (const nonCdpResp of [
+    { ok: false, status: 404, headers: new Headers({ server: 'nginx' }), text: async () => '' },
+    { ok: false, status: 404, headers: new Headers({ 'x-powered-by': 'Express' }), text: async () => '' },
+    { ok: false, status: 404, headers: new Headers({ 'content-type': 'application/json' }), text: async () => '' },
+    { ok: false, status: 404, headers: new Headers({ 'content-type': 'text/html' }), text: async () => '<html>Not Found</html>' },
+    { ok: false, status: 500, headers: new Headers(), text: async () => '' },
+  ]) {
+    const res = await probeLoopbackCdpUrl('http://127.0.0.1:9222', {
+      fetchFn: async () => nonCdpResp,
+    });
+    assert.equal(res, null);
+  }
+
+  const prioritized = await probeLoopbackCdpUrl('http://127.0.0.1:9222', {
+    fetchFn: async (url) => {
+      if (url.includes(':9222/')) {
+        return {
+          ok: false,
+          status: 404,
+          headers: new Headers({ 'content-type': 'text/html', 'content-length': '0' }),
+          text: async () => '',
+        };
+      }
+      if (url.includes(':9228/')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:9228/devtools/browser/confirmed-1' }),
+        };
+      }
+      throw new Error('ECONNREFUSED');
+    },
+  });
+  assert.equal(prioritized, 'ws://127.0.0.1:9228/devtools/browser/confirmed-1');
+
+  const cdpRefused = await probeLoopbackCdpUrl('http://127.0.0.1:9222', {
+    fetchFn: async () => {
+      throw new Error('ECONNREFUSED');
+    },
+  });
+  assert.equal(cdpRefused, null);
 });

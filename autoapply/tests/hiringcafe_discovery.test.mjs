@@ -572,3 +572,65 @@ test('classifyAtsDestination promotes Workday to Tier-1 only when promoteWorkday
   assert.equal(promotedRes.tier, 1);
   assert.ok(promotedRes.canonicalKey.startsWith('workday:'));
 });
+
+test('discoverHiringCafeJobs extracts __NEXT_DATA__ props.pageProps.ssrHits with discovery_source=next_data_ssr', async (t) => {
+  const ssrPayload = {
+    props: {
+      pageProps: {
+        ssrHits: [
+          {
+            id: 'ssr-gh-1',
+            apply_url: 'https://job-boards.greenhouse.io/acme/jobs/12345',
+            job_information: { title: 'Staff SDET' },
+            v5_processed_job_data: {
+              core_job_title: 'Staff SDET',
+              company_name: 'Acme Corp',
+              workplace_type: 'Remote',
+              formatted_workplace_location: 'Remote',
+            },
+          },
+          {
+            id: 'ssr-wd-2',
+            apply_url: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/QA-Lead_JR202',
+            job_information: { title: 'QA Lead' },
+            v5_processed_job_data: {
+              core_job_title: 'QA Lead',
+              company_name: 'Acme Corp',
+              workplace_type: 'Hybrid',
+              formatted_workplace_location: 'Bengaluru, India',
+            },
+          },
+        ],
+      },
+    },
+  };
+
+  const attachRoute = await startLoopback(t, (reqUrl) => {
+    if (reqUrl.pathname === '/' || reqUrl.pathname === '/classic') {
+      return {
+        body: `<!doctype html><html><head></head><body><main>HiringCafe SSR</main><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(ssrPayload)}</script></body></html>`,
+      };
+    }
+    return { status: 404, body: 'not found' };
+  });
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['hiring.cafe']);
+
+  const report = await discoverHiringCafeJobs({
+    context,
+    searchUrl: 'https://hiring.cafe/classic',
+    limit: 10,
+    maxPages: 1,
+    promoteWorkdayToAutomated: true,
+    tier1Only: true,
+  });
+
+  assert.equal(report.discovery_source, 'next_data_ssr');
+  assert.equal(report.jobs.length, 2);
+  assert.equal(report.jobs[0].ats, 'greenhouse');
+  assert.equal(report.jobs[0].tier, 1);
+  assert.equal(report.jobs[1].ats, 'workday');
+  assert.equal(report.jobs[1].tier, 1);
+});

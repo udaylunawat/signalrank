@@ -740,6 +740,21 @@ export function openLoopbackInBrowser(
   return { opened: true, url: safeUrl, platform };
 }
 
+async function isChrome136Cdp404Response(resp) {
+  if (resp?.status !== 404) return false;
+  const headers = resp.headers;
+  const getHeader = name => (typeof headers?.get === 'function' ? headers.get(name) : null);
+  if (getHeader('server') || getHeader('x-powered-by')) return false;
+  const contentType = getHeader('content-type');
+  if (contentType && !contentType.toLowerCase().includes('text/html')) return false;
+  const contentLength = getHeader('content-length');
+  if (contentLength !== null && contentLength !== undefined && contentLength !== '' && Number(contentLength) !== 0) {
+    return false;
+  }
+  const body = typeof resp.text === 'function' ? await resp.text().catch(() => '') : '';
+  return body.trim().length === 0;
+}
+
 export async function probeLoopbackCdpUrl(
   cdpUrl = DEFAULT_CDP_URL,
   { fetchFn = fetch, timeoutMs = 800 } = {},
@@ -752,6 +767,7 @@ export async function probeLoopbackCdpUrl(
     // Keep default 9222.
   }
   const ports = [...new Set([preferredPort, 9222, 9228])];
+  let fallbackWsUrl = null;
   for (const port of ports) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -762,6 +778,10 @@ export async function probeLoopbackCdpUrl(
         if (typeof data?.webSocketDebuggerUrl === 'string' && data.webSocketDebuggerUrl.startsWith('ws://')) {
           return data.webSocketDebuggerUrl;
         }
+      } else if (!fallbackWsUrl && await isChrome136Cdp404Response(resp)) {
+        // Chrome 136+ native remote debugging (chrome://inspect/#remote-debugging)
+        // serves ws://127.0.0.1:<port>/devtools/browser directly and returns 404 on /json/version.
+        fallbackWsUrl = `ws://127.0.0.1:${port}/devtools/browser`;
       }
     } catch {
       // Port not listening.
@@ -769,7 +789,7 @@ export async function probeLoopbackCdpUrl(
       clearTimeout(timer);
     }
   }
-  return null;
+  return fallbackWsUrl;
 }
 
 function formatReadinessSummary(readiness, sites = DEFAULT_APPLY_SITES) {

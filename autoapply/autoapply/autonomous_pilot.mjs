@@ -1131,6 +1131,7 @@ export async function runAutonomousBatch({
             page: hcPage,
             searchUrl: command.searchUrls?.hiringcafe,
             searchState: command.hiringCafeSearchState,
+            query: command.query ?? undefined,
             ledgerPath,
             limit: hcBudget,
             maxPages: command.maxPages ?? 3,
