@@ -4,11 +4,11 @@ export { chromium };
 
 const LOOPBACK_WS_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
-export function getValidatedTestBrowserEndpoint(env = process.env) {
-  const raw = String(env?.AUTOAPPLY_TEST_BROWSER_WS_ENDPOINT ?? '').trim();
-  if (!raw) return null;
+function validateLoopbackWsEndpoint(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return null;
   try {
-    const parsed = new URL(raw);
+    const parsed = new URL(trimmed);
     if (!['ws:', 'wss:'].includes(parsed.protocol)) return null;
     if (parsed.username || parsed.password) return null;
     if (!LOOPBACK_WS_HOSTS.has(parsed.hostname.toLowerCase())) return null;
@@ -16,6 +16,20 @@ export function getValidatedTestBrowserEndpoint(env = process.env) {
   } catch {
     return null;
   }
+}
+
+export function getValidatedTestBrowserEndpoint(env = process.env) {
+  const rawPool = String(env?.AUTOAPPLY_TEST_BROWSER_WS_ENDPOINTS ?? '').trim();
+  if (rawPool) {
+    const valid = rawPool
+      .split(',')
+      .map(validateLoopbackWsEndpoint)
+      .filter(Boolean);
+    if (valid.length > 0) {
+      return valid[process.pid % valid.length];
+    }
+  }
+  return validateLoopbackWsEndpoint(env?.AUTOAPPLY_TEST_BROWSER_WS_ENDPOINT);
 }
 
 /**

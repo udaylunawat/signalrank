@@ -284,7 +284,7 @@ export async function run({
       }
       await rateGovernor?.waitIfCoolingDown?.('hirist');
       await page.goto(`${hiristOrigin}/registration/addPersonalDetails`, {
-        waitUntil: 'load', timeout: 45000,
+        waitUntil: 'domcontentloaded', timeout: 45000,
       });
       recordGates(await pauseForHumanGate(page, {
         site: 'hirist',
@@ -364,10 +364,10 @@ export async function run({
       await apply.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
       const clickApply = async () => {
         try {
-          await apply.click({ timeout: 5000 });
+          await apply.click({ timeout: 400 });
         } catch {
           try {
-            await apply.click({ force: true, timeout: 4000 });
+            await apply.click({ force: true, timeout: 400 });
           } catch {
             await apply.evaluate(el => {
               el.scrollIntoView({ block: 'center', inline: 'center' });

@@ -152,16 +152,18 @@ export function normalizeSelectorList(selectorOrList, fallback = []) {
 
 export async function resolveFirstMatchingLocator(page, selectorOrList, { visible = false } = {}) {
   const selectors = normalizeSelectorList(selectorOrList);
-  for (const sel of selectors) {
-    const loc = page.locator(sel).first();
-    const count = await loc.count().catch(() => 0);
-    if (count > 0) {
-      if (!visible || await loc.isVisible().catch(() => false)) {
-        return loc;
+  if (selectors.length === 0) return page.locator('body').first();
+  if (selectors.length === 1) return page.locator(selectors[0]).first();
+  const locators = selectors.map(sel => page.locator(sel).first());
+  const counts = await Promise.all(locators.map(loc => loc.count().catch(() => 0)));
+  for (let i = 0; i < locators.length; i += 1) {
+    if (counts[i] > 0) {
+      if (!visible || await locators[i].isVisible().catch(() => false)) {
+        return locators[i];
       }
     }
   }
-  return page.locator(selectors[0] || 'body').first();
+  return locators[0];
 }
 
 export async function resolveAtsDeterministicField(field, atsFacts) {
@@ -625,15 +627,24 @@ async function openComboboxAndReadOptions(page, locator) {
   return [...new Set(options)];
 }
 
-async function fillSingleAtsField(page, field, value) {
+async function fillSingleAtsField(page, field, value, { deferExtensionRace = false } = {}) {
   const locator = page.locator(`[data-autoapply-field="${field.fieldId}"]`);
   const valStr = normalize(value);
 
   if (field.type === 'text' || field.type === 'textarea') {
     await locator.first().fill(valStr);
-    const readback = normalize(await locator.first().inputValue());
+    let readback = normalize(await locator.first().inputValue());
     if (readback !== valStr) {
-      throw Error(`ATS field readback mismatch on "${field.label}"`);
+      if (deferExtensionRace) {
+        // An async browser extension overlay may have overwritten the field mid-fill;
+        // defer repair & fail-closed verification to verifyAndRepairFilledFields.
+        return valStr;
+      }
+      await locator.first().fill(valStr);
+      readback = normalize(await locator.first().inputValue());
+      if (readback !== valStr) {
+        throw Error(`ATS field readback mismatch on "${field.label}"`);
+      }
     }
     return readback;
   }
@@ -1045,6 +1056,8 @@ export async function fillAtsFieldsSimplifyFirst({
     try { recordOpenRouterMappingHitsBatch(ledgerPath, pendingOpenRouterHits); } catch {}
   }
 
+  const deferExtensionRace = Boolean(simplifyPass.detected);
+
   // Tier 4: Fill residual resolved fields & handover unresolved required fields
   for (const field of fields) {
     if (simplifyHandledIds.has(field.fieldId)) continue;
@@ -1110,7 +1123,9 @@ export async function fillAtsFieldsSimplifyFirst({
       res = { value: normalize(provided), source: 'handover' };
     }
 
-    const written = await fillControl(page, field, res.value);
+    const written = fillControl === fillSingleAtsField
+      ? await fillSingleAtsField(page, field, res.value, { deferExtensionRace })
+      : await fillControl(page, field, res.value);
     autoapplyFilledCount += 1;
     filledRecords.push({ field, expectedValue: written });
     filledSummary.push({
@@ -1216,30 +1231,32 @@ export async function runTier1AtsApplication({
 
     // 3. Adapter-specific preparation (e.g. click Apply tab on Ashby/Greenhouse or navigate to /apply on Lever)
     if (typeof hooks.prepareForm === 'function') {
-      await hooks.prepareForm(page, { command });
+      const preparedChanged = await hooks.prepareForm(page, { command });
 
-      // Re-check account wall & human gate after opening application form/tab
-      const postOpenWall = await detectAccountCreationWall(page, { site, expectedHost: hooks.expectedHost });
-      if (postOpenWall.detected) {
-        upsertAssistedAtsQueueItems(ledgerPath, [{
-          key: job.key,
-          source: site,
-          ats: postOpenWall.ats || 'account_wall',
-          title: command.expectedTitle,
-          apply_url: postOpenWall.url || command.jobUrl,
-          reason: postOpenWall.reason || 'account_creation_wall',
-          status: 'manual_apply_recommended',
-        }]);
-        throw Error(`Account creation or Tier-2 ATS wall detected (${postOpenWall.reason}); routed to assisted queue`);
+      // Only re-check account wall & human gate when prepareForm actually navigated or clicked a tab/button
+      if (preparedChanged !== false) {
+        const postOpenWall = await detectAccountCreationWall(page, { site, expectedHost: hooks.expectedHost });
+        if (postOpenWall.detected) {
+          upsertAssistedAtsQueueItems(ledgerPath, [{
+            key: job.key,
+            source: site,
+            ats: postOpenWall.ats || 'account_wall',
+            title: command.expectedTitle,
+            apply_url: postOpenWall.url || command.jobUrl,
+            reason: postOpenWall.reason || 'account_creation_wall',
+            status: 'manual_apply_recommended',
+          }]);
+          throw Error(`Account creation or Tier-2 ATS wall detected (${postOpenWall.reason}); routed to assisted queue`);
+        }
+
+        await pauseForHumanGate(page, {
+          site,
+          stage: 'form_ready',
+          jobUrl: command.jobUrl,
+          requestHandover,
+          rateGovernor,
+        });
       }
-
-      await pauseForHumanGate(page, {
-        site,
-        stage: 'form_ready',
-        jobUrl: command.jobUrl,
-        requestHandover,
-        rateGovernor,
-      });
     }
 
     // 4. Suitability gate (min salary / excluded company / title / contract / experience)

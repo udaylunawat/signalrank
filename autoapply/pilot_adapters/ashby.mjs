@@ -22,17 +22,18 @@ export async function run(params) {
         const hasForm = await page.locator(
           '.ashby-application-form-field-entry, input[name="_systemfield_name"], input[name="_systemfield_email"]',
         ).first().isVisible().catch(() => false);
-        if (!hasForm) {
-          const applyTab = page.locator(
-            'button:has-text("Apply for this Job"), a:has-text("Apply for this Job"), button:has-text("Application"), a[href*="/application"]',
-          ).first();
-          if (await applyTab.isVisible().catch(() => false)) {
-            await applyTab.click();
-            await page.locator(
-              '.ashby-application-form-field-entry, input[name="_systemfield_name"], form',
-            ).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
-          }
+        if (hasForm) return false;
+        const applyTab = page.locator(
+          'button:has-text("Apply for this Job"), a:has-text("Apply for this Job"), button:has-text("Application"), a[href*="/application"]',
+        ).first();
+        if (await applyTab.isVisible().catch(() => false)) {
+          await applyTab.click();
+          await page.locator(
+            '.ashby-application-form-field-entry, input[name="_systemfield_name"], form',
+          ).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
+          return true;
         }
+        return false;
       },
       submitLocator(page) {
         return resolveFirstMatchingLocator(

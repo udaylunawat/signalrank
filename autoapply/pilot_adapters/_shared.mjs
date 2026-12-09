@@ -1199,7 +1199,7 @@ export async function resolveExternalPortalRedirect({
 
   try {
     try {
-      await targetLocator.click({ timeout: 5000 });
+      await targetLocator.click({ timeout: 400 });
     } catch {
       await targetLocator.evaluate(el => {
         el.scrollIntoView({ block: 'center', inline: 'center' });

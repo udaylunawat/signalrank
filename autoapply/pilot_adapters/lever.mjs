@@ -37,20 +37,20 @@ export async function run(params) {
       async prepareForm(page) {
         const hasForm = await page.locator('input[name="resume"], input[name="name"], form.application-form').first()
           .isVisible().catch(() => false);
-        if (!hasForm) {
-          const applyLink = page.locator('a[href*="/apply"], a:has-text("Apply for this job"), button:has-text("Apply for this job")').first();
-          if (await applyLink.isVisible().catch(() => false)) {
-            await applyLink.click();
-            await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
-          } else {
-            const target = ensureLeverApplyUrl(page.url());
-            if (target !== page.url()) {
-              await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 });
-            }
+        if (hasForm) return false;
+        const applyLink = page.locator('a[href*="/apply"], a:has-text("Apply for this job"), button:has-text("Apply for this job")').first();
+        if (await applyLink.isVisible().catch(() => false)) {
+          await applyLink.click();
+          await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
+        } else {
+          const target = ensureLeverApplyUrl(page.url());
+          if (target !== page.url()) {
+            await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 });
           }
         }
         await page.locator('input[name="name"], input[name="email"], form').first()
           .waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
+        return true;
       },
       async afterResumeUpload(page) {
         // Wait for Lever's resume-parse loading spinner to disappear before filling verified facts

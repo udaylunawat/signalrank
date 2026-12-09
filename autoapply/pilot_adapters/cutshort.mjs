@@ -44,12 +44,12 @@ async function clickWithOverlayGuard(page, locator, { timeout = 8000 } = {}) {
   await dismissTransientOverlays(page);
   await scrollCenter(locator);
   try {
-    await locator.click({ timeout });
+    await locator.click({ timeout: Math.min(timeout, 400) });
   } catch {
     await dismissTransientOverlays(page);
     await scrollCenter(locator);
     try {
-      await locator.click({ force: true, timeout: Math.min(timeout, 5000) });
+      await locator.click({ force: true, timeout: Math.min(timeout, 1500) });
     } catch {
       await locator.evaluate(el => {
         el.scrollIntoView({ block: 'center', inline: 'center' });
@@ -203,37 +203,80 @@ async function verifyJob(page, job, expectedTitle, { ledgerPath = null, allowLoo
   return { mode: 'native', locator: resolved.locator, externalPreview: null };
 }
 
-async function attachPdfViaTrigger(page, trigger, resume) {
+async function attachPdfViaTrigger(page, trigger, resume, { hasFallback = false } = {}) {
+  const isUploadReq = req => ['POST', 'PUT'].includes(req.method()) && !/mixpanel|hubspot|google|analytics|segment/i.test(req.url());
+  const createUploadWatcher = (maxMs, { idleNoReqMs = 200, matchCutshortOnly = false } = {}) => {
+    let sawRequest = false;
+    let settled = false;
+    let resolveDone;
+    const donePromise = new Promise(r => { resolveDone = r; });
+    const finish = val => {
+      if (settled) return;
+      settled = true;
+      resolveDone(val);
+    };
+    const onReq = req => {
+      if (!isUploadReq(req)) return;
+      if (matchCutshortOnly && !req.url().includes('cutshort')) return;
+      sawRequest = true;
+    };
+    const onRes = res => {
+      const req = res.request();
+      if (!isUploadReq(req) || res.status() >= 400) return;
+      if (matchCutshortOnly && !res.url().includes('cutshort')) return;
+      sawRequest = true;
+      finish(res);
+    };
+    page.on('request', onReq);
+    page.on('response', onRes);
+    const toastPromise = page.getByText(/uploaded|updated/i).waitFor({ state: 'visible', timeout: maxMs })
+      .then(() => finish('toast')).catch(() => null);
+    let maxTimer = null;
+    let idleTimer = null;
+    const waitResult = async () => {
+      try {
+        maxTimer = setTimeout(() => finish(null), maxMs);
+        maxTimer.unref?.();
+        idleTimer = setTimeout(async () => {
+          if (settled || sawRequest) return;
+          const stillUpdating = await page.getByText(/updating resume|uploading/i).first().isVisible().catch(() => false);
+          if (!stillUpdating && !sawRequest) finish(null);
+        }, idleNoReqMs);
+        idleTimer.unref?.();
+        return await donePromise;
+      } finally {
+        if (idleTimer) clearTimeout(idleTimer);
+        if (maxTimer) clearTimeout(maxTimer);
+        page.off('request', onReq);
+        page.off('response', onRes);
+        void toastPromise;
+      }
+    };
+    return { waitResult };
+  };
+
   let file = page.locator('input[type="file"][accept*=".pdf"], input[type="file"]').first();
   if (await file.count() === 0 && trigger && await trigger.count() > 0) {
-    const chooserPromise = page.waitForEvent('filechooser', { timeout: 4000 }).catch(() => null);
+    const chooserTimeout = hasFallback ? 450 : 2500;
+    const chooserPromise = page.waitForEvent('filechooser', { timeout: chooserTimeout }).catch(() => null);
     await clickWithOverlayGuard(page, trigger.first());
     const chooser = await chooserPromise;
     if (chooser) {
-      const uploadDone = Promise.race([
-        page.waitForResponse(
-          r => ['POST', 'PUT'].includes(r.request().method()) && r.status() < 400 && !/mixpanel|hubspot|google|analytics|segment/i.test(r.url()),
-          { timeout: 6000 },
-        ).catch(() => null),
-        page.getByText(/uploaded|updated/i).waitFor({ state: 'visible', timeout: 6000 }).then(() => 'toast').catch(() => null),
-      ]);
+      const watcher = createUploadWatcher(6000, { idleNoReqMs: 180 });
       await chooser.setFiles({ name: basename(resume.path), mimeType: 'application/pdf', buffer: resume.buffer });
-      const uploadResult = await uploadDone;
-      await page.getByText('Updating resume...', { exact: false }).waitFor({ state: 'hidden', timeout: 20000 }).catch(() => null);
+      const uploadResult = await watcher.waitResult();
+      const updatingLoc = page.getByText('Updating resume...', { exact: false }).first();
+      if (await updatingLoc.isVisible().catch(() => false)) {
+        await updatingLoc.waitFor({ state: 'hidden', timeout: 20000 }).catch(() => null);
+      }
       return { confirmed: Boolean(uploadResult), via: 'filechooser', bytes: resume.buffer.length, shared_profile_asset: true };
     }
     file = page.locator('input[type="file"][accept*=".pdf"], input[type="file"]').first();
   }
-  await file.waitFor({ state: 'attached', timeout: 15000 });
-  const uploadDone = Promise.race([
-    page.waitForResponse(
-      r => r.url().includes('cutshort') && ['POST', 'PUT'].includes(r.request().method()) && r.status() < 400,
-      { timeout: 15000 },
-    ).catch(() => null),
-    page.getByText(/uploaded|updated/i).waitFor({ state: 'visible', timeout: 15000 }).then(() => 'toast').catch(() => null),
-  ]);
+  await file.waitFor({ state: 'attached', timeout: hasFallback ? 300 : 15000 });
+  const watcher = createUploadWatcher(15000, { idleNoReqMs: 180, matchCutshortOnly: true });
   await file.setInputFiles({ name: basename(resume.path), mimeType: 'application/pdf', buffer: resume.buffer });
-  const uploadResult = await uploadDone;
+  const uploadResult = await watcher.waitResult();
   const selected = await file.evaluate(input => [...input.files].map(item => ({ name: item.name, size: item.size })));
   if (selected.length !== 1 || selected[0].size !== resume.buffer.length ||
       selected[0].name !== basename(resume.path)) {
@@ -297,7 +340,7 @@ async function uploadResumeOnCutshort(page, resume, {
   jobUrl = null,
   recordGates = null,
 } = {}) {
-  await page.goto('https://cutshort.io/profile/candidate-dashboard', { waitUntil: 'load', timeout: 45000 });
+  await page.goto('https://cutshort.io/profile/candidate-dashboard', { waitUntil: 'domcontentloaded', timeout: 45000 });
   const gateRes = await pauseForHumanGate(page, {
     site: 'cutshort',
     stage: 'resume_upload',
@@ -325,19 +368,19 @@ async function uploadResumeOnCutshort(page, resume, {
   const logger = attachUploadResponseLogger(page);
   try {
     const updateBtn = page.getByRole('button', { name: /^Update resume$/i }).filter({ visible: true });
+    const editLink = page.locator('a[href*="/profile/edit-signal/"]').first();
+    const hasEditLink = await editLink.count() > 0;
     if (await page.locator('input[type="file"]').count() > 0 || await updateBtn.count() > 0) {
       try {
-        const res = await attachPdfViaTrigger(page, updateBtn, resume);
+        const res = await attachPdfViaTrigger(page, updateBtn, resume, { hasFallback: hasEditLink });
         return { ...res, responses: await logger.stop() };
       } catch (err) {
-        const editLink = page.locator('a[href*="/profile/edit-signal/"]').first();
-        if (await editLink.count() === 0) throw err;
+        if (!hasEditLink) throw err;
       }
     }
-    const editLink = page.locator('a[href*="/profile/edit-signal/"]').first();
-    if (await editLink.count() === 0) throw Error('Cutshort resume upload control unavailable');
+    if (!hasEditLink) throw Error('Cutshort resume upload control unavailable');
     const href = await editLink.getAttribute('href');
-    await page.goto(new URL(href, 'https://cutshort.io').toString(), { waitUntil: 'load', timeout: 45000 });
+    await page.goto(new URL(href, 'https://cutshort.io').toString(), { waitUntil: 'domcontentloaded', timeout: 45000 });
     const changeBtn = page.getByText('Change', { exact: true }).filter({ visible: true });
     const res = await attachPdfViaTrigger(page, changeBtn, resume);
     return { ...res, responses: await logger.stop() };
@@ -1236,7 +1279,6 @@ export async function run({
       if (!evidence.resume_upload?.skipped) {
         await rateGovernor?.waitIfCoolingDown?.('cutshort');
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        await page.waitForLoadState('load', { timeout: 10000 }).catch(() => null);
       }
       recordGates(await pauseForHumanGate(page, {
         site: 'cutshort',
@@ -1278,7 +1320,7 @@ export async function run({
         timeout: 25000,
       });
       if (outcome === 'all_jobs_redirect') {
-        await page.waitForLoadState('load', { timeout: 10000 }).catch(() => null);
+        await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => null);
         const allJobsApply = page.getByRole('button', { name: /^Apply now$/i }).filter({ visible: true }).first();
         await allJobsApply.waitFor({ state: 'visible', timeout: 20000 });
         const detailMatches = await page.evaluate(({ expectedTitle, postingId }) => {
@@ -1428,7 +1470,6 @@ export async function run({
           );
         }
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        await page.waitForLoadState('load', { timeout: 10000 }).catch(() => null);
         const retryVerified = await verifyJob(page, job, command.expectedTitle, { ledgerPath, allowLoopback });
         if (retryVerified.mode !== 'native' || !retryVerified.locator) {
           throw Error('Cutshort posting switched away from native Apply after Step 2 onboarding');
