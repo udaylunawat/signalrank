@@ -682,10 +682,112 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
   const q = normalizeSpaces(questionText).toLowerCase();
   if (!q || !Array.isArray(optionLabels) || optionLabels.length === 0) return null;
   const normalizedOptions = optionLabels.map(opt => normalizeSpaces(opt)).filter(Boolean);
-
-  // Yes/No option handling for explicit boolean/Yes-No candidate facts
   const hasYes = normalizedOptions.find(o => /^yes$/i.test(o));
   const hasNo = normalizedOptions.find(o => /^no$/i.test(o));
+
+  // Relocation options (handles both 2-option Yes/No and 3+ option e.g. ["Yes", "No", "I already live in Bengaluru"])
+  // Excludes compound "currently residing in X or willing to relocate" (handled below) and compound on-site/hybrid/shift clauses.
+  if (/\b(?:relocat(?:e|ing|ion)|open\s+to\s+moving)\b/i.test(q) &&
+      !/\b(?:currently\s+residing|residing\s+in)\b/i.test(q) &&
+      !/\band\b.*\b(?:on-?site|onsite|in-?office|in-?person|hybrid|shift|travel|commut|work\s+from(?:\s+office)?)\b/i.test(q) &&
+      facts.willing_to_relocate != null) {
+    const yn = parseExplicitYesNo(facts.willing_to_relocate);
+    const candCity = normalizeSpaces(facts.city).toLowerCase();
+    const candCityAliases = new Set(candCity ? [candCity] : []);
+    if (candCityAliases.has('bengaluru') || candCityAliases.has('bangalore')) {
+      candCityAliases.add('bengaluru');
+      candCityAliases.add('bangalore');
+    }
+    const alreadyLivingOptRe = /\b(?:already\s+(?:live|reside|based|located|in)|currently\s+(?:residing|living|based|located))\b/i;
+    const candidateLivesInQuestionCity = candCityAliases.size > 0 && [...candCityAliases].some(c =>
+      new RegExp(`(?<![a-z0-9])${escapeRegex(c)}(?![a-z0-9])`, 'i').test(q),
+    );
+    const filteredOptions = normalizedOptions.filter(opt => {
+      if (!alreadyLivingOptRe.test(opt)) return true;
+      if (candCityAliases.size === 0) return false;
+      const optMatchesCandCity = [...candCityAliases].some(c =>
+        new RegExp(`(?<![a-z0-9])${escapeRegex(c)}(?![a-z0-9])`, 'i').test(opt),
+      );
+      if (optMatchesCandCity) return true;
+      // Generic "Yes, currently residing" without a named city only applies when the question asks about the candidate's current city
+      const optNamesOtherLocation = /\b(?:in|at|to)\s+[a-z]{3,}/i.test(opt);
+      return candidateLivesInQuestionCity && !optNamesOtherLocation;
+    });
+    const filteredYes =
+      filteredOptions.find(o => /^yes$/i.test(o)) ||
+      filteredOptions.find(o => /\b(?:willing\s+to\s+relocat|open\s+to\s+relocat|relocat|mov(?:e|ing))\b/i.test(o) && !/\b(?:no|not|unwilling|unable|cannot|can't)\b/i.test(o)) ||
+      filteredOptions.find(o => /^yes\b/i.test(o) && !alreadyLivingOptRe.test(o)) ||
+      (candidateLivesInQuestionCity ? filteredOptions.find(o => alreadyLivingOptRe.test(o)) : null);
+    const filteredNo = filteredOptions.find(o => /^no$/i.test(o));
+    if (yn === 'no') return filteredNo ? [filteredNo] : null;
+    if (yn === 'yes') {
+      const namesTargetDestination = /\b(?:relocat(?:e|ing|ion)|moving)\s+(?:to|in|for)\s+[a-z]/i.test(q);
+      if (!namesTargetDestination) return filteredYes ? [filteredYes] : null;
+      const allowedCities = [
+        facts.city,
+        ...(Array.isArray(facts.relocation_cities) ? facts.relocation_cities : []),
+        ...(Array.isArray(facts.preferred_locations) ? facts.preferred_locations : []),
+      ]
+        .map(c => normalizeSpaces(c).toLowerCase())
+        .filter(Boolean);
+      const expandedCities = new Set(allowedCities);
+      if (expandedCities.has('bengaluru') || expandedCities.has('bangalore')) {
+        expandedCities.add('bengaluru');
+        expandedCities.add('bangalore');
+      }
+      const matchedCity = [...expandedCities].some(city =>
+        new RegExp(`(?<![a-z0-9])${escapeRegex(city)}(?![a-z0-9])`, 'i').test(q),
+      );
+      return (matchedCity && filteredYes) ? [filteredYes] : null;
+    }
+    return null;
+  }
+
+  // Indian Rupee (₹) annual salary range matching
+  if (/\b(?:salary|compensation|ctc|pay)\b/i.test(q) &&
+      !/\bnegotiab/i.test(q) &&
+      !(normalizedOptions.length === 2 && hasYes && hasNo)) {
+    const isExpected = /\b(?:expected|expectation|desired|target|new\s+opportunity)\b/i.test(q);
+    const isCurrent = /\b(?:current|present|last)\b/i.test(q) && !isExpected;
+    const rawTarget = isExpected
+      ? facts.expected_ctc_lpa
+      : (isCurrent ? facts.current_ctc_lpa : (facts.expected_ctc_lpa ?? facts.current_ctc_lpa));
+    const targetLpa = Number(rawTarget);
+    if (Number.isFinite(targetLpa) && targetLpa > 0) {
+      for (const opt of normalizedOptions) {
+        if (!/(?:₹|\brs\.?|\binr\b)/i.test(opt)) continue;
+        if (/\b(?:per\s+month|\/month|\/mo|monthly|per\s+hour|\/hr|hourly)\b/i.test(opt)) continue;
+        const parsedLpa = [];
+        for (const m of opt.matchAll(/(?:(?:₹|\brs\.?|\binr\b)\s*)?(\d[\d,]*(?:\.\d+)?)(?:\s*(lpa|lakhs?|lacs?|l\b|cr(?:ores?)?|k\b))?/gi)) {
+          const rawNum = Number(m[1].replace(/,/g, ''));
+          if (!Number.isFinite(rawNum) || rawNum <= 0) continue;
+          const unit = (m[2] || '').toLowerCase();
+          if (unit) {
+            if (/^(?:lpa|lakhs?|lacs?|l)$/.test(unit)) {
+              parsedLpa.push(rawNum);
+            } else if (/^cr/.test(unit)) {
+              parsedLpa.push(rawNum * 100);
+            } else if (unit === 'k') {
+              parsedLpa.push((rawNum * 1000) / 100000);
+            }
+          } else if (rawNum >= 10000) {
+            parsedLpa.push(rawNum / 100000);
+          }
+        }
+        if (parsedLpa.length >= 2) {
+          const minLpa = Math.min(parsedLpa[0], parsedLpa[1]);
+          const maxLpa = Math.max(parsedLpa[0], parsedLpa[1]);
+          if (targetLpa >= minLpa && targetLpa <= maxLpa) return [opt];
+        } else if (parsedLpa.length === 1) {
+          const valLpa = parsedLpa[0];
+          if (/\b(?:up\s+to|below|under|less\s+than)\b/i.test(opt) && targetLpa <= valLpa) return [opt];
+          if (/(?:\+|\b(?:above|over|more\s+than|at\s+least)\b)/i.test(opt) && targetLpa >= valLpa) return [opt];
+        }
+      }
+    }
+  }
+
+  // Yes/No option handling for explicit boolean/Yes-No candidate facts
   if (normalizedOptions.length === 2 && hasYes && hasNo) {
     if (/\b(?:serving\s*notice|resigned)\b/i.test(q) && facts.serving_notice != null) {
       const yn = parseExplicitYesNo(facts.serving_notice);
@@ -730,31 +832,6 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
       const yn = parseExplicitYesNo(facts.willing_to_relocate);
       if (yn === 'no') return [hasNo];
       if (yn === 'yes') {
-        const allowedCities = [
-          facts.city,
-          ...(Array.isArray(facts.relocation_cities) ? facts.relocation_cities : []),
-          ...(Array.isArray(facts.preferred_locations) ? facts.preferred_locations : []),
-        ]
-          .map(c => normalizeSpaces(c).toLowerCase())
-          .filter(Boolean);
-        const expandedCities = new Set(allowedCities);
-        if (expandedCities.has('bengaluru') || expandedCities.has('bangalore')) {
-          expandedCities.add('bengaluru');
-          expandedCities.add('bangalore');
-        }
-        const matchedCity = [...expandedCities].some(city =>
-          new RegExp(`(?<![a-z0-9])${escapeRegex(city)}(?![a-z0-9])`, 'i').test(q),
-        );
-        return matchedCity ? [hasYes] : null;
-      }
-      return null;
-    }
-    if (/\b(?:relocat(?:e|ing|ion)|open\s+to\s+moving)\b/i.test(q) && facts.willing_to_relocate != null) {
-      const yn = parseExplicitYesNo(facts.willing_to_relocate);
-      if (yn === 'no') return [hasNo];
-      if (yn === 'yes') {
-        const namesTargetDestination = /\b(?:relocat(?:e|ing|ion)|moving)\s+(?:to|in|for)\s+[a-z]/i.test(q);
-        if (!namesTargetDestination) return [hasYes];
         const allowedCities = [
           facts.city,
           ...(Array.isArray(facts.relocation_cities) ? facts.relocation_cities : []),

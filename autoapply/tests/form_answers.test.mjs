@@ -1024,3 +1024,86 @@ test('resolveSkillExperience & compound residing-or-relocate handle live Naukri 
     ['Yes'],
   );
 });
+
+test('relocation option excludes "I already live in Bengaluru" when candidate is in Pune and preserves compound guards', () => {
+  const res = resolveExtendedOptionSelection(
+    'Are you open to relocating to Bengaluru?',
+    ['Yes', 'No', 'I already live in Bengaluru'],
+    { city: 'Pune', willing_to_relocate: true, relocation_cities: ['Pune', 'Bengaluru'] },
+  );
+  assert.deepEqual(res, ['Yes']);
+
+  // Must also exclude "Yes, currently residing" for non-current allowed city and prefer "Yes, willing to relocate"
+  assert.deepEqual(
+    resolveExtendedOptionSelection(
+      'Are you willing to relocate to Bengaluru?',
+      ['Yes, currently residing', 'Yes, willing to relocate', 'No'],
+      { city: 'Pune', willing_to_relocate: 'Yes', relocation_cities: ['Bengaluru', 'Pune'] },
+    ),
+    ['Yes, willing to relocate'],
+  );
+
+  // Compound "currently residing in X or willing to relocate?" must not be hijacked by standalone relocation
+  assert.deepEqual(
+    resolveExtendedOptionSelection(
+      'Are you currently residing in Pune or willing to relocate?',
+      ['Yes', 'No'],
+      { city: 'Pune', willing_to_relocate: false },
+    ),
+    ['Yes'],
+  );
+  assert.equal(
+    resolveExtendedOptionSelection(
+      'Are you currently residing in Bengaluru or willing to relocate?',
+      ['Yes', 'No'],
+      { city: 'Pune', willing_to_relocate: true, relocation_cities: ['Mumbai'] },
+    ),
+    null,
+  );
+  // Standalone relocation with compound on-site clause must fail closed (null)
+  assert.equal(
+    resolveExtendedOptionSelection(
+      'Are you open to relocating to Bengaluru and working on-site?',
+      ['Yes', 'No'],
+      { city: 'Pune', willing_to_relocate: true, relocation_cities: ['Bengaluru'] },
+    ),
+    null,
+  );
+});
+
+test('Indian Rupee annual salary range matching selects matching LPA bracket without false unit division', () => {
+  const res = resolveExtendedOptionSelection(
+    'What is your annual salary expectation for a new opportunity?',
+    ['₹29,05,000 – ₹45,65,000', '₹46,48,000 – ₹53,95,000'],
+    { expected_ctc_lpa: 40 },
+  );
+  assert.deepEqual(res, ['₹29,05,000 – ₹45,65,000']);
+
+  // Second figure without repeated ₹ symbol
+  assert.deepEqual(
+    resolveExtendedOptionSelection(
+      'What is your annual salary expectation?',
+      ['₹29,05,000 – 45,65,000', '₹46,48,000 – 53,95,000'],
+      { expected_ctc_lpa: 40 },
+    ),
+    ['₹29,05,000 – 45,65,000'],
+  );
+
+  // "Above ₹50 LPA" must NOT turn 50 into 0.0005 LPA and falsely match 15 LPA
+  assert.equal(
+    resolveExtendedOptionSelection(
+      'What is your expected salary?',
+      ['Above ₹50 LPA'],
+      { expected_ctc_lpa: 15 },
+    ),
+    null,
+  );
+  assert.deepEqual(
+    resolveExtendedOptionSelection(
+      'What is your expected salary?',
+      ['Above ₹50 LPA'],
+      { expected_ctc_lpa: 55 },
+    ),
+    ['Above ₹50 LPA'],
+  );
+});

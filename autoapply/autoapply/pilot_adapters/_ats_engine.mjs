@@ -224,15 +224,54 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
   if (/\b(?:are\s+you\s+(?:currently\s+)?(?:located|based)\s+in|do\s+you\s+(?:currently\s+)?live\s+in)\b/i.test(label) &&
       atsFacts.city) {
     const cityToken = String(atsFacts.city).trim().toLowerCase();
-    const escapedCity = cityToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (cityToken && new RegExp(`\\b${escapedCity}\\b`, 'i').test(label)) {
+    const cityAliases = new Set(cityToken ? [cityToken] : []);
+    if (cityAliases.has('bengaluru') || cityAliases.has('bangalore')) {
+      cityAliases.add('bengaluru');
+      cityAliases.add('bangalore');
+    }
+    const compoundAndRe = /\band\b.*\b(?:willing|able|open|comfortable|relocat|on-?site|onsite|in-?office|in-?person|hybrid|commut|work\s+from)\b/i;
+    const compoundAndOrRe = /\b(?:and|or)\b.*\b(?:willing|able|open|comfortable|relocat|on-?site|onsite|in-?office|in-?person|hybrid|commut|work\s+from)\b/i;
+    const matchesCandidateCity = [...cityAliases].some(c => {
+      const escaped = c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`\\b${escaped}\\b`, 'i').test(label);
+    });
+    if (matchesCandidateCity) {
+      if (!compoundAndRe.test(label)) {
+        if (isOptionControl) {
+          const opt = matchYesNoOption(field.options, 'Yes');
+          if (opt) return { value: opt, source: 'deterministic_ats:city_match' };
+        } else {
+          return { value: 'Yes', source: 'deterministic_ats:city_match' };
+        }
+      }
+    } else if (!compoundAndOrRe.test(label) &&
+        /\b(?:bengaluru|bangalore|mumbai|delhi|hyderabad|chennai|kolkata|noida|gurugram|gurgaon|pune|ahmedabad|jaipur|kochi|chandigarh|indore|new\s+york|san\s+francisco|london|singapore|dubai)\b/i.test(label)) {
       if (isOptionControl) {
-        const opt = matchYesNoOption(field.options, 'Yes');
-        if (opt) return { value: opt, source: 'deterministic_ats:city_match' };
+        const opt = matchYesNoOption(field.options, 'No');
+        if (opt) return { value: opt, source: 'deterministic_ats:city_mismatch' };
       } else {
-        return { value: 'Yes', source: 'deterministic_ats:city_match' };
+        return { value: 'No', source: 'deterministic_ats:city_mismatch' };
       }
     }
+  }
+  if (/\b(?:on\s+a\s+notice\s+period|serving\s+(?:a\s+)?notice(?:\s+period)?|currently\s+on\s+notice)\b/i.test(label)) {
+    const hasNoticeDays = atsFacts.notice_days != null && Number.isFinite(Number(atsFacts.notice_days));
+    if (hasNoticeDays || atsFacts.last_working_day || atsFacts.notice_end_date) {
+      const isOnNotice = (hasNoticeDays && Number(atsFacts.notice_days) > 0) ||
+        Boolean(atsFacts.last_working_day || atsFacts.notice_end_date);
+      const ans = isOnNotice ? 'Yes' : 'No';
+      if (isOptionControl) {
+        const opt = matchYesNoOption(field.options, ans);
+        if (opt) return { value: opt, source: 'deterministic_ats:notice_period' };
+      } else {
+        return { value: ans, source: 'deterministic_ats:notice_period' };
+      }
+    }
+  }
+  if (!isOptionControl &&
+      /\b(?:if\s+not\s+referred|if\s+none|if\s+not\s+applicable)\b.*\b(?:put|enter|write|type)\s+["']?n\/?a["']?/i.test(label) &&
+      !atsFacts.referrer_name) {
+    return { value: 'N/A', source: 'deterministic_ats:no_referrer_na' };
   }
   if (/\b(?:location|current\s*city|city\s*of\s*residence|where\s*are\s*you\s*based)\b/i.test(label) &&
       !/relocat/i.test(label) && atsFacts.city) {
@@ -406,7 +445,17 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
       return r.width > 0 && r.height > 0;
     };
 
-    let root = null;
+    const isControlVisible = el => {
+      if (isVisible(el)) return true;
+      const t = el?.tagName?.toLowerCase() === 'input' ? (el.type || '').toLowerCase() : '';
+      if (t === 'radio' || t === 'checkbox') {
+        const wrapper = el.closest(
+          'label, .ashby-application-form-input-radio-group-option, [class*="radio-group-option" i], [class*="radioOption" i], [class*="checkbox" i]',
+        );
+        return Boolean(wrapper && isVisible(wrapper));
+      }
+      return false;
+    };
     for (const sel of selectors) {
       const found = document.querySelector(sel);
       if (found) {
@@ -551,16 +600,16 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
       if (inputType === 'file') continue;
       if (el.disabled || el.readOnly) continue;
       if (el.getAttribute('role') === 'combobox') continue;
-      if (!isVisible(el)) continue;
+      if (!isControlVisible(el)) continue;
 
       if (inputType === 'radio') {
         const groupName = el.name || `anon_${seq}`;
         if (seenRadioNames.has(groupName)) continue;
         seenRadioNames.add(groupName);
-        const radios = [...root.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)].filter(isVisible);
+        const radios = [...root.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)].filter(isControlVisible);
         if (radios.length === 0) continue;
         const container = el.closest('fieldset, .application-question, .field, .ashby-application-form-field-entry, .form-group') || el.parentElement;
-        const heading = container?.querySelector('legend, .application-label, .ashby-application-form-question-title, h3, h4, p, label');
+        const heading = container?.querySelector('.ashby-application-form-question-title, label[class*="question-title" i], legend, .application-label, h3, h4, p, label');
         const rawLabel = norm(heading?.innerText || el.name || '');
         const fieldId = `f_${++seq}`;
         const options = [];
@@ -569,6 +618,8 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
           const optLabel = norm(
             (r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`)?.innerText) ||
             r.closest('label')?.innerText ||
+            r.closest('.ashby-application-form-input-radio-group-option, [class*="radio-group-option" i], [class*="radioOption" i]')?.innerText ||
+            r.parentElement?.querySelector('label')?.innerText ||
             r.value ||
             '',
           );
@@ -632,10 +683,16 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
         continue;
       }
 
+      const isLocationAutocomplete = tag === 'input' && inputType === 'text' && Boolean(
+        el.classList?.contains('location-input') ||
+        el.getAttribute('data-qa') === 'location-input' ||
+        el.closest('.application-field, .field, .form-group')?.querySelector('.dropdown-results'),
+      );
       fields.push({
         fieldId,
         type: tag === 'textarea' ? 'textarea' : 'text',
         inputType,
+        isLocationAutocomplete,
         label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
         rawLabel,
         required: isRequiredFor(el, rawLabel),
@@ -676,6 +733,42 @@ async function fillSingleAtsField(page, field, value) {
     const fillVal = (field.type === 'text' && field.inputType === 'number')
       ? (valStr.replace(/(?<=\d),(?=\d)/g, '').match(/-?\d+(?:\.\d+)?/)?.[0] ?? valStr)
       : valStr;
+    if (field.type === 'text' && field.isLocationAutocomplete) {
+      const inp = locator.first();
+      await inp.click();
+      await inp.fill('');
+      await inp.pressSequentially(fillVal, { delay: 30 });
+      const primarySuggestionSel = '.dropdown-results [class*="dropdown-location" i], .dropdown-container [role="option"], .dropdown-results li';
+      const fallbackSuggestionSel = '.dropdown-results div:not(:has(div))';
+      await page.locator(`${primarySuggestionSel}, ${fallbackSuggestionSel}`).locator('visible=true').first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => null);
+      let activeSuggestionSel = primarySuggestionSel;
+      let visibleItems = await page.locator(primarySuggestionSel).locator('visible=true').allInnerTexts().catch(() => []);
+      if (visibleItems.map(t => normalize(t)).filter(Boolean).length === 0) {
+        activeSuggestionSel = fallbackSuggestionSel;
+        visibleItems = await page.locator(fallbackSuggestionSel).locator('visible=true').allInnerTexts().catch(() => []);
+      }
+      const cleaned = visibleItems.map(t => normalize(t)).filter(Boolean);
+      if (cleaned.length > 0) {
+        const lowerVal = fillVal.toLowerCase();
+        const chosenText = cleaned.find(t => t.toLowerCase().includes(lowerVal) && /\bindia\b/i.test(t)) ||
+          cleaned.find(t => t.toLowerCase().includes(lowerVal)) ||
+          cleaned[0];
+        const chosenRe = new RegExp(`^\\s*${chosenText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i');
+        const chosenLoc = page.locator(activeSuggestionSel).locator('visible=true').filter({ hasText: chosenRe }).first();
+        if (await chosenLoc.isVisible().catch(() => false)) {
+          await chosenLoc.click();
+          await page.waitForTimeout(50);
+          const readback = normalize(await inp.inputValue());
+          if (!readback) throw Error(`ATS location autocomplete readback empty on "${field.label}"`);
+          return readback;
+        }
+      }
+      const readback = normalize(await inp.inputValue());
+      if (readback !== fillVal) {
+        throw Error(`ATS field readback mismatch on "${field.label}"`);
+      }
+      return readback;
+    }
     await locator.first().fill(fillVal);
     const readback = normalize(await locator.first().inputValue());
     if (readback !== fillVal) {
@@ -709,8 +802,10 @@ async function fillSingleAtsField(page, field, value) {
       await optLoc.click();
       return match;
     }
-    await locator.first().fill(valStr);
-    await page.locator(optionSel).locator('visible=true').first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => null);
+    await locator.first().click({ force: true });
+    await locator.first().fill('');
+    await locator.first().pressSequentially(valStr, { delay: 35 });
+    await page.locator(optionSel).locator('visible=true').first().waitFor({ state: 'visible', timeout: 3000 }).catch(() => null);
     const visibleOpts = await page.locator(optionSel).evaluateAll(els =>
       els
         .filter(el => {
@@ -753,7 +848,24 @@ async function fillSingleAtsField(page, field, value) {
       }
     }
     if (!chosen) throw Error(`Missing radio option "${match}" for "${field.label}"`);
-    await chosen.check({ force: true });
+    await chosen.check({ force: true }).catch(() => null);
+    if (!await chosen.isChecked()) {
+      await chosen.evaluate(el => {
+        const explicitLabel = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null;
+        const wrappedLabel = el.closest('label');
+        const wrapper = el.closest('.ashby-application-form-input-radio-group-option, [class*="radio-group-option" i], [class*="radioOption" i]');
+        const innerLabel = wrapper?.querySelector('label') || null;
+        const target = explicitLabel || wrappedLabel || innerLabel || wrapper;
+        if (target) target.click();
+      }).catch(() => null);
+    }
+    if (!await chosen.isChecked()) {
+      await chosen.evaluate(el => {
+        const wrapper = el.closest('.ashby-application-form-input-radio-group-option, [class*="radio-group-option" i], [class*="radioOption" i]');
+        if (wrapper) wrapper.click();
+        if (!el.checked) el.click();
+      }).catch(() => null);
+    }
     if (!await chosen.isChecked()) throw Error(`ATS radio readback mismatch on "${field.label}"`);
     return match;
   }

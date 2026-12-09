@@ -16,6 +16,7 @@ import { startDashboardServer } from '../autoapply/dashboard_server.mjs';
 import {
   buildAtsFacts,
   defaultConfirmSubmission,
+  extractAtsFormFields,
   matchBestOption,
   resolveAtsDeterministicField,
   runTier1AtsApplication,
@@ -1503,7 +1504,7 @@ test('resolveAtsDeterministicField handles city yes/no, extended source phrasing
     { label: 'Are you currently located in London?', type: 'select', options: ['Yes', 'No'] },
     facts,
   );
-  assert.equal(londonRes, null);
+  assert.equal(londonRes?.value, 'No');
 
   const sourceRes = await resolveAtsDeterministicField(
     { label: 'How did you learn about this position', type: 'text' },
@@ -1863,4 +1864,296 @@ test('resolveAtsDeterministicField returns null for radio group Contact Phone Nu
     { phone: '+91-9876543210' },
   );
   assert.equal(res, null);
+});
+
+test('resolveAtsDeterministicField handles notice period Yes/No, other-city No, compound-city null, and "if not referred, put N/A"', async () => {
+  const noticeYes = await resolveAtsDeterministicField(
+    { type: 'radio', label: 'Are you on a notice period?', nameAttr: 'notice', idAttr: '', options: ['Yes', 'No'] },
+    { notice_days: 60 },
+  );
+  assert.equal(noticeYes?.value, 'Yes');
+
+  const noticeNo = await resolveAtsDeterministicField(
+    { type: 'radio', label: 'Are you on a notice period?', nameAttr: 'notice', idAttr: '', options: ['Yes', 'No'] },
+    { notice_days: 0 },
+  );
+  assert.equal(noticeNo?.value, 'No');
+
+  const noticeLwdYes = await resolveAtsDeterministicField(
+    { type: 'radio', label: 'Currently serving notice period?', nameAttr: 'notice', idAttr: '', options: ['Yes', 'No'] },
+    { last_working_day: '2026-06-30' },
+  );
+  assert.equal(noticeLwdYes?.value, 'Yes');
+
+  const otherCityNo = await resolveAtsDeterministicField(
+    { type: 'radio', label: 'Do you currently live in Bengaluru, India?', nameAttr: 'city_q', idAttr: '', options: ['Yes', 'No'] },
+    { city: 'Pune' },
+  );
+  assert.equal(otherCityNo?.value, 'No');
+
+  const compoundOtherUnresolved = await resolveAtsDeterministicField(
+    { type: 'radio', label: 'Are you currently located in Bangalore and willing to work on-site?', nameAttr: 'compound', idAttr: '', options: ['Yes', 'No'] },
+    { city: 'Pune' },
+  );
+  assert.equal(compoundOtherUnresolved, null);
+
+  const compoundSameUnresolved = await resolveAtsDeterministicField(
+    { type: 'radio', label: 'Are you currently located in Pune and willing to work on-site?', nameAttr: 'compound_same', idAttr: '', options: ['Yes', 'No'] },
+    { city: 'Pune' },
+  );
+  assert.equal(compoundSameUnresolved, null);
+
+  const naRef = await resolveAtsDeterministicField(
+    { type: 'textarea', label: 'Referred by (If not referred, put N/A)', nameAttr: 'ref', idAttr: '' },
+    { full_name: 'Aarav Sharma' },
+  );
+  assert.equal(naRef?.value, 'N/A');
+});
+
+test('Lever location-input autocomplete types via pressSequentially, clicks leaf .dropdown-results item, and sets #selected-location', async t => {
+  const env = makeEnv(t, { candidate_facts: { city: 'Pune' } });
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<!doctype html><html><body>
+      <h1>Senior Engineer</h1>
+      <form id="application_form" class="application-form">
+        <label for="name">Full name *</label><input id="name" name="name" required />
+        <label for="email">Email *</label><input id="email" type="email" name="email" required />
+        <label>
+          <div class="application-label">Current location ✱</div>
+          <div class="application-field">
+            <input class="location-input" data-qa="location-input" id="location-input" name="location" type="text" required />
+            <input id="selected-location" type="hidden" name="selectedLocation" value="" />
+            <div class="dropdown-container"><div class="dropdown-results" style="display:none"></div></div>
+          </div>
+        </label>
+        <input id="resume" type="file" name="resume" />
+        <button id="submit_app" type="submit">Submit application</button>
+      </form>
+      <script>
+        const inp = document.getElementById('location-input');
+        const sel = document.getElementById('selected-location');
+        const resBox = document.querySelector('.dropdown-results');
+        let keyCount = 0;
+        inp.addEventListener('keydown', () => { keyCount++; });
+        inp.addEventListener('input', () => {
+          if (keyCount >= 2 && inp.value.toLowerCase().includes('pune')) {
+            resBox.style.display = 'block';
+            resBox.innerHTML = '<div class="wrapper"><div class="dropdown-location">Pune, Maharashtra, India</div><div class="dropdown-location">Pune, USA</div></div>';
+            resBox.querySelectorAll('.dropdown-location').forEach(el => {
+              el.addEventListener('click', () => {
+                inp.value = el.textContent;
+                sel.value = el.textContent;
+                resBox.style.display = 'none';
+              });
+            });
+          }
+        });
+      </script>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['jobs.lever.co']);
+
+  const res = await runLever({
+    context,
+    ledgerPath: env.ledgerPath,
+    command: {
+      site: 'lever',
+      jobUrl: 'https://jobs.lever.co/acme/22222222-2222-2222-2222-222222222222/apply',
+      expectedTitle: 'Senior Engineer',
+      execute: true,
+      atsMode: 'draft',
+      leaveDraftOpen: true,
+      batchId: env.batchId,
+      resumePath: env.resume.path,
+      resumeSha256: env.resume.sha256,
+    },
+  });
+  assert.equal(res.status, 'draft_ready', JSON.stringify(res));
+  const openPage = context.pages().find(p => p.url().includes('22222222-2222-2222-2222-222222222222'));
+  assert.equal(await openPage.locator('#location-input').inputValue(), 'Pune, Maharashtra, India');
+  assert.equal(await openPage.locator('#selected-location').inputValue(), 'Pune, Maharashtra, India');
+});
+
+test('Greenhouse React-Select async Location (City)* fires only on keystrokes and populates .select__single-value', async t => {
+  const env = makeEnv(t, { candidate_facts: { city: 'Pune' } });
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<!doctype html><html><body>
+      <h1>Senior Engineer</h1>
+      <form id="application_form">
+        <label for="first_name">First Name *</label><input id="first_name" name="first_name" required />
+        <label for="last_name">Last Name *</label><input id="last_name" name="last_name" required />
+        <label for="email">Email *</label><input id="email" type="email" name="email" required />
+        <div class="field">
+          <label for="candidate-location">Location (City)*</label>
+          <div class="select__control">
+            <div class="select__placeholder">Select...</div>
+            <input id="candidate-location" class="select__input" role="combobox" aria-autocomplete="list" type="text" />
+          </div>
+          <div class="select__menu" style="display:none"></div>
+        </div>
+        <input id="resume" type="file" name="resume" />
+        <button id="submit_app" type="submit">Submit application</button>
+      </form>
+      <script>
+        const inp = document.getElementById('candidate-location');
+        const ctrl = document.querySelector('.select__control');
+        const menu = document.querySelector('.select__menu');
+        let keydownCount = 0;
+        inp.addEventListener('keydown', () => { keydownCount++; });
+        inp.addEventListener('input', () => {
+          if (keydownCount >= 2 && inp.value.toLowerCase().includes('pune')) {
+            setTimeout(() => {
+              menu.style.display = 'block';
+              menu.innerHTML = '<div class="select__option" role="option">Pune, Maharashtra, India</div>';
+              menu.querySelector('.select__option').addEventListener('click', () => {
+                ctrl.querySelector('.select__placeholder')?.remove();
+                const sv = document.createElement('div');
+                sv.className = 'select__single-value';
+                sv.textContent = 'Pune, Maharashtra, India';
+                ctrl.prepend(sv);
+                menu.style.display = 'none';
+              });
+            }, 40);
+          }
+        });
+      </script>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['job-boards.greenhouse.io']);
+
+  const res = await runGreenhouse({
+    context,
+    ledgerPath: env.ledgerPath,
+    command: {
+      site: 'greenhouse',
+      jobUrl: 'https://job-boards.greenhouse.io/acme/jobs/7654321',
+      expectedTitle: 'Senior Engineer',
+      execute: true,
+      atsMode: 'draft',
+      leaveDraftOpen: true,
+      batchId: env.batchId,
+      resumePath: env.resume.path,
+      resumeSha256: env.resume.sha256,
+    },
+  });
+  assert.equal(res.status, 'draft_ready', JSON.stringify(res));
+  const openPage = context.pages().find(p => p.url().includes('7654321'));
+  assert.equal(await openPage.locator('.select__single-value').innerText(), 'Pune, Maharashtra, India');
+});
+
+test('Ashby visually-hidden 0x0 radio group is extracted as required and filled cleanly when deterministic', async t => {
+  const env = makeEnv(t, { candidate_facts: { city: 'Pune' } });
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<!doctype html><html><body>
+      <h1>Senior Engineer</h1>
+      <div class="ashby-application-form-container">
+        <form id="application_form">
+          <input type="file" name="_systemfield_resume" />
+          <label for="_systemfield_name">Name *</label><input id="_systemfield_name" name="_systemfield_name" required />
+          <label for="_systemfield_email">Email *</label><input id="_systemfield_email" type="email" name="_systemfield_email" required />
+          <fieldset class="ashby-application-form-field-entry ashby-application-form-input-radio-group">
+            <label class="ashby-application-form-question-title">Do you currently live in Bengaluru, India? *</label>
+            <div class="ashby-application-form-input-radio-group-option" style="display:block;padding:8px;">
+              <input type="radio" name="q_blr" id="q_blr_yes" value="Yes" style="position:absolute;width:0;height:0;opacity:0;" />
+              <label for="q_blr_yes">Yes</label>
+            </div>
+            <div class="ashby-application-form-input-radio-group-option" style="display:block;padding:8px;">
+              <input type="radio" name="q_blr" id="q_blr_no" value="No" style="position:absolute;width:0;height:0;opacity:0;" />
+              <label for="q_blr_no">No</label>
+            </div>
+          </fieldset>
+          <button type="submit">Submit Application</button>
+        </form>
+      </div>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['jobs.ashbyhq.com']);
+
+  const probePage = await context.newPage();
+  await probePage.goto('https://jobs.ashbyhq.com/acme/33333333-3333-3333-3333-333333333333/application');
+  const extracted = await extractAtsFormFields(probePage);
+  const radioField = extracted.find(f => f.type === 'radio');
+  assert.ok(radioField, `Expected hidden 0x0 radio extracted, got: ${JSON.stringify(extracted)}`);
+  assert.equal(radioField.required, true);
+  assert.deepEqual(radioField.options, ['Yes', 'No']);
+  await probePage.close();
+
+  const res = await runAshby({
+    context,
+    ledgerPath: env.ledgerPath,
+    command: {
+      site: 'ashby',
+      jobUrl: 'https://jobs.ashbyhq.com/acme/33333333-3333-3333-3333-333333333333/application',
+      expectedTitle: 'Senior Engineer',
+      execute: true,
+      atsMode: 'draft',
+      leaveDraftOpen: true,
+      batchId: env.batchId,
+      resumePath: env.resume.path,
+      resumeSha256: env.resume.sha256,
+    },
+  });
+  assert.equal(res.status, 'draft_ready', JSON.stringify(res));
+  const openPage = context.pages().find(p => p.url().includes('33333333-3333-3333-3333-333333333333'));
+  assert.equal(await openPage.locator('#q_blr_no').isChecked(), true);
+});
+
+test('Ashby visually-hidden 0x0 radio group with unresolved compound question stays draft_needs_input (never falsely draft_ready)', async t => {
+  const env = makeEnv(t, { candidate_facts: { city: 'Pune' } });
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<!doctype html><html><body>
+      <h1>Senior Engineer</h1>
+      <div class="ashby-application-form-container">
+        <form id="application_form">
+          <input type="file" name="_systemfield_resume" />
+          <label for="_systemfield_name">Name *</label><input id="_systemfield_name" name="_systemfield_name" required />
+          <label for="_systemfield_email">Email *</label><input id="_systemfield_email" type="email" name="_systemfield_email" required />
+          <fieldset class="ashby-application-form-field-entry ashby-application-form-input-radio-group">
+            <label class="ashby-application-form-question-title">Are you currently in Bangalore and willing to work on-site? *</label>
+            <div class="ashby-application-form-input-radio-group-option" style="display:block;padding:8px;">
+              <input type="radio" name="q_onsite" id="q_onsite_yes" value="Yes" style="position:absolute;width:0;height:0;opacity:0;" />
+              <label for="q_onsite_yes">Yes</label>
+            </div>
+            <div class="ashby-application-form-input-radio-group-option" style="display:block;padding:8px;">
+              <input type="radio" name="q_onsite" id="q_onsite_no" value="No" style="position:absolute;width:0;height:0;opacity:0;" />
+              <label for="q_onsite_no">No</label>
+            </div>
+          </fieldset>
+          <button type="submit">Submit Application</button>
+        </form>
+      </div>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['jobs.ashbyhq.com']);
+
+  const res = await runAshby({
+    context,
+    ledgerPath: env.ledgerPath,
+    command: {
+      site: 'ashby',
+      jobUrl: 'https://jobs.ashbyhq.com/acme/44444444-4444-4444-4444-444444444444/application',
+      expectedTitle: 'Senior Engineer',
+      execute: true,
+      atsMode: 'draft',
+      leaveDraftOpen: true,
+      batchId: env.batchId,
+      resumePath: env.resume.path,
+      resumeSha256: env.resume.sha256,
+    },
+  });
+  assert.equal(res.status, 'draft_needs_input', JSON.stringify(res));
+  assert.equal(res.unresolved_required.length, 1);
+  assert.match(res.unresolved_required[0].label, /Bangalore and willing to work on-site/i);
 });
