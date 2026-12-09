@@ -173,7 +173,7 @@ export async function run({
     const cookieBtn = page.locator('button[data-automation-id="legalNoticeAcceptButton"], button:has-text("Decline")').first();
     if (await cookieBtn.isVisible().catch(() => false)) {
       await cookieBtn.click().catch(() => null);
-      await page.waitForTimeout(100);
+      await cookieBtn.waitFor({ state: 'hidden', timeout: 300 }).catch(() => null);
     }
 
     await assertPageJobSuitability(page, {
@@ -335,7 +335,10 @@ export async function run({
             sha256: resume.sha256,
             shared_profile_asset: false,
           };
-          await page.waitForTimeout(100);
+          const wdBusy = page.locator('[aria-busy="true"], [data-automation-id="loading"]').first();
+          if (await wdBusy.isVisible().catch(() => false)) {
+            await wdBusy.waitFor({ state: 'hidden', timeout: 3000 }).catch(() => null);
+          }
         }
       }
 
@@ -448,18 +451,27 @@ export async function run({
         let submitHttpStatus = null;
         let submitRetryAfter = null;
         try {
+          let resolvePostRes;
+          const postResSeen = new Promise(r => { resolvePostRes = r; });
           const onRes = r => {
             if (r.request().method() === 'POST') {
               submitHttpStatus = r.status();
               const hdrs = typeof r.headers === 'function' ? r.headers() : r.headers;
               submitRetryAfter = hdrs?.['retry-after'] ?? hdrs?.['Retry-After'] ?? null;
+              resolvePostRes();
             }
           };
           page.on('response', onRes);
           try {
             await submitBtn.click();
             await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
-            await page.waitForTimeout(350);
+            await Promise.race([
+              postResSeen,
+              page.waitForFunction(() => Boolean(
+                document.querySelector('[data-automation-id="congratulationsPopup"], [data-automation-id="applicationSubmitted"], [role="alert"], .error, [aria-invalid="true"]') ||
+                /\b(?:thank\s+you\s+for\s+applying|application\s+(?:has\s+been\s+)?(?:submitted|received)|successfully\s+submitted)\b/i.test(document.body?.innerText || ''),
+              ), null, { timeout: 350 }).catch(() => null),
+            ]);
           } finally {
             page.off('response', onRes);
           }
@@ -548,8 +560,28 @@ export async function run({
       }
 
       if (await nextBtn.isVisible().catch(() => false)) {
+        const prevStepSig = await page.evaluate(() => {
+          const h = document.querySelector('h1, h2, h3, [data-automation-id*="step" i]');
+          const fields = document.querySelectorAll('input:not([type="hidden"]), select, textarea');
+          const visibleIds = [];
+          for (const el of fields) {
+            if (el.offsetParent !== null) visibleIds.push(el.id || el.name || el.type);
+          }
+          return `${h?.innerText || ''}::${visibleIds.join(',')}`;
+        }).catch(() => '');
         await nextBtn.click();
-        await page.waitForTimeout(120);
+        await page.waitForFunction((prev) => {
+          const h = document.querySelector('h1, h2, h3, [data-automation-id*="step" i]');
+          const fields = document.querySelectorAll('input:not([type="hidden"]), select, textarea');
+          const visibleIds = [];
+          for (const el of fields) {
+            if (el.offsetParent !== null) visibleIds.push(el.id || el.name || el.type);
+          }
+          const cur = `${h?.innerText || ''}::${visibleIds.join(',')}`;
+          if (cur !== prev) return true;
+          const sub = document.querySelector('button[data-automation-id="bottom-navigation-next-button"], button[type="submit"]');
+          return Boolean(sub && /submit/i.test(sub.innerText || ''));
+        }, prevStepSig, { timeout: 1500 }).catch(() => null);
         continue;
       }
 

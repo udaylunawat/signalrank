@@ -5,6 +5,7 @@ import {
   TIER2_ATS_SITES,
   canonicalJob,
   classifySiteAndUrl,
+  getBlockedAttemptKeys,
   isAttemptKeyBlocked,
   recordPendingUnknownQuestions,
   recordRedirectLineage,
@@ -41,14 +42,14 @@ export const discoveryConfigs = {
 };
 
 const adapters = {
-  hirist: () => import(`./pilot_adapters/hirist.mjs?t=${Date.now()}`),
-  cutshort: () => import(`./pilot_adapters/cutshort.mjs?t=${Date.now()}`),
-  naukri: () => import(`./pilot_adapters/naukri.mjs?t=${Date.now()}`),
-  instahyre: () => import(`./pilot_adapters/instahyre.mjs?t=${Date.now()}`),
-  greenhouse: () => import(`./pilot_adapters/greenhouse.mjs?t=${Date.now()}`),
-  lever: () => import(`./pilot_adapters/lever.mjs?t=${Date.now()}`),
-  ashby: () => import(`./pilot_adapters/ashby.mjs?t=${Date.now()}`),
-  workday: () => import(`./pilot_adapters/workday.mjs?t=${Date.now()}`),
+  hirist: () => import('./pilot_adapters/hirist.mjs'),
+  cutshort: () => import('./pilot_adapters/cutshort.mjs'),
+  naukri: () => import('./pilot_adapters/naukri.mjs'),
+  instahyre: () => import('./pilot_adapters/instahyre.mjs'),
+  greenhouse: () => import('./pilot_adapters/greenhouse.mjs'),
+  lever: () => import('./pilot_adapters/lever.mjs'),
+  ashby: () => import('./pilot_adapters/ashby.mjs'),
+  workday: () => import('./pilot_adapters/workday.mjs'),
 };
 
 async function loadExternalPortalRunner(adapterLoaders = null) {
@@ -60,7 +61,7 @@ async function loadExternalPortalRunner(adapterLoaders = null) {
     return typeof mod === 'function' ? mod : (mod?.runExternalPortalAutofill ?? mod?.run ?? null);
   }
   try {
-    const mod = await import(`./pilot_adapters/_ats_engine.mjs?t=${Date.now()}`);
+    const mod = await import('./pilot_adapters/_ats_engine.mjs');
     if (typeof mod?.runExternalPortalAutofill === 'function') {
       return mod.runExternalPortalAutofill;
     }
@@ -570,13 +571,8 @@ export function buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger
 }
 
 function seenKeysFromLedger(ledger) {
-  const seen = new Set();
-  if (!ledger) return seen;
-  for (const attempt of ledger.playwright_attempts ?? []) {
-    if (attempt?.key && isAttemptKeyBlocked(ledger, attempt.key)) {
-      seen.add(attempt.key);
-    }
-  }
+  if (!ledger) return new Set();
+  const seen = getBlockedAttemptKeys(ledger);
   for (const [site, info] of Object.entries(ledger.sites ?? {})) {
     if (info?.job_url && (info.submissions > 0 || /submit|unconfirmed/i.test(info.status ?? ''))) {
       try { seen.add(canonicalJob(site, info.job_url).key); } catch {}

@@ -220,7 +220,6 @@ async function attachPdfViaTrigger(page, trigger, resume) {
       await chooser.setFiles({ name: basename(resume.path), mimeType: 'application/pdf', buffer: resume.buffer });
       const uploadResult = await uploadDone;
       await page.getByText('Updating resume...', { exact: false }).waitFor({ state: 'hidden', timeout: 20000 }).catch(() => null);
-      await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => null);
       return { confirmed: Boolean(uploadResult), via: 'filechooser', bytes: resume.buffer.length, shared_profile_asset: true };
     }
     file = page.locator('input[type="file"][accept*=".pdf"], input[type="file"]').first();
@@ -659,7 +658,17 @@ async function completeStep2IfPresent(page, cutshortLedger, candidateFacts, resu
           } else {
             await clickWithOverlayGuard(page, declareLabel).catch(() => null);
           }
-          await page.waitForTimeout(250);
+          const declareHandle = await declareLabel.elementHandle().catch(() => null);
+          if (declareHandle) {
+            await page.waitForFunction(({ el, prevClass }) => {
+              const inp = el.querySelector('input[type="checkbox"]');
+              if (inp && inp.checked) return true;
+              const box = el.querySelector('div');
+              if (box && box.getAttribute('aria-checked') === 'true') return true;
+              const curClass = `${el.className || ''}|${box?.className || ''}`;
+              return curClass !== prevClass;
+            }, { el: declareHandle, prevClass: beforeSnapshot.classSignature }, { timeout: 250 }).catch(() => null);
+          }
           const afterSnapshot = await getSnapshot();
           if (
             !afterSnapshot.checked &&
@@ -795,7 +804,6 @@ export async function completeCutshortPostApplyQuestionnaire(page, ledger, ledge
     if (href) {
       threadUrl = new URL(href, 'https://cutshort.io').toString();
       await page.goto(threadUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => null);
-      await page.waitForTimeout(1200);
     }
   } else if (!/candidate-conversations|conversations\/candidate/i.test(page.url())) {
     return { present: false, reason: 'no_conversation_link' };
@@ -991,7 +999,10 @@ export async function completeCutshortPostApplyQuestionnaire(page, ledger, ledge
     const submitBtn = form.getByRole('button', { name: /^Submit$/i }).filter({ visible: true }).first();
     if (await submitBtn.count() > 0) {
       await clickWithOverlayGuard(page, submitBtn).catch(() => submitBtn.evaluate(el => el.click()));
-      await page.waitForTimeout(1500);
+      await Promise.race([
+        submitBtn.waitFor({ state: 'hidden', timeout: 1500 }),
+        form.locator('.input-error-flag').first().waitFor({ state: 'visible', timeout: 1500 }),
+      ]).catch(() => null);
       const stillHasSubmit = await submitBtn.isVisible().catch(() => false);
       const errorFlags = await form.locator('.input-error-flag').filter({ visible: true }).allInnerTexts().catch(() => []);
       report.submitted = !stillHasSubmit && errorFlags.length === 0;

@@ -1,14 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { chromium } from '../autoapply/browser_runtime.mjs';
+import { acquireHeadlessBrowser } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
 import {
   DEFAULT_OVERRIDES_PATH,
   loadSelectorOverrides,
   saveSelectorOverrides,
 } from '../.agents/skills/autoapply/scripts/selector_runtime.mjs';
-import { discoverFixtures, probeHarness } from './loopback_probe.mjs';
+import { scanFilesForPii } from '../.agents/skills/autoapply/scripts/sanitizer.mjs';
+import { discoverFixtures, probeHarness, probeHarnessBatch } from './loopback_probe.mjs';
 import { proposeDeterministicCandidates, proposeExternalCandidates } from './proposer.mjs';
 import {
   appendExperienceEntry,
@@ -56,14 +57,21 @@ export async function runEvolution({
 } = {}) {
   const runId = makeRunId();
   const fixtures = discoverFixtures(fixturesDir);
+  const piiScan = scanFilesForPii(fixtures.flatMap(f => f.files));
   const currentOverrides = loadSelectorOverrides(overridesPath);
   const experienceText = existsSync(experiencePath) ? readFileSync(experiencePath, 'utf8') : '';
   const experienceEntries = parseExperienceMarkdown(experienceText);
 
-  const browser = await chromium.launch(browserOptions({ headless: true }));
+  const browser = await acquireHeadlessBrowser(browserOptions({ headless: true }));
   try {
-    // Step 1: Baseline Probe
-    const baseline = await probeHarness({ fixturesDir, overrides: currentOverrides, browser });
+    // Step 1: Baseline Probe (reuses pre-loaded fixtures & PII scan, parallel across fixtures)
+    const baseline = await probeHarness({
+      fixturesDir,
+      fixtures,
+      piiScan,
+      overrides: currentOverrides,
+      browser,
+    });
 
     // Step 2: Propose candidates (deterministic + optional external Harness² proposer)
     let candidates = [];
@@ -85,15 +93,19 @@ export async function runEvolution({
       });
     }
 
-    // Step 3: Probe every candidate contrastively on the exact same loopback fixtures
-    const probedCandidates = [];
-    for (const candidate of candidates) {
-      const probe = await probeHarness({
-        fixturesDir,
-        overrides: candidate.overrides,
-        browser,
-      });
-      probedCandidates.push({
+    // Step 3: Probe ALL candidates contrastively in a single parallel fixture load pass
+    const probeSummaries = candidates.length > 0
+      ? await probeHarnessBatch({
+          fixturesDir,
+          fixtures,
+          piiScan,
+          overrideList: candidates.map(c => c.overrides),
+          browser,
+        })
+      : [];
+    const probedCandidates = candidates.map((candidate, idx) => {
+      const probe = probeSummaries[idx];
+      return {
         id: candidate.id,
         source: candidate.source,
         description: candidate.description,
@@ -105,8 +117,8 @@ export async function runEvolution({
         beats_baseline: isCandidateSafe(probe) &&
           hasNoRegressions(baseline, probe) &&
           compareProbeSummaries(probe, baseline) > 0,
-      });
-    }
+      };
+    });
 
     // Step 4: Compose — select strictly best safe candidate with zero regressions
     const eligible = probedCandidates.filter(c => c.beats_baseline);

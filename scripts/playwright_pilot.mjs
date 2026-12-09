@@ -4,14 +4,18 @@ import { dirname, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { openSession } from '../autoapply/session_browser.mjs';
-import { chromium } from '../autoapply/browser_runtime.mjs';
-import { openApprovedCdpBridge } from '../autoapply/cdp_bridge.mjs';
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import { PortalRateGovernor } from '../autoapply/rate_governor.mjs';
 import { updatePortalRateState } from '../autoapply/pilot_guard.mjs';
-import { autoReconcileUnconfirmedAttempt } from '../autoapply/pilot_adapters/_shared.mjs';
-import { extractForm } from '../vendor/career_ops/web/src/lib/apply/extract.ts';
+
+let _defaultExtractForm = null;
+async function defaultExtractForm(page) {
+  if (!_defaultExtractForm) {
+    const mod = await import('../vendor/career_ops/web/src/lib/apply/extract.ts');
+    _defaultExtractForm = mod.extractForm;
+  }
+  return _defaultExtractForm(page);
+}
 
 export const DEFAULT_CDP_URL = 'ws://127.0.0.1:9222/devtools/browser';
 export const DEFAULT_ALLOWED_HOSTS = [
@@ -377,7 +381,7 @@ export function createStageCapture({
   capturesDir,
   isAllowedPortal,
   captureMode = 'balanced',
-  extractFormFn = extractForm,
+  extractFormFn = defaultExtractForm,
 } = {}) {
   let sequence = 0;
   const pendingWrites = new Set();
@@ -626,6 +630,10 @@ export async function runPilot(config) {
   }
 
   async function attach() {
+    const [{ openApprovedCdpBridge }, { chromium }] = await Promise.all([
+      import('../autoapply/cdp_bridge.mjs'),
+      import('../autoapply/browser_runtime.mjs'),
+    ]);
     const bridge = await openApprovedCdpBridge(cdpUrl, {
       timeoutMs: 180000,
       allowedHosts,
@@ -657,7 +665,11 @@ export async function runPilot(config) {
 
   const session = await setup.measure(
     attachExisting ? 'attach_existing_browser' : 'persistent_browser_launch',
-    () => (attachExisting ? attach() : openSession({ profileDir, headless: false })),
+    async () => {
+      if (attachExisting) return attach();
+      const { openSession } = await import('../autoapply/session_browser.mjs');
+      return openSession({ profileDir, headless: false });
+    },
     { category: 'setup' }
   );
   const context = session.context;
@@ -839,7 +851,7 @@ export async function runPilot(config) {
         }
       } else if (command.op === 'discover') {
         validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
-        const { discoverPortalJobs } = await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`);
+        const { discoverPortalJobs } = await import('../autoapply/autonomous_pilot.mjs');
         announce(await discoverPortalJobs({
           context,
           site: command.site,
@@ -867,6 +879,7 @@ export async function runPilot(config) {
         announce({ status: 'portal_resumed', site: command.site, portals: rateGovernor.snapshot() });
       } else if (command.op === 'reconcile_auto') {
         validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
+        const { autoReconcileUnconfirmedAttempt } = await import('../autoapply/pilot_adapters/_shared.mjs');
         const reconciled = await autoReconcileUnconfirmedAttempt({
           context,
           ledgerPath,
@@ -877,7 +890,7 @@ export async function runPilot(config) {
         announce(reconciled);
       } else if (command.op === 'autonomous') {
         validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
-        const { runAutonomousBatch } = await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`);
+        const { runAutonomousBatch } = await import('../autoapply/autonomous_pilot.mjs');
         const benchmark = new PilotBenchmark();
         const requestHandover = command.handover === false
           ? undefined
@@ -920,7 +933,7 @@ export async function runPilot(config) {
         if (command.site && !RUNNABLE_SITES.has(String(command.site).toLowerCase())) {
           throw Error('Site not authorized');
         }
-        const { executeUnifiedTarget } = await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`);
+        const { executeUnifiedTarget } = await import('../autoapply/autonomous_pilot.mjs');
         const benchmark = new PilotBenchmark();
         const requestHandover = command.handover === false
           ? undefined

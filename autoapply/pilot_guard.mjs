@@ -267,7 +267,33 @@ export function classifySiteAndUrl(rawUrl, { allowLoopback = false } = {}) {
   };
 }
 
-function mutate(ledgerPath, operation) {
+const FILE_DIGEST_CACHE = new Map();
+const MAX_FILE_DIGEST_CACHE = 256;
+const PDF_MAGIC = Buffer.from('%PDF-');
+
+function inspectLocalFileCached(rawPath) {
+  const resolvedPath = resolve(rawPath);
+  const st = statSync(resolvedPath, { bigint: true });
+  if (!st.isFile()) return null;
+  const sig = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  const cached = FILE_DIGEST_CACHE.get(resolvedPath);
+  if (cached && cached.sig === sig) return cached;
+  const bytes = readFileSync(resolvedPath);
+  const entry = {
+    sig,
+    resolvedPath,
+    size: Number(st.size),
+    isPdf: bytes.length >= 5 && bytes.subarray(0, 5).equals(PDF_MAGIC),
+    sha256: digest(bytes),
+  };
+  if (FILE_DIGEST_CACHE.size >= MAX_FILE_DIGEST_CACHE) {
+    FILE_DIGEST_CACHE.delete(FILE_DIGEST_CACHE.keys().next().value);
+  }
+  FILE_DIGEST_CACHE.set(resolvedPath, entry);
+  return entry;
+}
+
+function mutate(ledgerPath, operation, { durable = true } = {}) {
   const path = resolve(ledgerPath);
   const lockPath = `${path}.lock`;
   let lock;
@@ -290,17 +316,27 @@ function mutate(ledgerPath, operation) {
     }
     const result = operation(ledger);
     const temporary = `${path}.${randomUUID()}.tmp`;
-    let fd;
-    try {
-      fd = openSync(temporary, 'wx', 0o600);
-      writeFileSync(fd, `${JSON.stringify(ledger, null, 2)}\n`);
-      fsyncSync(fd);
-      closeSync(fd);
-      fd = undefined;
-      renameSync(temporary, path);
-    } finally {
-      if (fd !== undefined) closeSync(fd);
-      if (existsSync(temporary)) unlinkSync(temporary);
+    const serialized = `${JSON.stringify(ledger, null, 2)}\n`;
+    if (durable) {
+      let fd;
+      try {
+        fd = openSync(temporary, 'wx', 0o600);
+        writeFileSync(fd, serialized);
+        fsyncSync(fd);
+        closeSync(fd);
+        fd = undefined;
+        renameSync(temporary, path);
+      } finally {
+        if (fd !== undefined) closeSync(fd);
+        if (existsSync(temporary)) unlinkSync(temporary);
+      }
+    } else {
+      try {
+        writeFileSync(temporary, serialized, { mode: 0o600, flag: 'wx' });
+        renameSync(temporary, path);
+      } finally {
+        if (existsSync(temporary)) unlinkSync(temporary);
+      }
     }
     return result;
   } finally {
@@ -322,10 +358,10 @@ function attemptsOf(ledger) {
 function hasValidEvidenceFile(rec) {
   if (typeof rec.evidence_path !== 'string' || !rec.evidence_path.trim()) return false;
   try {
-    const resolvedPath = resolve(rec.evidence_path);
-    if (!statSync(resolvedPath).isFile()) return false;
+    const info = inspectLocalFileCached(rec.evidence_path);
+    if (!info) return false;
     if (typeof rec.evidence_sha256 === 'string' && rec.evidence_sha256) {
-      if (digest(readFileSync(resolvedPath)) !== rec.evidence_sha256) return false;
+      if (info.sha256 !== rec.evidence_sha256) return false;
     }
     return true;
   } catch {
@@ -333,25 +369,89 @@ function hasValidEvidenceFile(rec) {
   }
 }
 
+export function getBlockedAttemptKeys(ledger) {
+  const blocked = new Set();
+  if (!ledger || typeof ledger !== 'object') return blocked;
+  const attempts = attemptsOf(ledger);
+  if (attempts.length === 0) return blocked;
+  const reconciliations = Array.isArray(ledger.reconciliations) ? ledger.reconciliations : [];
+  const recsByAttempt = new Map();
+  for (const rec of reconciliations) {
+    if (!rec || !rec.attempt_id) continue;
+    let bucket = recsByAttempt.get(rec.attempt_id);
+    if (!bucket) {
+      bucket = [];
+      recsByAttempt.set(rec.attempt_id, bucket);
+    }
+    bucket.push(rec);
+  }
+
+  const attemptsByKey = new Map();
+  const addKey = (k, attempt) => {
+    if (typeof k !== 'string' || !k) return;
+    let bucket = attemptsByKey.get(k);
+    if (!bucket) {
+      bucket = [];
+      attemptsByKey.set(k, bucket);
+    }
+    bucket.push(attempt);
+  };
+  for (const attempt of attempts) {
+    addKey(attempt.key, attempt);
+    if (attempt.source_key && attempt.source_key !== attempt.key) {
+      addKey(attempt.source_key, attempt);
+    }
+  }
+
+  for (const [key, priorAttempts] of attemptsByKey.entries()) {
+    const canRetry = priorAttempts.every(attempt => {
+      if (attempt.status !== 'unconfirmed') return false;
+      const attemptRecs = recsByAttempt.get(attempt.id);
+      if (!attemptRecs || attemptRecs.length === 0) return false;
+      if (attemptRecs.some(rec =>
+        rec.status_observed === 'submitted_observed' || rec.status_observed === 'closed_observed',
+      )) {
+        return false;
+      }
+      return attemptRecs.some(rec =>
+        (rec.key === attempt.key || rec.key === key) &&
+        rec.status_observed === 'not_applied_observed' &&
+        hasValidEvidenceFile(rec),
+      );
+    });
+    if (!canRetry) blocked.add(key);
+  }
+  return blocked;
+}
+
 export function isAttemptKeyBlocked(ledger, key) {
   if (typeof key !== 'string' || !key) return false;
   const attempts = attemptsOf(ledger);
-  const priorAttempts = attempts.filter(attempt => attempt.key === key || attempt.source_key === key);
-  if (priorAttempts.length === 0) return false;
+  let priorAttempts = null;
+  for (const attempt of attempts) {
+    if (attempt.key === key || attempt.source_key === key) {
+      if (!priorAttempts) priorAttempts = [];
+      priorAttempts.push(attempt);
+    }
+  }
+  if (!priorAttempts) return false;
   const reconciliations = Array.isArray(ledger.reconciliations) ? ledger.reconciliations : [];
   const canRetryAfterReconciliation = priorAttempts.every(attempt => {
     if (attempt.status !== 'unconfirmed') return false;
-    const attemptRecs = reconciliations.filter(rec => rec && rec.attempt_id === attempt.id);
-    if (attemptRecs.some(rec =>
-      rec.status_observed === 'submitted_observed' || rec.status_observed === 'closed_observed',
-    )) {
-      return false;
+    let hasNotApplied = false;
+    for (const rec of reconciliations) {
+      if (!rec || rec.attempt_id !== attempt.id) continue;
+      if (rec.status_observed === 'submitted_observed' || rec.status_observed === 'closed_observed') {
+        return false;
+      }
+      if (!hasNotApplied &&
+          (rec.key === attempt.key || rec.key === key) &&
+          rec.status_observed === 'not_applied_observed' &&
+          hasValidEvidenceFile(rec)) {
+        hasNotApplied = true;
+      }
     }
-    return attemptRecs.some(rec =>
-      (rec.key === attempt.key || rec.key === key) &&
-      rec.status_observed === 'not_applied_observed' &&
-      hasValidEvidenceFile(rec),
-    );
+    return hasNotApplied;
   });
   return !canRetryAfterReconciliation;
 }
@@ -366,11 +466,14 @@ export function claimPilotAttempt(ledgerPath, {
     throw Error('Exact resume SHA-256 required');
   }
   const resume_path = resolve(resumePath);
-  if (!statSync(resume_path).isFile() || !/\.pdf$/i.test(resume_path)) {
+  if (!/\.pdf$/i.test(resume_path)) {
     throw Error('Resume must be a local PDF file');
   }
-  const bytes = readFileSync(resume_path);
-  if (!bytes.subarray(0, 5).equals(Buffer.from('%PDF-')) || digest(bytes) !== resumeSha256) {
+  const resumeInfo = inspectLocalFileCached(resume_path);
+  if (!resumeInfo) {
+    throw Error('Resume must be a local PDF file');
+  }
+  if (!resumeInfo.isPdf || resumeInfo.sha256 !== resumeSha256) {
     throw Error('Resume content or hash mismatch');
   }
   return mutate(ledgerPath, ledger => {
@@ -696,7 +799,7 @@ function enforceOpenRouterCacheLimit(ledger) {
   unpinned.sort((a, b) => {
     const aTs = String(a.last_used_at || a.updated_at || a.created_at || '');
     const bTs = String(b.last_used_at || b.updated_at || b.created_at || '');
-    return bTs.localeCompare(aTs);
+    return bTs > aTs ? 1 : (bTs < aTs ? -1 : 0);
   });
   ledger.openrouter_fact_map_cache = [...pinned, ...unpinned.slice(0, allowedUnpinned)];
 }
@@ -1122,7 +1225,30 @@ export function recordSavedFormAnswerUse(ledgerPath, id, { alias = null, now = n
       values: Array.isArray(entry.values) ? [...entry.values] : [],
       ...(Array.isArray(entry.aliases) ? { aliases: [...entry.aliases] } : {}),
     };
-  });
+  }, { durable: false });
+}
+
+export function recordSavedFormAnswerUsesBatch(ledgerPath, uses = [], { now = new Date().toISOString() } = {}) {
+  if (!Array.isArray(uses) || uses.length === 0) return 0;
+  return mutate(ledgerPath, ledger => {
+    const list = Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers : [];
+    if (list.length === 0) return 0;
+    const byId = new Map();
+    for (const item of list) {
+      if (item && item.id) byId.set(item.id, item);
+    }
+    let updated = 0;
+    for (const u of uses) {
+      if (!u || typeof u.id !== 'string' || !u.id.trim()) continue;
+      const entry = byId.get(u.id);
+      if (!entry) continue;
+      entry.use_count = (Number.isFinite(entry.use_count) ? entry.use_count : 0) + 1;
+      entry.last_used_at = u.now || now;
+      if (u.alias) appendDistinctAlias(entry, u.alias, entry.question);
+      updated += 1;
+    }
+    return updated;
+  }, { durable: false });
 }
 
 /**
@@ -1265,7 +1391,7 @@ export function upsertOpenRouterMapping(ledgerPath, {
     list.push(entry);
     enforceOpenRouterCacheLimit(ledger);
     return structuredClone(entry);
-  });
+  }, { durable: false });
 }
 
 /**
@@ -1281,7 +1407,30 @@ export function recordOpenRouterMappingHit(ledgerPath, id, { alias = null, now =
     entry.last_used_at = now;
     appendDistinctAlias(entry, alias, entry.question_sample);
     return structuredClone(entry);
-  });
+  }, { durable: false });
+}
+
+export function recordOpenRouterMappingHitsBatch(ledgerPath, hits = [], { now = new Date().toISOString() } = {}) {
+  if (!Array.isArray(hits) || hits.length === 0) return 0;
+  return mutate(ledgerPath, ledger => {
+    const list = Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [];
+    if (list.length === 0) return 0;
+    const byId = new Map();
+    for (const item of list) {
+      if (item && item.id) byId.set(item.id, item);
+    }
+    let updated = 0;
+    for (const h of hits) {
+      if (!h || typeof h.id !== 'string' || !h.id.trim()) continue;
+      const entry = byId.get(h.id);
+      if (!entry) continue;
+      entry.hit_count = (Number.isFinite(entry.hit_count) ? entry.hit_count : 0) + 1;
+      entry.last_used_at = h.now || now;
+      if (h.alias) appendDistinctAlias(entry, h.alias, entry.question_sample);
+      updated += 1;
+    }
+    return updated;
+  }, { durable: false });
 }
 
 /**
@@ -1298,7 +1447,7 @@ export function deleteOpenRouterMapping(ledgerPath, id) {
     list.splice(index, 1);
     ledger.openrouter_fact_map_cache = list;
     return { deleted: true, id };
-  });
+  }, { durable: false });
 }
 
 /**
@@ -1311,7 +1460,7 @@ export function clearOpenRouterMappings(ledgerPath, { preservePinned = true } = 
     const cleared = list.length - kept.length;
     ledger.openrouter_fact_map_cache = kept;
     return { cleared, remaining: kept.length };
-  });
+  }, { durable: false });
 }
 
 export function updatePortalRateState(ledgerPath, site, ratePatch, { now = new Date().toISOString() } = {}) {
@@ -1332,7 +1481,7 @@ export function updatePortalRateState(ledgerPath, site, ratePatch, { now = new D
       updated_at: now,
     };
     return { ...ledger.portal_rate_state[site] };
-  });
+  }, { durable: false });
 }
 
 const MAX_SELECTOR_DRIFT_ENTRIES = 50;
@@ -1389,7 +1538,7 @@ export function recordSelectorDrift(ledgerPath, {
       ledger.selector_drift = list.slice(-MAX_SELECTOR_DRIFT_ENTRIES);
     }
     return { ...entry };
-  });
+  }, { durable: false });
 }
 
 export function exportPreferencesSnapshot(ledger) {
@@ -1694,7 +1843,7 @@ export function upsertAssistedAtsQueueItems(ledgerPath, items = [], { now = new 
       }
     }
     return addedOrUpdated;
-  });
+  }, { durable: false });
 }
 
 export function updateAssistedAtsQueueStatus(ledgerPath, key, status, { now = new Date().toISOString() } = {}) {
@@ -1708,7 +1857,7 @@ export function updateAssistedAtsQueueStatus(ledgerPath, key, status, { now = ne
     item.status = status;
     item.updated_at = now;
     return item;
-  });
+  }, { durable: false });
 }
 
 const MAX_REDIRECT_LINEAGE_ENTRIES = 200;
@@ -1797,7 +1946,7 @@ export function recordSimplifyMetrics(ledgerPath, {
   return mutate(ledgerPath, ledger => {
     accumulateSimplifyMetricsInLedger(ledger, site, telemetry, now);
     return structuredClone(ledger.simplify_metrics);
-  });
+  }, { durable: false });
 }
 
 /**
@@ -1873,7 +2022,7 @@ export function recordRedirectLineage(ledgerPath, {
     }
     if (telemetry) accumulateSimplifyMetricsInLedger(ledger, entry.target_site, telemetry, now);
     return structuredClone(entry);
-  });
+  }, { durable: false });
 }
 
 /**
@@ -1939,7 +2088,7 @@ export function recordPendingUnknownQuestions(ledgerPath, questions = [], {
       ledger.pending_unknown_questions = list.slice(-MAX_PENDING_UNKNOWN_QUESTIONS);
     }
     return saved;
-  });
+  }, { durable: false });
 }
 
 /**

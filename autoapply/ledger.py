@@ -7,6 +7,7 @@ atomic claims for synthetic fixture development; it does not verify employers.
 import hashlib
 import json
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -98,21 +99,66 @@ def fixture_origin(value):
 class Ledger:
     def __init__(self, path):
         self.path = path
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._conns = []
+        self._wal_configured = False
+
+    def _get_connection(self):
+        db = getattr(self._local, "db", None)
+        if db is not None:
+            return db
+        db = sqlite3.connect(
+            self.path, timeout=10, isolation_level=None, check_same_thread=False
+        )
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        if not self._wal_configured:
+            try:
+                db.execute("PRAGMA journal_mode = WAL")
+                db.execute("PRAGMA synchronous = NORMAL")
+                self._wal_configured = True
+            except sqlite3.OperationalError:
+                pass
+        self._local.db = db
+        with self._conns_lock:
+            self._conns.append(db)
+        return db
+
+    def close(self):
+        with self._conns_lock:
+            conns = self._conns[:]
+            self._conns.clear()
+        self._local = threading.local()
+        for db in conns:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @contextmanager
     def transaction(self):
-        db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys = ON")
+        db = self._get_connection()
         try:
             db.execute("BEGIN IMMEDIATE")
             yield db
             db.commit()
         except BaseException:
-            db.rollback()
+            if db.in_transaction:
+                db.rollback()
             raise
-        finally:
-            db.close()
 
     def migrate(self):
         # Existing database remains authoritative. No implicit creation of legacy tables.

@@ -301,7 +301,6 @@ export async function run({
         ledger.candidate,
         { timeout: 30000 },
       );
-      await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => null);
       const file = page.locator('input[type="file"][accept*=".pdf"]');
       await file.waitFor({ state: 'attached', timeout: 30000 });
       if (await file.count() !== 1) throw Error('Ambiguous Hirist resume upload');

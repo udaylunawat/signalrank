@@ -544,7 +544,7 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
     const drawer = page.locator('[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]').filter({ visible: true }).first();
     if (await drawer.count() === 0 || !await drawer.isVisible().catch(() => false)) {
       if (round < 2) {
-        await page.waitForTimeout(300);
+        await drawer.waitFor({ state: 'visible', timeout: 300 }).catch(() => null);
         continue;
       }
       trace.push({ round, outcome: 'drawer_not_visible' });
@@ -578,13 +578,14 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
 
     if (controlType === 'none') {
       stepLog.note = 'no_controls_wait';
-      await page.waitForTimeout(500);
+      await drawer.locator('input, textarea, [contenteditable="true"], [role="radio"], [role="checkbox"], [class*="chip"]')
+        .first().waitFor({ state: 'visible', timeout: 500 }).catch(() => null);
       continue;
     }
 
     if (!questionText) {
       stepLog.note = 'greeting_only_wait';
-      await page.waitForTimeout(500);
+      await waitForChatbotStepUpdate(page, { prevBotMsgCount: 0, prevSignature: '', timeout: 500 }).catch(() => null);
       continue;
     }
 
@@ -802,13 +803,21 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
       stepLog.note = 'no_submit_btn';
       return 'unverified_questionnaire';
     }
-    let submitDisabled = true;
-    for (let waitIdx = 0; waitIdx < 10; waitIdx++) {
+    let submitDisabled = await submitBtn.evaluate(el =>
+      Boolean(el.disabled || el.classList?.contains('disabled') || el.parentElement?.classList?.contains('disabled'))
+    ).catch(() => false);
+    if (submitDisabled) {
+      const btnHandle = await submitBtn.elementHandle().catch(() => null);
+      if (btnHandle) {
+        await page.waitForFunction(
+          el => !el.disabled && !el.classList?.contains('disabled') && !el.parentElement?.classList?.contains('disabled'),
+          btnHandle,
+          { timeout: 500 },
+        ).catch(() => null);
+      }
       submitDisabled = await submitBtn.evaluate(el =>
         Boolean(el.disabled || el.classList?.contains('disabled') || el.parentElement?.classList?.contains('disabled'))
       ).catch(() => false);
-      if (!submitDisabled) break;
-      await page.waitForTimeout(50);
     }
     stepLog.submitParentDisabled = submitDisabled;
     previousSignature = signature;
@@ -836,7 +845,6 @@ async function clickApplyButton(page, applyLocator) {
   const idBtn = page.locator('#apply-button').filter({ hasText: /^Apply$/i }).filter({ visible: true }).first();
   const target = await idBtn.count() > 0 ? idBtn : applyLocator.first();
   await target.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
-  await page.waitForTimeout(100);
   try {
     await target.click({ timeout: 5000 });
   } catch {

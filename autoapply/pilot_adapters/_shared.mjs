@@ -4,25 +4,48 @@ import { dirname, join, resolve } from 'node:path';
 import {
   matchesJobFilters, parseExperienceRangeFromText, parseSalaryLpaFromText,
 } from '../form_answers.mjs';
-import { canonicalJob, isAttemptKeyBlocked, isSharedProfileResumeCurrent, recordReconciliation } from '../pilot_guard.mjs';
+import {
+  canonicalJob,
+  isAttemptKeyBlocked,
+  isSharedProfileResumeCurrent,
+  recordReconciliation,
+  recordSelectorDrift,
+} from '../pilot_guard.mjs';
 
 export const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
+
+const RESUME_CACHE = new Map();
+const MAX_RESUME_CACHE = 64;
+const PDF_MAGIC = Buffer.from('%PDF-');
 
 export function reviewedResume(command) {
   if (typeof command?.resumePath !== 'string' || !command.resumePath.trim()) {
     throw Error('Reviewed local PDF path required');
   }
   const path = resolve(command.resumePath);
-  if (!statSync(path).isFile() || !/\.pdf$/i.test(path)) {
+  if (!/\.pdf$/i.test(path)) {
     throw Error('Reviewed local PDF required');
   }
-  const buffer = readFileSync(path);
-  const sha256 = createHash('sha256').update(buffer).digest('hex');
-  if (!buffer.subarray(0, 5).equals(Buffer.from('%PDF-')) ||
-      sha256 !== command.resumeSha256) {
+  const st = statSync(path, { bigint: true });
+  if (!st.isFile()) {
+    throw Error('Reviewed local PDF required');
+  }
+  const sig = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  let entry = RESUME_CACHE.get(path);
+  if (!entry || entry.sig !== sig) {
+    const buffer = readFileSync(path);
+    const sha256 = createHash('sha256').update(buffer).digest('hex');
+    const isPdf = buffer.length >= 5 && buffer.subarray(0, 5).equals(PDF_MAGIC);
+    entry = { sig, buffer, sha256, isPdf };
+    if (RESUME_CACHE.size >= MAX_RESUME_CACHE) {
+      RESUME_CACHE.delete(RESUME_CACHE.keys().next().value);
+    }
+    RESUME_CACHE.set(path, entry);
+  }
+  if (!entry.isPdf || entry.sha256 !== command.resumeSha256) {
     throw Error('Reviewed resume hash mismatch');
   }
-  return { path, buffer, sha256 };
+  return { path, buffer: entry.buffer, sha256: entry.sha256 };
 }
 
 export function validatePilotRun(ledgerPath, site, command) {
@@ -307,63 +330,70 @@ export async function resolveControlWithLadder(scope, {
   }
   const cacheKey = `${site}:${controlName}`;
   const cachedTier = winningTierCache.get(cacheKey);
-  // Fast-probe Tier 0 immediately when a fallback tier was previously cached so
+  const locators = tiers.map(tier => tier.locator(scope));
+
+  // Priority order: Tier 0 always probed first when a fallback tier was previously cached so
   // healthy pages never stay stuck on a drifted fallback or log false selector drift.
+  const priorityOrder = [];
   if (Number.isInteger(cachedTier) && cachedTier > 0 && tiers[0]) {
-    const primaryLoc = tiers[0].locator(scope);
-    const primaryCount = await primaryLoc.count().catch(() => 0);
-    if (primaryCount >= 1) {
-      if (unique && primaryCount > 1) {
-        throw Error(`Ambiguous ${site} ${controlName} control (found ${primaryCount})`);
-      }
-      const chosen = await pickPreferredVisibleLocator(primaryLoc, primaryCount);
-      if (await chosen.isVisible().catch(() => false)) {
-        winningTierCache.set(cacheKey, 0);
-        return { locator: chosen, tierIndex: 0, tierName: tiers[0].name };
-      }
-    }
+    priorityOrder.push(0);
   }
-  const orderedIndices = [];
-  if (Number.isInteger(cachedTier) && cachedTier >= 0 && cachedTier < tiers.length) {
-    orderedIndices.push(cachedTier);
+  if (Number.isInteger(cachedTier) && cachedTier >= 0 && cachedTier < tiers.length && !priorityOrder.includes(cachedTier)) {
+    priorityOrder.push(cachedTier);
   }
-  for (let i = 0; i < tiers.length; i++) {
-    if (i !== cachedTier) orderedIndices.push(i);
+  for (let i = 0; i < tiers.length; i += 1) {
+    if (!priorityOrder.includes(i)) priorityOrder.push(i);
   }
 
-  const perTierTimeout = tiers.length === 1
-    ? timeout
-    : Math.max(150, Math.min(1500, Math.floor(timeout / tiers.length)));
-
-  for (const tierIndex of orderedIndices) {
-    const tier = tiers[tierIndex];
-    const loc = tier.locator(scope);
-    await loc.first().waitFor({ state: 'visible', timeout: perTierTimeout }).catch(() => null);
-    const count = await loc.count();
-    if (count < 1) continue;
-    if (unique && count > 1) {
-      throw Error(`Ambiguous ${site} ${controlName} control (found ${count})`);
-    }
-    const chosen = await pickPreferredVisibleLocator(loc, count);
-    const visible = await chosen.isVisible().catch(() => false);
-    if (!visible) continue;
-
+  const finalizeMatch = (tierIndex, chosen) => {
     winningTierCache.set(cacheKey, tierIndex);
     if (tierIndex > 0 && ledgerPath) {
       try {
-        const mod = await import('../pilot_guard.mjs');
-        mod.recordSelectorDrift?.(ledgerPath, {
+        recordSelectorDrift(ledgerPath, {
           site,
           control: controlName,
           tierUsed: tierIndex,
-          fallbackSelector: tier.name,
+          fallbackSelector: tiers[tierIndex].name,
           url,
         });
       } catch {
         // Telemetry must never break an application attempt.
       }
     }
-    return { locator: chosen, tierIndex, tierName: tier.name };
+    return { locator: chosen, tierIndex, tierName: tiers[tierIndex].name };
+  };
+
+  // Phase 1: 0ms parallel fast-probe across ALL tiers simultaneously (avoids 1,500ms timeout burn on drifted tiers!)
+  const probeAllImmediate = async () => {
+    const counts = await Promise.all(locators.map(loc => loc.count().catch(() => 0)));
+    for (const tierIndex of priorityOrder) {
+      const count = counts[tierIndex];
+      if (count < 1) continue;
+      if (unique && count > 1) {
+        throw Error(`Ambiguous ${site} ${controlName} control (found ${count})`);
+      }
+      const chosen = await pickPreferredVisibleLocator(locators[tierIndex], count);
+      if (await chosen.isVisible().catch(() => false)) {
+        return finalizeMatch(tierIndex, chosen);
+      }
+    }
+    return null;
+  };
+
+  const immediateHit = await probeAllImmediate();
+  if (immediateHit) return immediateHit;
+
+  // Phase 2: Wait simultaneously across ALL tiers (wakes immediately as soon as ANY tier renders visible)
+  const raceTimeout = Math.max(150, Number(timeout) || 8000);
+  const firstVisibleIndex = await Promise.any(
+    priorityOrder.map(tierIndex =>
+      locators[tierIndex].first().waitFor({ state: 'visible', timeout: raceTimeout }).then(() => tierIndex),
+    ),
+  ).catch(() => -1);
+
+  if (firstVisibleIndex >= 0) {
+    const hitAfterWait = await probeAllImmediate();
+    if (hitAfterWait) return hitAfterWait;
   }
 
   throw Error(`Unqualified ${site} ${controlName} control`);
@@ -569,7 +599,11 @@ export async function autoReconcileUnconfirmedAttempt({
   if (ownPage) targetPage.setDefaultTimeout(15000);
   try {
     await targetPage.goto(jobUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await targetPage.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => null);
+    await targetPage.waitForFunction(
+      () => document.readyState !== 'loading' && Boolean(document.body && (document.body.innerText || '').trim().length > 0),
+      null,
+      { timeout: 2000 },
+    ).catch(() => null);
 
     const gate = await detectHumanGate(targetPage, { site });
     if (gate) {

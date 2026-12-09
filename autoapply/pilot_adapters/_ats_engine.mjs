@@ -12,8 +12,8 @@ import { computeFactKeysHash } from '../openrouter_cache.mjs';
 import {
   claimPilotAttempt,
   isAttemptKeyBlocked,
-  recordOpenRouterMappingHit,
-  recordSavedFormAnswerUse,
+  recordOpenRouterMappingHitsBatch,
+  recordSavedFormAnswerUsesBatch,
   updatePilotAttempt,
   upsertAssistedAtsQueueItems,
   upsertOpenRouterMapping,
@@ -603,7 +603,13 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
 
 async function openComboboxAndReadOptions(page, locator) {
   await locator.click({ force: true });
-  await page.waitForTimeout(120);
+  await page.waitForFunction(() => (
+    [...document.querySelectorAll('[role="option"], .select__option, [class*="select__option"]')]
+      .some(el => {
+        const st = getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden' && el.getBoundingClientRect().height > 0;
+      })
+  ), null, { timeout: 600 }).catch(() => null);
   const options = await page.evaluate(() => {
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const isVisible = el => {
@@ -650,7 +656,7 @@ async function fillSingleAtsField(page, field, value) {
     const optLoc = page.locator('[role="option"], .select__option, [class*="select__option"]').filter({ hasText: exactRe }).first();
     if (!await optLoc.isVisible().catch(() => false)) {
       await locator.first().click({ force: true });
-      await page.waitForTimeout(100);
+      await optLoc.waitFor({ state: 'visible', timeout: 300 }).catch(() => null);
     }
     if (await optLoc.isVisible().catch(() => false)) {
       await optLoc.click();
@@ -737,12 +743,61 @@ async function readBackFieldMatches(page, field, expectedValue) {
   return true;
 }
 
-async function verifyAndRepairFilledFields(page, filledRecords) {
-  for (const { field, expectedValue } of filledRecords) {
+async function batchCheckReadbackMismatches(page, records) {
+  const specs = [];
+  for (let i = 0; i < records.length; i += 1) {
+    const { field, expectedValue } = records[i];
     if (!READBACK_INTEGRITY_TYPES.has(field.type)) continue;
-    const ok = await readBackFieldMatches(page, field, expectedValue);
-    if (ok) continue;
+    specs.push({
+      idx: i,
+      fieldId: field.fieldId,
+      type: field.type,
+      expectedValue: normalize(expectedValue),
+    });
+  }
+  if (specs.length === 0) return [];
+  return page.evaluate((items) => {
+    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+    const mismatches = [];
+    for (const item of items) {
+      const sel = `[data-autoapply-field="${CSS.escape(item.fieldId)}"]`;
+      if (item.type === 'text' || item.type === 'textarea') {
+        const el = document.querySelector(sel);
+        if (!el || norm(el.value) !== item.expectedValue) mismatches.push(item.idx);
+      } else if (item.type === 'select') {
+        const el = document.querySelector(sel);
+        const opt = el?.selectedOptions?.[0];
+        const selected = norm(opt?.innerText || opt?.textContent || '');
+        if (!el || selected.toLowerCase() !== item.expectedValue.toLowerCase()) mismatches.push(item.idx);
+      } else if (item.type === 'radio') {
+        const radios = document.querySelectorAll(sel);
+        let ok = false;
+        const targetLower = item.expectedValue.toLowerCase();
+        for (const r of radios) {
+          const optLabel = norm(r.getAttribute('data-autoapply-option'));
+          if (optLabel.toLowerCase() === targetLower) {
+            ok = Boolean(r.checked);
+            break;
+          }
+        }
+        if (!ok) mismatches.push(item.idx);
+      } else if (item.type === 'checkbox') {
+        const el = document.querySelector(sel);
+        const shouldCheck = /^(?:yes|true|agree|accept|checked|1)$/i.test(item.expectedValue);
+        if (!el || Boolean(el.checked) !== shouldCheck) mismatches.push(item.idx);
+      }
+    }
+    return mismatches;
+  }, specs);
+}
 
+async function verifyAndRepairFilledFields(page, filledRecords) {
+  if (!Array.isArray(filledRecords) || filledRecords.length === 0) return;
+  const mismatchedIndices = await batchCheckReadbackMismatches(page, filledRecords);
+  if (mismatchedIndices.length === 0) return;
+
+  for (const idx of mismatchedIndices) {
+    const { field, expectedValue } = filledRecords[idx];
     // Extension or DOM-race overwrote the field mid-fill: re-apply once, let DOM settle briefly, and re-verify.
     await fillSingleAtsField(page, field, expectedValue);
     await page.waitForTimeout(25);
@@ -821,6 +876,8 @@ export async function fillAtsFieldsSimplifyFirst({
   const unknownQuestions = [];
   const unresolvedForOpenRouter = [];
   const pendingResolutions = new Map();
+  const pendingSavedAnswerUses = [];
+  const pendingOpenRouterHits = [];
   let simplifyFilledCount = 0;
   let autoapplyFilledCount = 0;
 
@@ -881,7 +938,7 @@ export async function fillAtsFieldsSimplifyFirst({
         controlType: 'text',
       });
       if (savedEssay) {
-        recordSavedFormAnswerUse(ledgerPath, savedEssay.id, { alias: field.label });
+        pendingSavedAnswerUses.push({ id: savedEssay.id, alias: field.label });
         pendingResolutions.set(field.fieldId, { value: savedEssay.values[0], source: 'saved_qa:essay' });
       } else if (field.required) {
         pendingResolutions.set(field.fieldId, { needsHandover: true, reason: 'required_essay_prompt' });
@@ -901,7 +958,7 @@ export async function fillAtsFieldsSimplifyFirst({
       optionLabels: field.options,
     });
     if (savedHit) {
-      recordSavedFormAnswerUse(ledgerPath, savedHit.id, { alias: field.label });
+      pendingSavedAnswerUses.push({ id: savedHit.id, alias: field.label });
       pendingResolutions.set(field.fieldId, { value: savedHit.values[0], source: `saved_qa:${savedHit.matchType}` });
       continue;
     }
@@ -944,7 +1001,7 @@ export async function fillAtsFieldsSimplifyFirst({
         site,
         onCacheHit: (f, hit) => {
           if (hit?.entry?.id) {
-            recordOpenRouterMappingHit(ledgerPath, hit.entry.id, { alias: f.label });
+            pendingOpenRouterHits.push({ id: hit.entry.id, alias: f.label });
           }
         },
         onCacheStore: (f, info) => {
@@ -979,6 +1036,13 @@ export async function fillAtsFieldsSimplifyFirst({
         }
       }
     }
+  }
+
+  if (ledgerPath && pendingSavedAnswerUses.length > 0) {
+    try { recordSavedFormAnswerUsesBatch(ledgerPath, pendingSavedAnswerUses); } catch {}
+  }
+  if (ledgerPath && pendingOpenRouterHits.length > 0) {
+    try { recordOpenRouterMappingHitsBatch(ledgerPath, pendingOpenRouterHits); } catch {}
   }
 
   // Tier 4: Fill residual resolved fields & handover unresolved required fields
@@ -1116,7 +1180,14 @@ export async function runTier1AtsApplication({
     const reuseCurrent = command.useCurrentPage === true && Boolean(existingPage) && page.url() !== 'about:blank';
     if (!reuseCurrent) {
       await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => null);
+      await page.waitForFunction(
+        () => document.readyState !== 'loading' && Boolean(document.body && (
+          document.querySelector('form, input, select, textarea, button, a, h1, h2') ||
+          (document.body.innerText || '').trim().length > 0
+        )),
+        null,
+        { timeout: 2500 },
+      ).catch(() => null);
     }
 
     // 1. Refuse employer account-creation / Workday walls immediately (zero auto-registration!)
@@ -1146,30 +1217,30 @@ export async function runTier1AtsApplication({
     // 3. Adapter-specific preparation (e.g. click Apply tab on Ashby/Greenhouse or navigate to /apply on Lever)
     if (typeof hooks.prepareForm === 'function') {
       await hooks.prepareForm(page, { command });
-    }
 
-    // Re-check account wall & human gate after opening application form/tab
-    const postOpenWall = await detectAccountCreationWall(page, { site, expectedHost: hooks.expectedHost });
-    if (postOpenWall.detected) {
-      upsertAssistedAtsQueueItems(ledgerPath, [{
-        key: job.key,
-        source: site,
-        ats: postOpenWall.ats || 'account_wall',
-        title: command.expectedTitle,
-        apply_url: postOpenWall.url || command.jobUrl,
-        reason: postOpenWall.reason || 'account_creation_wall',
-        status: 'manual_apply_recommended',
-      }]);
-      throw Error(`Account creation or Tier-2 ATS wall detected (${postOpenWall.reason}); routed to assisted queue`);
-    }
+      // Re-check account wall & human gate after opening application form/tab
+      const postOpenWall = await detectAccountCreationWall(page, { site, expectedHost: hooks.expectedHost });
+      if (postOpenWall.detected) {
+        upsertAssistedAtsQueueItems(ledgerPath, [{
+          key: job.key,
+          source: site,
+          ats: postOpenWall.ats || 'account_wall',
+          title: command.expectedTitle,
+          apply_url: postOpenWall.url || command.jobUrl,
+          reason: postOpenWall.reason || 'account_creation_wall',
+          status: 'manual_apply_recommended',
+        }]);
+        throw Error(`Account creation or Tier-2 ATS wall detected (${postOpenWall.reason}); routed to assisted queue`);
+      }
 
-    await pauseForHumanGate(page, {
-      site,
-      stage: 'form_ready',
-      jobUrl: command.jobUrl,
-      requestHandover,
-      rateGovernor,
-    });
+      await pauseForHumanGate(page, {
+        site,
+        stage: 'form_ready',
+        jobUrl: command.jobUrl,
+        requestHandover,
+        rateGovernor,
+      });
+    }
 
     // 4. Suitability gate (min salary / excluded company / title / contract / experience)
     await assertPageJobSuitability(page, {
@@ -1343,18 +1414,32 @@ export async function runTier1AtsApplication({
     let submitHttpStatus = null;
     let submitRetryAfter = null;
     try {
+      let resolvePostResponse;
+      const postResponseSeen = new Promise(r => { resolvePostResponse = r; });
       const onSubmitResponse = res => {
         if (res.request().method() === 'POST') {
           submitHttpStatus = res.status();
           const hdrs = typeof res.headers === 'function' ? res.headers() : res.headers;
           submitRetryAfter = hdrs?.['retry-after'] ?? hdrs?.['Retry-After'] ?? null;
+          resolvePostResponse();
         }
       };
       page.on('response', onSubmitResponse);
       try {
         await submitBtn.click();
         await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
-        await page.waitForTimeout(350);
+        // Event-driven settle: wake immediately once POST response lands + confirmation/error/gate renders (capped at 350ms)
+        await Promise.race([
+          postResponseSeen,
+          page.waitForFunction(() => {
+            const p = location.pathname || '/';
+            if (/\/(?:confirmation|thanks|thank-you|submitted)\b/i.test(p)) return true;
+            const txt = (document.body?.innerText || '');
+            if (/\b(?:thank\s+you\s+for\s+applying|application\s+(?:has\s+been\s+)?(?:submitted|received)|we\s+have\s+received\s+your\s+application|successfully\s+submitted|successfully\s+applied)\b/i.test(txt)) return true;
+            if (document.querySelector('[role="alert"], .error, .field-error, .form-error, .invalid-feedback, [aria-invalid="true"], iframe[src*="turnstile"], iframe[src*="recaptcha"], .cf-turnstile, .g-recaptcha')) return true;
+            return false;
+          }, null, { timeout: 350 }).catch(() => null),
+        ]);
       } finally {
         page.off('response', onSubmitResponse);
       }
@@ -1559,7 +1644,14 @@ export async function runExternalPortalAutofill({
     const reuseCurrent = command.useCurrentPage === true && Boolean(existingPage) && page.url() !== 'about:blank';
     if (!reuseCurrent) {
       await page.goto(parsedUrl.toString(), { waitUntil: 'domcontentloaded', timeout: 45000 });
-      await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => null);
+      await page.waitForFunction(
+        () => document.readyState !== 'loading' && Boolean(document.body && (
+          document.querySelector('form, input, select, textarea, button, a, h1, h2') ||
+          (document.body.innerText || '').trim().length > 0
+        )),
+        null,
+        { timeout: 2500 },
+      ).catch(() => null);
     }
 
     // Human gate check (CAPTCHA / Turnstile / OTP / Login) — never bypassed
@@ -1816,8 +1908,7 @@ export async function defaultConfirmSubmission(page, { submitHttpStatus = null, 
   }
 
   const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
-  let snapshot = await readSnapshot();
-  while (true) {
+  const evaluateOutcome = snapshot => {
     if (snapshot.validationError) {
       return {
         confirmed: false,
@@ -1840,16 +1931,44 @@ export async function defaultConfirmSubmission(page, { submitHttpStatus = null, 
         observed_url: snapshot.url,
       };
     }
-    if (Date.now() >= deadline) {
-      return {
-        confirmed: false,
-        text_confirmed: false,
-        url_confirmed: false,
-        http_status: submitHttpStatus,
-        observed_url: snapshot.url,
+    return null;
+  };
+
+  let snapshot = await readSnapshot();
+  const immediate = evaluateOutcome(snapshot);
+  if (immediate) return immediate;
+
+  const remaining = deadline - Date.now();
+  if (remaining > 0) {
+    // Mutation-driven wait wakes in <1ms as soon as confirmation text, URL, or validation error renders
+    await page.waitForFunction(() => {
+      const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+      const isVisible = el => {
+        if (!el) return false;
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
       };
-    }
-    await page.waitForTimeout(150);
+      if (/\/(?:confirmation|thanks|thank-you|submitted)\b/i.test(location.pathname || '/')) return true;
+      const text = norm(document.body?.innerText || '').slice(0, 1500);
+      if (/\b(?:thank\s+you\s+for\s+applying|application\s+(?:has\s+been\s+)?(?:submitted|received)|we\s+have\s+received\s+your\s+application|successfully\s+submitted|successfully\s+applied)\b/i.test(text)) return true;
+      const errEls = document.querySelectorAll('[role="alert"], .error, .field-error, .form-error, .invalid-feedback, [aria-invalid="true"]');
+      for (const el of errEls) {
+        if (isVisible(el)) return true;
+      }
+      return false;
+    }, null, { timeout: remaining }).catch(() => null);
     snapshot = await readSnapshot();
+    const afterWait = evaluateOutcome(snapshot);
+    if (afterWait) return afterWait;
   }
+
+  return {
+    confirmed: false,
+    text_confirmed: false,
+    url_confirmed: false,
+    http_status: submitHttpStatus,
+    observed_url: snapshot.url,
+  };
 }

@@ -36,6 +36,20 @@ export function normalizeControlType(controlType = 'text') {
   return TEXT_LIKE_CONTROLS.has(low) ? 'text' : low;
 }
 
+const WORD_BOUNDARY_RE_CACHE = new Map();
+const MAX_WORD_BOUNDARY_CACHE = 512;
+
+function getWordBoundaryRegex(lowerTerm) {
+  let re = WORD_BOUNDARY_RE_CACHE.get(lowerTerm);
+  if (re) return re;
+  re = new RegExp(`(?<![a-z0-9])${escapeRegex(lowerTerm)}(?![a-z0-9])`, 'i');
+  if (WORD_BOUNDARY_RE_CACHE.size >= MAX_WORD_BOUNDARY_CACHE) {
+    WORD_BOUNDARY_RE_CACHE.delete(WORD_BOUNDARY_RE_CACHE.keys().next().value);
+  }
+  WORD_BOUNDARY_RE_CACHE.set(lowerTerm, re);
+  return re;
+}
+
 const OPTION_NEGATION_RE = /\b(?:not|no|non|never|outside|without|unable|cannot|can't|don't|do\s+not|does\s+not|disagree|decline|refuse|except|other\s+than)\b|(?:^|\s)non-/i;
 
 export function matchOptionValue(rawValue, optionLabels) {
@@ -51,18 +65,17 @@ export function matchOptionValue(rawValue, optionLabels) {
   if (exact) return exact;
 
   // (b) Yes/No polarity prefix when saved value is Yes/No
-  if (/^yes$/i.test(low)) {
+  if (low === 'yes') {
     const yesHits = normalizedOptions.filter(opt => /^yes\b/i.test(opt));
     return yesHits.length === 1 ? yesHits[0] : null;
   }
-  if (/^no$/i.test(low)) {
+  if (low === 'no') {
     const noHits = normalizedOptions.filter(opt => /^no\b/i.test(opt));
     return noHits.length === 1 ? noHits[0] : null;
   }
 
   // (c) Word-bounded non-negated unique match
-  const escaped = escapeRegex(low);
-  const wordRe = new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i');
+  const wordRe = getWordBoundaryRegex(low);
   const valueNegated = OPTION_NEGATION_RE.test(low);
   const hits = normalizedOptions.filter(opt => {
     if (!wordRe.test(opt)) return false;
@@ -268,6 +281,110 @@ function entryCandidateQuestions(entry, { includeAliases = true } = {}) {
   return list;
 }
 
+const SAVED_ANSWERS_INDEX_CACHE = new WeakMap();
+
+function buildSavedAnswersIndex(savedAnswers) {
+  const prepared = [];
+  for (let i = 0; i < savedAnswers.length; i += 1) {
+    const entry = savedAnswers[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const vals = normalizeSavedAnswerValues(entry.answer, entry.values);
+    if (vals.length === 0) continue;
+    const siteLower = String(entry.site ?? 'all').toLowerCase();
+    const control = normalizeControlType(entry.control_type ?? 'any');
+    const updatedAt = String(entry.updated_at ?? '');
+    const allCandidates = entryCandidateQuestions(entry, { includeAliases: true });
+    const primary = allCandidates.length > 0 && typeof entry.question === 'string' && entry.question.trim()
+      ? allCandidates[0]
+      : null;
+    const primarySensitive = primary ? SENSITIVE_EXACT_ONLY_RE.test(primary.polarityText) : false;
+    const primaryTokens = primary && !primarySensitive
+      ? tokenizeForFuzzyMatch(primary.norm || primary.raw)
+      : null;
+
+    prepared.push({
+      entry,
+      vals,
+      siteLower,
+      control,
+      updatedAt,
+      allCandidates,
+      primary,
+      primarySensitive,
+      primaryTokens: primaryTokens && primaryTokens.size >= 2 ? primaryTokens : null,
+      joinedVals: vals.join(', '),
+    });
+  }
+
+  // Pre-sort descending by updatedAt once (site precedence applied cleanly on candidate buckets)
+  prepared.sort((a, b) => (b.updatedAt > a.updatedAt ? 1 : (b.updatedAt < a.updatedAt ? -1 : 0)));
+
+  const byExactRaw = new Map();
+  const byExactNorm = new Map();
+  const containmentList = [];
+  const tokenPostings = new Map();
+
+  const pushMap = (map, key, item) => {
+    if (!key) return;
+    let list = map.get(key);
+    if (!list) {
+      list = [];
+      map.set(key, list);
+    }
+    if (list[list.length - 1] !== item) list.push(item);
+  };
+
+  for (let idx = 0; idx < prepared.length; idx += 1) {
+    const item = prepared[idx];
+    item.order = idx;
+    for (const cand of item.allCandidates) {
+      if (cand.raw) pushMap(byExactRaw, cand.raw, item);
+      if (cand.norm) pushMap(byExactNorm, cand.norm, item);
+    }
+    if (item.primary && !item.primarySensitive) {
+      if (item.primary.norm && item.primary.norm.length >= 8) {
+        containmentList.push(item);
+      }
+      if (item.primaryTokens) {
+        for (const tok of item.primaryTokens) {
+          let list = tokenPostings.get(tok);
+          if (!list) {
+            list = [];
+            tokenPostings.set(tok, list);
+          }
+          list.push(item);
+        }
+      }
+    }
+  }
+
+  return {
+    len: savedAnswers.length,
+    head: savedAnswers[0],
+    tail: savedAnswers[savedAnswers.length - 1],
+    prepared,
+    byExactRaw,
+    byExactNorm,
+    containmentList,
+    tokenPostings,
+  };
+}
+
+function getSavedAnswersIndex(savedAnswers) {
+  const cached = SAVED_ANSWERS_INDEX_CACHE.get(savedAnswers);
+  if (
+    cached &&
+    cached.len === savedAnswers.length &&
+    cached.head === savedAnswers[0] &&
+    cached.tail === savedAnswers[savedAnswers.length - 1]
+  ) {
+    return cached;
+  }
+  const built = buildSavedAnswersIndex(savedAnswers);
+  SAVED_ANSWERS_INDEX_CACHE.set(savedAnswers, built);
+  return built;
+}
+
 export function findSavedFormAnswer(savedAnswers, questionText, {
   site = 'all',
   controlType = 'text',
@@ -280,45 +397,78 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
 
   const siteLower = String(site ?? 'all').toLowerCase();
   const targetControl = normalizeControlType(controlType);
-  const eligible = savedAnswers.filter(entry => {
-    if (!entry || typeof entry !== 'object') return false;
-    const entrySite = String(entry.site ?? 'all').toLowerCase();
-    if (entrySite !== 'all' && entrySite !== siteLower) return false;
-    const entryControl = normalizeControlType(entry.control_type ?? 'any');
-    if (entryControl !== 'any' && entryControl !== targetControl) return false;
-    const vals = normalizeSavedAnswerValues(entry.answer, entry.values);
-    return vals.length > 0;
-  });
+  const idx = getSavedAnswersIndex(savedAnswers);
 
-  // Sort portal-specific entries ahead of 'all', then most recently updated first.
-  eligible.sort((a, b) => {
-    const aSpec = String(a.site ?? 'all').toLowerCase() === siteLower && siteLower !== 'all' ? 1 : 0;
-    const bSpec = String(b.site ?? 'all').toLowerCase() === siteLower && siteLower !== 'all' ? 1 : 0;
-    if (aSpec !== bSpec) return bSpec - aSpec;
-    return String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? ''));
-  });
+  const isEligible = item => (
+    (item.siteLower === 'all' || item.siteLower === siteLower) &&
+    (item.control === 'any' || item.control === targetControl)
+  );
 
-  const tryMatchEntry = (entry, matchType) => {
-    const vals = normalizeSavedAnswerValues(entry.answer, entry.values);
+  const tryMatchItem = (item, matchType) => {
     if (targetControl === 'text') {
-      return { id: entry.id, values: [vals.join(', ')], source: 'saved_qa', matchType, entry };
+      return { id: item.entry.id, values: [item.joinedVals], source: 'saved_qa', matchType, entry: item.entry };
     }
-    const matchedOpts = matchValuesToOptions(vals, optionLabels);
+    const matchedOpts = matchValuesToOptions(item.vals, optionLabels);
     if (!matchedOpts) return null;
     if (targetControl === 'radio' || targetControl === 'chip') {
-      return { id: entry.id, values: [matchedOpts[0]], source: 'saved_qa', matchType, entry };
+      return { id: item.entry.id, values: [matchedOpts[0]], source: 'saved_qa', matchType, entry: item.entry };
     }
-    return { id: entry.id, values: matchedOpts, source: 'saved_qa', matchType, entry };
+    return { id: item.entry.id, values: matchedOpts, source: 'saved_qa', matchType, entry: item.entry };
   };
 
-  // Pass 1: exact raw or normalized key match (including aliases).
-  for (const entry of eligible) {
-    for (const candidate of entryCandidateQuestions(entry, { includeAliases: true })) {
-      if ((rawTarget && candidate.raw === rawTarget) || (normalizedTarget && candidate.norm === normalizedTarget)) {
-        const hit = tryMatchEntry(entry, 'exact');
-        if (hit) return hit;
+  // Helper to iterate a pre-sorted list with site-specific items ahead of 'all'
+  const pickFirstMatch = (items, matchType, predicate = null) => {
+    if (!items || items.length === 0) return null;
+    let fallbackHit = null;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!isEligible(item)) continue;
+      const isSpecific = siteLower !== 'all' && item.siteLower === siteLower;
+      if (!isSpecific && fallbackHit) continue;
+      if (predicate && !predicate(item)) continue;
+      const hit = tryMatchItem(item, matchType);
+      if (hit) {
+        if (isSpecific || siteLower === 'all') return hit;
+        fallbackHit = hit;
       }
     }
+    return fallbackHit;
+  };
+
+  // Pass 1: exact raw or normalized key match (including aliases) via O(1) index.
+  const rawBucket = rawTarget ? idx.byExactRaw.get(rawTarget) : null;
+  const normBucket = normalizedTarget ? idx.byExactNorm.get(normalizedTarget) : null;
+  if (rawBucket || normBucket) {
+    let combined;
+    if (rawBucket && normBucket) {
+      if (rawBucket === normBucket) {
+        combined = rawBucket;
+      } else {
+        const seen = new Set();
+        combined = [];
+        let a = 0;
+        let b = 0;
+        while (a < rawBucket.length && b < normBucket.length) {
+          const next = rawBucket[a].order <= normBucket[b].order ? rawBucket[a++] : normBucket[b++];
+          if (!seen.has(next)) {
+            seen.add(next);
+            combined.push(next);
+          }
+        }
+        while (a < rawBucket.length) {
+          const next = rawBucket[a++];
+          if (!seen.has(next)) { seen.add(next); combined.push(next); }
+        }
+        while (b < normBucket.length) {
+          const next = normBucket[b++];
+          if (!seen.has(next)) { seen.add(next); combined.push(next); }
+        }
+      }
+    } else {
+      combined = rawBucket || normBucket;
+    }
+    const exactHit = pickFirstMatch(combined, 'exact');
+    if (exactHit) return exactHit;
   }
 
   // Legal/consent/visa/work-authorization/EEO questions are restricted to Pass 1 exact match only.
@@ -327,40 +477,62 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
   }
 
   // Pass 2: high-confidence forward containment match (min 8 chars, primary question only, polarity-guarded).
-  for (const entry of eligible) {
-    for (const candidate of entryCandidateQuestions(entry, { includeAliases: false })) {
-      if (!candidate.norm || candidate.norm.length < 8 || normalizedTarget.length < 8) continue;
-      if (SENSITIVE_EXACT_ONLY_RE.test(candidate.polarityText)) continue;
-      if (normalizedTarget.includes(candidate.norm) && !hasQuestionPolarityConflict(questionText, candidate.polarityText)) {
-        const hit = tryMatchEntry(entry, 'containment');
-        if (hit) return hit;
-      }
-    }
+  if (normalizedTarget.length >= 8 && idx.containmentList.length > 0) {
+    const contHit = pickFirstMatch(
+      idx.containmentList,
+      'containment',
+      item => normalizedTarget.includes(item.primary.norm) &&
+        !hasQuestionPolarityConflict(questionText, item.primary.polarityText),
+    );
+    if (contHit) return contHit;
   }
 
-  // Pass 3: fuzzy token/synonym Jaccard matching (>= 0.68 and >= 2 shared tokens, primary question only, polarity-guarded).
+  // Pass 3: fuzzy token/synonym Jaccard matching (>= 0.68 and >= 2 shared tokens) via inverted token index.
   const targetTokens = tokenizeForFuzzyMatch(questionText);
-  if (targetTokens.size >= 2) {
-    let bestHit = null;
-    let bestScore = 0;
-    for (const entry of eligible) {
-      for (const candidate of entryCandidateQuestions(entry, { includeAliases: false })) {
-        if (SENSITIVE_EXACT_ONLY_RE.test(candidate.polarityText)) continue;
-        const candidateTokens = tokenizeForFuzzyMatch(candidate.norm || candidate.raw);
-        if (candidateTokens.size < 2) continue;
-        const { score, shared } = jaccardSimilarity(targetTokens, candidateTokens);
-        if (shared >= 2 && score >= 0.68 && score > bestScore) {
-          if (!hasQuestionPolarityConflict(questionText, candidate.polarityText)) {
-            const hit = tryMatchEntry(entry, 'fuzzy');
+  if (targetTokens.size >= 2 && idx.tokenPostings.size > 0) {
+    const sharedCounts = new Map();
+    for (const tok of targetTokens) {
+      const postings = idx.tokenPostings.get(tok);
+      if (!postings) continue;
+      for (let i = 0; i < postings.length; i += 1) {
+        const item = postings[i];
+        sharedCounts.set(item, (sharedCounts.get(item) || 0) + 1);
+      }
+    }
+
+    if (sharedCounts.size > 0) {
+      const candidates = [];
+      for (const [item, shared] of sharedCounts.entries()) {
+        if (shared < 2 || !isEligible(item)) continue;
+        const union = targetTokens.size + item.primaryTokens.size - shared;
+        const score = union > 0 ? shared / union : 0;
+        if (score >= 0.68) {
+          candidates.push({ item, score });
+        }
+      }
+      if (candidates.length > 0) {
+        // Preserve exact tie-breaking order: site-specific first, then pre-sorted updatedAt desc
+        candidates.sort((a, b) => {
+          const aSpec = siteLower !== 'all' && a.item.siteLower === siteLower ? 1 : 0;
+          const bSpec = siteLower !== 'all' && b.item.siteLower === siteLower ? 1 : 0;
+          if (aSpec !== bSpec) return bSpec - aSpec;
+          return a.item.order - b.item.order;
+        });
+        let bestHit = null;
+        let bestScore = 0;
+        for (const { item, score } of candidates) {
+          if (score <= bestScore) continue;
+          if (!hasQuestionPolarityConflict(questionText, item.primary.polarityText)) {
+            const hit = tryMatchItem(item, 'fuzzy');
             if (hit) {
               bestScore = score;
               bestHit = hit;
             }
           }
         }
+        if (bestHit) return bestHit;
       }
     }
-    if (bestHit) return bestHit;
   }
 
   return null;
@@ -420,10 +592,9 @@ export function resolveExtendedDeterministicFact(questionText, facts = {}) {
   if (/\b(?:relevant\s+(?:years?\s*(?:of\s*)?)?(?:work\s*)?experience|years?\s*(?:of\s*)?relevant\s*(?:work\s*)?experience)\b/i.test(q) &&
       facts.relevant_experience_years != null && String(facts.relevant_experience_years).trim() !== '') {
     const hasSpecificSkill = facts.skill_experience_years && typeof facts.skill_experience_years === 'object'
-      && Object.keys(facts.skill_experience_years).some(skill => {
-        const escaped = escapeRegex(skill);
-        return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(q);
-      });
+      && Object.keys(facts.skill_experience_years).some(skill =>
+        getWordBoundaryRegex(skill.toLowerCase()).test(q),
+      );
     const topicMatch = /\b(?:in|with|on|using)\s+([a-z0-9.+#-]+(?:\s+[a-z0-9.+#-]+){0,2})/i.exec(q);
     const genericTopicRe = /^(?:years?|yrs?|months?|this\s+(?:role|field|domain|area|industry)|the\s+(?:role|field|domain|area|industry)|qa|testing|quality\s+assurance|software\s+testing|test\s+automation|automation\s+testing|sdet)\b/i;
     const hasUnknownSpecificTopic = Boolean(topicMatch && !genericTopicRe.test(topicMatch[1].trim()));
@@ -581,8 +752,7 @@ export function matchesJobFilters(job, filters = {}) {
     for (const rawExcluded of filters.excluded_companies) {
       const excluded = normalizeSpaces(rawExcluded).toLowerCase();
       if (!excluded) continue;
-      const escaped = excluded.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const boundary = new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i');
+      const boundary = getWordBoundaryRegex(excluded);
       if ((company && boundary.test(company)) || (title && boundary.test(title))) {
         return { allowed: false, reason: `excluded_company:${rawExcluded}` };
       }
@@ -596,8 +766,7 @@ export function matchesJobFilters(job, filters = {}) {
     const matchedRequired = filters.required_title_keywords.some(rawKw => {
       const kw = normalizeSpaces(rawKw).toLowerCase();
       if (!kw) return false;
-      const escaped = escapeRegex(kw);
-      return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(title);
+      return getWordBoundaryRegex(kw).test(title);
     });
     if (!matchedRequired) {
       return { allowed: false, reason: `missing_required_title_keyword:${title.slice(0, 60)}` };
@@ -608,8 +777,7 @@ export function matchesJobFilters(job, filters = {}) {
     for (const rawKw of filters.excluded_title_keywords) {
       const kw = normalizeSpaces(rawKw).toLowerCase();
       if (!kw) continue;
-      const escaped = escapeRegex(kw);
-      if (title && new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(title)) {
+      if (title && getWordBoundaryRegex(kw).test(title)) {
         return { allowed: false, reason: `excluded_title_keyword:${rawKw}` };
       }
     }

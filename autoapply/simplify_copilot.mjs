@@ -4,9 +4,9 @@ import { probeSimplifyExtension } from './cdp_bridge.mjs';
 export { SIMPLIFY_EXTENSION_ID, detectInstalledSimplifyExtension, probeSimplifyExtension };
 
 export const SIMPLIFY_DEFAULT_TIMEOUT_MS = 4500;
-export const SIMPLIFY_DEFAULT_SETTLE_MS = 180;
-export const SIMPLIFY_DEFAULT_FIRST_CHANGE_MS = 900;
-export const SIMPLIFY_DEFAULT_POLL_MS = 40;
+export const SIMPLIFY_DEFAULT_SETTLE_MS = 90;
+export const SIMPLIFY_DEFAULT_FIRST_CHANGE_MS = 450;
+export const SIMPLIFY_DEFAULT_POLL_MS = 20;
 
 function normalizeText(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -914,11 +914,35 @@ export async function runSimplifyFirstPass(page, {
       ? await clickSimplifyActionInFrame(detection._frame, 'launcher')
       : await clickSimplifyActionInDom(page, 'launcher');
     if (clickedLauncher) {
-      const expandDeadline = Date.now() + Math.max(80, launcherWaitMs);
-      while (Date.now() < expandDeadline) {
-        await page.waitForTimeout(Math.min(pollIntervalMs, 40));
+      // Immediate check first (synchronous click handlers expand within same turn)
+      detection = await detectSimplifyCopilot(page);
+      if (!detection.hasAutofillButton) {
+        const expandWait = Math.max(80, launcherWaitMs);
+        await page.waitForFunction(() => {
+          const checkRoot = (root, depth) => {
+            if (!root || depth > 5) return false;
+            const els = root.querySelectorAll
+              ? root.querySelectorAll('button, [role="button"], a, [data-simplify-autofill], [data-action="autofill"]')
+              : [];
+            for (const el of els) {
+              const st = getComputedStyle(el);
+              if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              if (el.hasAttribute('data-simplify-autofill') || el.getAttribute('data-action') === 'autofill') return true;
+              const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
+              if (/\b(?:autofill\s+this\s+page|autofill\s+application|autofill\s+form|fill\s+this\s+page|autofill)\b/i.test(txt) &&
+                  !/\b(?:autofill\s+with\s+resume|disable|settings)\b/i.test(txt)) return true;
+            }
+            const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            for (const node of all) {
+              if (node.shadowRoot && checkRoot(node.shadowRoot, depth + 1)) return true;
+            }
+            return false;
+          };
+          return checkRoot(document, 0);
+        }, null, { timeout: expandWait }).catch(() => null);
         detection = await detectSimplifyCopilot(page);
-        if (detection.hasAutofillButton) break;
       }
     }
   }
@@ -965,50 +989,139 @@ export async function runSimplifyFirstPass(page, {
       });
     }
 
-    // Dynamic settling: wait for Simplify mutations/values to stabilize, bounded by timeoutMs.
-    const triggerStart = Date.now();
-    const hardDeadline = triggerStart + Math.max(200, Number(timeoutMs) || SIMPLIFY_DEFAULT_TIMEOUT_MS);
-    const effectiveSettleQuiet = Math.max(60, Number(settleQuietMs) || SIMPLIFY_DEFAULT_SETTLE_MS);
+    // Dynamic settling inside the browser in ONE single evaluate() call (zero IPC polling chatter):
+    // watches MutationObserver + input/change events + shadow-DOM Simplify status and resolves immediately on settle.
+    const effectiveTimeout = Math.max(150, Number(timeoutMs) || SIMPLIFY_DEFAULT_TIMEOUT_MS);
+    const effectiveSettleQuiet = Math.max(35, Number(settleQuietMs) || SIMPLIFY_DEFAULT_SETTLE_MS);
     const effectiveFirstChange = Math.min(
-      Math.max(150, Number(firstChangeTimeoutMs) || SIMPLIFY_DEFAULT_FIRST_CHANGE_MS),
-      Math.max(200, Number(timeoutMs) || SIMPLIFY_DEFAULT_TIMEOUT_MS),
+      Math.max(120, Number(firstChangeTimeoutMs) || SIMPLIFY_DEFAULT_FIRST_CHANGE_MS),
+      effectiveTimeout,
     );
-    const stepMs = Math.max(20, Math.min(80, Number(pollIntervalMs) || SIMPLIFY_DEFAULT_POLL_MS));
+    const stepMs = Math.max(15, Math.min(40, Number(pollIntervalMs) || SIMPLIFY_DEFAULT_POLL_MS));
 
-    let lastDigest = initialProbe.digest;
-    let lastEvents = initialProbe.events;
-    let sawActivity = false;
-    let lastActivityAt = triggerStart;
-
-    while (Date.now() < hardDeadline) {
-      await page.waitForTimeout(stepMs);
-      const probe = await readSettleProbe(page, selectors);
-      const now = Date.now();
-      if (probe.digest !== lastDigest || probe.events !== lastEvents) {
-        lastDigest = probe.digest;
-        lastEvents = probe.events;
-        sawActivity = true;
-        lastActivityAt = now;
-      }
-      if (probe.isDone && !probe.isBusy) {
-        // Give one brief quiet window for final synchronous DOM flush if events just fired
-        if (now - lastActivityAt >= Math.min(60, effectiveSettleQuiet)) {
-          settled = true;
-          break;
+    settled = await page.evaluate(({
+      rootSelectors,
+      initDigest,
+      initEvents,
+      hardTimeoutMs,
+      settleQuiet,
+      firstChangeTimeout,
+      tickMs,
+    }) => new Promise(resolveSettle => {
+      const fnv1a = str => {
+        let hash = 0x811c9dc5;
+        for (let i = 0; i < str.length; i += 1) {
+          hash ^= str.charCodeAt(i);
+          hash = Math.imul(hash, 0x01000193);
         }
+        return (hash >>> 0).toString(16).padStart(8, '0');
+      };
+      let root = null;
+      for (const sel of rootSelectors) {
+        const found = document.querySelector(sel);
+        if (found) { root = found; break; }
       }
-      if (sawActivity && !probe.isBusy && (now - lastActivityAt >= effectiveSettleQuiet)) {
-        settled = true;
-        break;
-      }
-      if (!sawActivity && !probe.isBusy && (now - triggerStart >= effectiveFirstChange)) {
-        settled = false;
-        break;
-      }
-    }
-    if (!settled && sawActivity) {
-      settled = true;
-    }
+      root = root || document.body;
+
+      const sample = () => {
+        const parts = [];
+        for (const el of root.querySelectorAll('input, select, textarea')) {
+          const tag = el.tagName.toLowerCase();
+          const t = tag === 'input' ? (el.type || 'text').toLowerCase() : tag;
+          if (['hidden', 'submit', 'button', 'image', 'reset', 'password'].includes(t)) continue;
+          if (t === 'file') parts.push(`f:${el.files?.length || 0}:${el.files?.[0]?.size || 0}`);
+          else if (t === 'checkbox' || t === 'radio') parts.push(`${t}:${el.checked ? 1 : 0}`);
+          else parts.push(`${t}:${fnv1a(String(el.value || '').trim())}`);
+        }
+        for (const btn of root.querySelectorAll('[role="radiogroup"] button, .ashby-application-form-field-entry button, [data-field-type="boolean"] button')) {
+          const pressed = btn.getAttribute('aria-pressed') === 'true' ||
+            btn.getAttribute('aria-checked') === 'true' ||
+            btn.dataset.selected === 'true' ||
+            /\b(?:selected|active|checked)\b/i.test(String(btn.className || ''));
+          if (pressed) parts.push(`t:${fnv1a(String(btn.innerText || '').trim())}`);
+        }
+        let isBusy = false;
+        let isDone = false;
+        const statusStack = [[document.documentElement || document, false, 0]];
+        while (statusStack.length > 0) {
+          const [node, insideSim, depth] = statusStack.pop();
+          if (!node || depth > 5) continue;
+          const children = node.children;
+          if (!children) continue;
+          for (let i = 0; i < children.length; i += 1) {
+            const el = children[i];
+            const tag = el.tagName.toLowerCase();
+            const isSim = insideSim || tag.startsWith('simplify-') ||
+              el.hasAttribute('data-simplify') || el.hasAttribute('data-simplify-copilot') ||
+              /simplify/i.test(`${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`);
+            if (isSim) {
+              const stAttr = String(el.getAttribute('data-simplify-status') || '').toLowerCase();
+              if (stAttr === 'filling' || stAttr === 'loading' || el.getAttribute('aria-busy') === 'true') {
+                isBusy = true;
+              } else if (stAttr === 'done' || stAttr === 'complete' || stAttr === 'completed') {
+                isDone = true;
+              }
+            }
+            if (el.shadowRoot && depth < 5) statusStack.push([el.shadowRoot, isSim, depth + 1]);
+            if (el.children && el.children.length > 0) statusStack.push([el, isSim, depth]);
+          }
+        }
+        const mon = window.__autoapplySimplifyMonitor?.state;
+        return { digest: fnv1a(parts.join('|')), events: mon ? mon.events : 0, isBusy, isDone };
+      };
+
+      const start = performance.now();
+      let lastDigest = initDigest;
+      let lastEvents = initEvents;
+      let sawActivity = false;
+      let lastActivityAt = start;
+      let finished = false;
+      let timerId = null;
+
+      const done = val => {
+        if (finished) return;
+        finished = true;
+        if (timerId !== null) clearTimeout(timerId);
+        resolveSettle(val);
+      };
+
+      const check = () => {
+        const now = performance.now();
+        const p = sample();
+        if (p.digest !== lastDigest || p.events !== lastEvents) {
+          lastDigest = p.digest;
+          lastEvents = p.events;
+          sawActivity = true;
+          lastActivityAt = now;
+        }
+        if (p.isDone && !p.isBusy) {
+          if (now - lastActivityAt >= Math.min(20, settleQuiet)) {
+            return done(true);
+          }
+        }
+        if (sawActivity && !p.isBusy && (now - lastActivityAt >= settleQuiet)) {
+          return done(true);
+        }
+        if (!sawActivity && !p.isBusy && (now - start >= firstChangeTimeout)) {
+          return done(false);
+        }
+        if (now - start >= hardTimeoutMs) {
+          return done(sawActivity);
+        }
+        timerId = setTimeout(check, tickMs);
+      };
+
+      // Check on next tick/microtask so synchronous Simplify click handlers settle in <20ms
+      timerId = setTimeout(check, Math.min(15, tickMs));
+    }), {
+      rootSelectors: selectors,
+      initDigest: initialProbe.digest,
+      initEvents: initialProbe.events,
+      hardTimeoutMs: effectiveTimeout,
+      settleQuiet: effectiveSettleQuiet,
+      firstChangeTimeout: effectiveFirstChange,
+      tickMs: stepMs,
+    }).catch(() => false);
   } finally {
     await cleanupActivityObserver(page);
   }

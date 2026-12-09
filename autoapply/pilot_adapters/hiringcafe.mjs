@@ -330,29 +330,34 @@ export async function discoverHiringCafeJobs({
   let apiCapturedResolve = null;
   const apiCapturedPromise = new Promise(resolve => { apiCapturedResolve = resolve; });
 
-  const onResponse = async response => {
-    try {
-      const url = response.url();
-      if (response.status() < 200 || response.status() >= 300) return;
-      const contentType = response.headers()['content-type'] || '';
-      if (!contentType.includes('json')) return;
-      if (!/hiring\.cafe|hiringcafe\.com|127\.0\.0\.1|localhost|\/api\//i.test(url)) return;
-      const body = await response.json().catch(() => null);
-      if (observedJsonResponses.length < 10) {
-        const u = new URL(url);
-        observedJsonResponses.push({
-          path: u.pathname,
-          keys: body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body).slice(0, 10) : (Array.isArray(body) ? [`array(${body.length})`] : []),
-        });
+  const pendingResponseTasks = new Set();
+  const onResponse = response => {
+    const task = (async () => {
+      try {
+        const url = response.url();
+        if (response.status() < 200 || response.status() >= 300) return;
+        const contentType = response.headers()['content-type'] || '';
+        if (!contentType.includes('json')) return;
+        if (!/hiring\.cafe|hiringcafe\.com|127\.0\.0\.1|localhost|\/api\//i.test(url)) return;
+        const body = await response.json().catch(() => null);
+        if (observedJsonResponses.length < 10) {
+          const u = new URL(url);
+          observedJsonResponses.push({
+            path: u.pathname,
+            keys: body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body).slice(0, 10) : (Array.isArray(body) ? [`array(${body.length})`] : []),
+          });
+        }
+        const items = extractJobsArrayFromApiPayload(body);
+        if (items.length > 0 && items.some(it => it && typeof it === 'object' && (it.apply_url || it.applyUrl || it.job_information || it.v5_processed_job_data))) {
+          capturedApiItems.push(...items);
+          apiCapturedResolve?.(true);
+        }
+      } catch {
+        // Passive observer must never break navigation.
       }
-      const items = extractJobsArrayFromApiPayload(body);
-      if (items.length > 0 && items.some(it => it && typeof it === 'object' && (it.apply_url || it.applyUrl || it.job_information || it.v5_processed_job_data))) {
-        capturedApiItems.push(...items);
-        apiCapturedResolve?.(true);
-      }
-    } catch {
-      // Passive observer must never break navigation.
-    }
+    })();
+    pendingResponseTasks.add(task);
+    task.finally(() => pendingResponseTasks.delete(task));
   };
 
   page.on('response', onResponse);
@@ -364,9 +369,12 @@ export async function discoverHiringCafeJobs({
         .waitFor({ state: 'visible', timeout: 12000 })
         .catch(() => null),
     ]);
-    // Brief settle so any in-flight JSON parse callback completes.
-    if (capturedApiItems.length === 0) {
-      await page.waitForTimeout(300);
+    // Drain any in-flight JSON parse callbacks deterministically (0ms on SSR pages with no XHR).
+    if (capturedApiItems.length === 0 && pendingResponseTasks.size > 0) {
+      await Promise.race([
+        Promise.all([...pendingResponseTasks]),
+        new Promise(r => setTimeout(r, 120)),
+      ]);
     }
 
     let rawItems = capturedApiItems;

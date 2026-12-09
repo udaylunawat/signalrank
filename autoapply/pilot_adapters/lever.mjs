@@ -60,7 +60,6 @@ export async function run(params) {
         if (await spinner.isVisible().catch(() => false)) {
           await spinner.waitFor({ state: 'hidden', timeout: 8000 }).catch(() => null);
         }
-        await page.waitForTimeout(250);
       },
       submitLocator(page) {
         return resolveFirstMatchingLocator(

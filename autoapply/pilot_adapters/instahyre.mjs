@@ -40,7 +40,7 @@ async function openOpportunityModalInSpa(page, job, expectedTitle, { rateGoverno
     const closeBtn = page.locator('.modal.in .close, .modal.show .close, [class*="modal"] button[aria-label*="close" i], #job-details-modal .close, .close-modal').filter({ visible: true }).first();
     if (await closeBtn.count() > 0) {
       await closeBtn.click({ timeout: 2000 }).catch(() => null);
-      await page.waitForTimeout(250);
+      await closeBtn.waitFor({ state: 'hidden', timeout: 400 }).catch(() => null);
     }
   };
   await closeAnyModal();
@@ -51,8 +51,8 @@ async function openOpportunityModalInSpa(page, job, expectedTitle, { rateGoverno
     const nextBtn = page.locator('.pagination a, .pagination button, button, a').filter({ hasText: /^Next(?:\s*»)?$/i }).filter({ visible: true }).first();
     if (await nextBtn.count() > 0) {
       await nextBtn.click({ timeout: 5000 }).catch(() => null);
-      await page.waitForTimeout(1500);
       card = page.locator(`.employer-block:has(#job-skills-${job.posting_id})`).first();
+      await card.waitFor({ state: 'visible', timeout: 1500 }).catch(() => null);
     }
   }
   if (await card.count() === 0) {

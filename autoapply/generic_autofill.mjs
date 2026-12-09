@@ -35,11 +35,17 @@ export function protectedField(field){
  return field.type==='password'||isSensitiveQuestion(field.label)||isAiDirectedField(field)||PROTECTED_PATTERN.test(combined)||(optionsText.length>0&&isSensitiveQuestion(optionsText));
 }
 function escapeRegex(s){return s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');}
-function scrubText(text,factValues,maxLen){
+function buildFactValuesRegex(facts){
+ const factValues=Object.values(facts??{})
+  .filter(v=>typeof v==='string'&&v.trim().length>=4)
+  .map(v=>v.trim())
+  .sort((a,b)=>b.length-a.length);
+ if(!factValues.length)return null;
+ return new RegExp(factValues.map(escapeRegex).join('|'),'gi');
+}
+function scrubText(text,factValuesRe,maxLen){
  let out=String(text??'');
- for(const val of factValues){
-  out=out.replace(new RegExp(escapeRegex(val),'gi'),'[REDACTED]');
- }
+ if(factValuesRe)out=out.replace(factValuesRe,'[REDACTED]');
  out=out
   .replace(/\b(?:https?:\/\/|www\.)[^\s"'<>]+/gi,'[REDACTED]')
   .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,'[REDACTED]')
@@ -49,14 +55,10 @@ function scrubText(text,factValues,maxLen){
   .replace(/(?:\+?\d[\d\s().-]*\d)/g,m=>m.replace(/\D/g,'').length>=7?'[REDACTED]':m);
  return out.length>maxLen?out.slice(0,maxLen):out;
 }
-function scrubOutboundField(field,facts){
- const factValues=Object.values(facts??{})
-  .filter(v=>typeof v==='string'&&v.trim().length>=4)
-  .map(v=>v.trim())
-  .sort((a,b)=>b.length-a.length);
- const scrubbed={...field,label:scrubText(field.label,factValues,240)};
+function scrubOutboundField(field,facts,factValuesRe=buildFactValuesRegex(facts)){
+ const scrubbed={...field,label:scrubText(field.label,factValuesRe,240)};
  if(Array.isArray(field.options)){
-  scrubbed.options=field.options.map(opt=>scrubText(opt,factValues,120));
+  scrubbed.options=field.options.map(opt=>scrubText(opt,factValuesRe,120));
  }
  return scrubbed;
 }
@@ -101,11 +103,29 @@ export function resolveValue(field,fact,value){
 
 export function propose(form,facts,mapping={}){
  const result=[];
+ const byLabel=new Map();
+ for(const field of form.fields){
+  const key=norm(field.label);
+  let bucket=byLabel.get(key);
+  if(!bucket){bucket=[];byLabel.set(key,bucket);}
+  bucket.push(field);
+ }
  for(const field of form.fields){
   let reason=null,value=null,fact=null,source='deterministic';
-  const peers=form.fields.filter(other=>other.id!==field.id&&norm(other.label)===norm(field.label));
-  const distinct=peers.every(other=>field.structure?.distinct_label_peer_ids?.includes(other.id)&&other.structure?.distinct_label_peer_ids?.includes(field.id));
-  if(!field.label||(peers.length&&!distinct))reason='ambiguous_label';
+  const bucket=byLabel.get(norm(field.label));
+  const hasPeers=bucket&&bucket.length>1;
+  let distinct=true;
+  if(hasPeers){
+   const ownPeers=field.structure?.distinct_label_peer_ids;
+   for(let i=0;i<bucket.length;i+=1){
+    const other=bucket[i];
+    if(other.id===field.id)continue;
+    if(!ownPeers?.includes(other.id)||!other.structure?.distinct_label_peer_ids?.includes(field.id)){
+     distinct=false;break;
+    }
+   }
+  }
+  if(!field.label||(hasPeers&&!distinct))reason='ambiguous_label';
   else if(protectedField(field))reason='human_review_required';
   else if(field.type==='file')reason='artifact_required';
   else if(field.structure?.kind==='unqualified_autocomplete')reason='unqualified_autocomplete';
@@ -220,7 +240,8 @@ export async function mapUnfamiliar(fields,facts,{
   try{if(JSON.parse(readFileSync(statePath,'utf8')).retry_at>now)return {status:'blocked',reason:'cooldown_active',inference_requests:0,...partial};}
   catch{return {status:'blocked',reason:'invalid_cooldown',inference_requests:0,...partial};}
  }
- const scrubbedPending=uncachedPending.map(field=>scrubOutboundField(field,facts));
+ const factValuesRe=buildFactValuesRegex(facts);
+ const scrubbedPending=uncachedPending.map(field=>scrubOutboundField(field,facts,factValuesRe));
  let stage='catalog',attempts=0;
  try{
   let model=useModelCatalogCache?getCachedEligibleModel(modelId,{fetcher,nowMs:now}):null;

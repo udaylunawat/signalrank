@@ -5,7 +5,7 @@ import {
   canonicalExternalKey,
   canonicalJob,
   classifySiteAndUrl,
-  isAttemptKeyBlocked,
+  getBlockedAttemptKeys,
 } from '../../../../autoapply/pilot_guard.mjs';
 
 const HOST_TO_SITE = [
@@ -131,12 +131,13 @@ export function writeQueueAtomic(queuePath, items) {
 export function appendQueueItems(queuePath, rawItems, { ledger = null, now = new Date().toISOString(), allowLoopback = false } = {}) {
   const existing = readQueue(queuePath);
   const byKey = new Map(existing.map(item => [item.key, item]));
+  const blockedKeys = ledger ? getBlockedAttemptKeys(ledger) : null;
   const added = [];
   const skipped = [];
 
   for (const raw of rawItems) {
     const item = normalizeQueueItem(raw, { now, allowLoopback });
-    if (ledger && (isAttemptKeyBlocked(ledger, item.key) || (item.source_key && isAttemptKeyBlocked(ledger, item.source_key)))) {
+    if (blockedKeys && (blockedKeys.has(item.key) || (item.source_key && blockedKeys.has(item.source_key)))) {
       skipped.push({ key: item.key, reason: 'already_blocked_in_ledger' });
       continue;
     }
@@ -229,10 +230,11 @@ export function summarizeQueue(queuePath) {
 export function pickNextJobs(queuePath, { site = null, limit = 5, ledger = null } = {}) {
   const items = readQueue(queuePath);
   const targetSite = site ? String(site).trim().toLowerCase() : null;
+  const blockedKeys = ledger ? getBlockedAttemptKeys(ledger) : null;
   const eligible = items.filter(item => {
     if (item.status !== 'queued') return false;
     if (targetSite && item.site !== targetSite) return false;
-    if (ledger && (isAttemptKeyBlocked(ledger, item.key) || (item.source_key && isAttemptKeyBlocked(ledger, item.source_key)))) {
+    if (blockedKeys && (blockedKeys.has(item.key) || (item.source_key && blockedKeys.has(item.source_key)))) {
       return false;
     }
     return true;
@@ -240,7 +242,9 @@ export function pickNextJobs(queuePath, { site = null, limit = 5, ledger = null 
   eligible.sort((a, b) => {
     const scoreDiff = (Number(b.score) || 0) - (Number(a.score) || 0);
     if (scoreDiff !== 0) return scoreDiff;
-    return String(a.added_at || '').localeCompare(String(b.added_at || ''));
+    const aAt = String(a.added_at || '');
+    const bAt = String(b.added_at || '');
+    return aAt < bAt ? -1 : (aAt > bAt ? 1 : 0);
   });
   return eligible.slice(0, Math.max(0, limit));
 }

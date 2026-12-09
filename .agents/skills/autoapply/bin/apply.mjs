@@ -15,21 +15,8 @@ import {
   upsertSavedFormAnswer,
   upsertSavedFormAnswersBatch,
 } from '../../../../autoapply/pilot_guard.mjs';
-import { discoverPortalJobs, executeUnifiedTarget } from '../../../../autoapply/autonomous_pilot.mjs';
-import { openSession } from '../../../../autoapply/session_browser.mjs';
-import { chromium } from '../../../../autoapply/browser_runtime.mjs';
-import { openApprovedCdpBridge } from '../../../../autoapply/cdp_bridge.mjs';
 import { PilotBenchmark } from '../../../../autoapply/pilot_benchmark.mjs';
 import { readLedgerStatus } from '../../../../scripts/pilot_ledger.mjs';
-import {
-  ATS_ALLOWED_HOSTS,
-  ATS_SITES,
-  DEFAULT_ALLOWED_HOSTS,
-  DEFAULT_CDP_URL,
-  createHandoverRequester,
-  redactForStdout,
-  validateDashboardUrl,
-} from '../../../../scripts/playwright_pilot.mjs';
 import {
   appendQueueItems,
   inferSiteFromUrl,
@@ -39,7 +26,23 @@ import {
   summarizeQueue,
   updateQueueItemStatus,
 } from '../scripts/queue.mjs';
-import { captureSanitizedFixtureFromPage } from '../scripts/snapshot_dom.mjs';
+
+const DEFAULT_CDP_URL = 'ws://127.0.0.1:9222/devtools/browser';
+const ATS_SITES = new Set([
+  'hiringcafe', 'openingsfirst',
+  'greenhouse', 'lever', 'ashby', 'workday',
+  'icims', 'taleo', 'successfactors', 'smartrecruiters', 'bamboohr', 'workable',
+  'company_portal',
+]);
+
+let _pilotModPromise = null;
+function loadPilotMod() {
+  return _pilotModPromise ??= import('../../../../scripts/playwright_pilot.mjs');
+}
+let _autoPilotModPromise = null;
+function loadAutonomousPilotMod() {
+  return _autoPilotModPromise ??= import('../../../../autoapply/autonomous_pilot.mjs');
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(__dirname, '../../../..');
@@ -312,6 +315,7 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
 }
 
 async function openBrowserContext(flags, { enableAts = false, autoAttach = false, extraHosts = [] } = {}) {
+  const { DEFAULT_ALLOWED_HOSTS, ATS_ALLOWED_HOSTS } = await loadPilotMod();
   const cdpUrl = String(flags['cdp-url'] ?? process.env.AUTOAPPLY_CDP_URL ?? DEFAULT_CDP_URL).trim();
   const profileDir = String(flags['profile-dir'] ?? process.env.AUTOAPPLY_PROFILE_DIR ?? '').trim();
   let attachExisting = Boolean(flags['attach-existing']);
@@ -331,6 +335,10 @@ async function openBrowserContext(flags, { enableAts = false, autoAttach = false
     : [...new Set([...baseHosts, ...extraHosts.filter(Boolean)])];
 
   if (attachExisting) {
+    const [{ openApprovedCdpBridge }, { chromium }] = await Promise.all([
+      import('../../../../autoapply/cdp_bridge.mjs'),
+      import('../../../../autoapply/browser_runtime.mjs'),
+    ]);
     const bridge = await openApprovedCdpBridge(cdpUrl, {
       timeoutMs: 180000,
       allowedHosts,
@@ -365,6 +373,7 @@ async function openBrowserContext(flags, { enableAts = false, autoAttach = false
       + 'Either launch Chrome with --remote-debugging-port=9222 (recommended for Simplify Copilot) or pass --profile-dir <path>.',
     );
   }
+  const { openSession } = await import('../../../../autoapply/session_browser.mjs');
   const session = await openSession({ profileDir: resolve(profileDir), headless: false });
   return {
     context: session.context,
@@ -394,8 +403,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
   const { positionals, flags } = parseArgv(argv);
   const [cmd, sub] = positionals;
   const openContextFn = deps.openBrowserContext ?? openBrowserContext;
-  const executeTargetFn = deps.executeUnifiedTarget ?? executeUnifiedTarget;
-  const discoverFn = deps.discoverPortalJobs ?? discoverPortalJobs;
+  const executeTargetFn = deps.executeUnifiedTarget ?? (async (opts) => (await loadAutonomousPilotMod()).executeUnifiedTarget(opts));
+  const discoverFn = deps.discoverPortalJobs ?? (async (opts) => (await loadAutonomousPilotMod()).discoverPortalJobs(opts));
   const probeSimplifyFn = deps.probeSimplify ?? probeSimplifyReadiness;
 
   if (!cmd || flags.help) {
@@ -520,6 +529,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     const allowExternalRedirect = flags['native-only'] ? false : true;
     const allowAccountCreation = Boolean(flags['allow-account-creation']);
     const captureOnFailure = Boolean(flags['capture-on-failure']);
+    const { createHandoverRequester, redactForStdout, validateDashboardUrl } = await loadPilotMod();
     const dashboardUrl = flags['dashboard-url']
       ? validateDashboardUrl(flags['dashboard-url'])
       : (env.AUTOAPPLY_DASHBOARD_URL ? validateDashboardUrl(env.AUTOAPPLY_DASHBOARD_URL) : null);
@@ -693,6 +703,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
             if (activePage) {
               const slug = `${target.site}-${Date.now()}`;
               capturedFixtureDir = join(pilotDir, 'captured-fixtures', slug);
+              const { captureSanitizedFixtureFromPage } = await import('../scripts/snapshot_dom.mjs');
               await captureSanitizedFixtureFromPage(activePage, {
                 outDir: capturedFixtureDir,
                 site: target.site,

@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { chromium } from '../../../../autoapply/browser_runtime.mjs';
+import { acquireHeadlessBrowser } from '../../../../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../../../../autoapply/browser_config.mjs';
 import { openApprovedCdpBridge } from '../../../../autoapply/cdp_bridge.mjs';
 import { DEFAULT_ALLOWED_HOSTS, ATS_ALLOWED_HOSTS, DEFAULT_CDP_URL } from '../../../../scripts/playwright_pilot.mjs';
@@ -84,10 +84,12 @@ export async function captureSanitizedFixtureFromPage(page, {
   mkdirSync(absOut, { recursive: true });
 
   const pageUrl = new URL(page.url());
-  const rawHtml = await page.content();
+  const [rawHtml, ariaSnapshot, controls] = await Promise.all([
+    page.content(),
+    extractCompactAriaSnapshot(page, { sensitiveStrings }),
+    extractInteractiveControls(page, { sensitiveStrings }),
+  ]);
   const sanitizedHtml = sanitizeHtmlForFixture(rawHtml, { sensitiveStrings });
-  const ariaSnapshot = await extractCompactAriaSnapshot(page, { sensitiveStrings });
-  const controls = await extractInteractiveControls(page, { sensitiveStrings });
 
   const fixtureId = basename(absOut);
   const manifest = {
@@ -152,7 +154,7 @@ export async function captureUrlToSanitizedFixture({
     }
   }
 
-  const browser = await chromium.launch(browserOptions({ headless: true }));
+  const browser = await acquireHeadlessBrowser(browserOptions({ headless: true }));
   try {
     const context = await browser.newContext();
     const page = await context.newPage();
