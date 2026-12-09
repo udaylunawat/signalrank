@@ -194,7 +194,7 @@ test('canonicalJob supports Workday tenant subdomains cleanly', () => {
   assert.equal(job.url, 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/Staff-QA_R101');
 });
 
-describe('workday adapter loopback suite', { concurrency: 4 }, () => {
+describe('workday adapter loopback suite', { concurrency: 2 }, () => {
 before(async () => {
   sharedBrowser = await acquireTestBrowser();
 });

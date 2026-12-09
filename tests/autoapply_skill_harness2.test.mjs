@@ -29,7 +29,7 @@ function makeTempDir(t, prefix) {
   return dir;
 }
 
-describe('autoapply skill & harness2 suite', { concurrency: 4 }, () => {
+describe('autoapply skill & harness2 suite', { concurrency: 3 }, () => {
 test('init, queue decoupling, deduplication, learn answer, and doctor work cleanly', async t => {
   const dir = makeTempDir(t, 'skill-cli-');
   const resumeSrc = join(dir, 'source-resume.pdf');

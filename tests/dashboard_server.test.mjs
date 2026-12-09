@@ -166,7 +166,7 @@ function createSyntheticPilotDir() {
   return { dir, ledgerPath };
 }
 
-describe('dashboard server suite', { concurrency: 6 }, () => {
+describe('dashboard server suite', { concurrency: 4 }, () => {
 test('assertLoopbackHost and validateDashboardUrl reject non-loopback hosts', async () => {
   assert.equal(assertLoopbackHost('127.0.0.1'), '127.0.0.1');
   assert.equal(assertLoopbackHost('localhost'), 'localhost');

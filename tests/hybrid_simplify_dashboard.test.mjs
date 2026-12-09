@@ -81,7 +81,7 @@ function makeTempFixture() {
   return { dir, ledgerPath, pilotDir };
 }
 
-describe('hybrid simplify dashboard suite', { concurrency: 4 }, () => {
+describe('hybrid simplify dashboard suite', { concurrency: 2 }, () => {
 let sharedBrowserPromise = null;
 function getSharedBrowser() {
   if (!sharedBrowserPromise) sharedBrowserPromise = acquireTestBrowser();

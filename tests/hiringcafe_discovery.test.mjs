@@ -163,7 +163,7 @@ test('classifyAtsDestination supports includeWorkdayInTier1 and Tier-1 subdomain
   assert.equal(ofOut.skipped, 2);
 });
 
-describe('hiringcafe browser loopback discovery', { concurrency: 4 }, () => {
+describe('hiringcafe browser loopback discovery', { concurrency: 2 }, () => {
   let sharedBrowser;
   before(async () => {
     sharedBrowser = await acquireTestBrowser();

@@ -75,7 +75,7 @@ async function startLoopbackFixture(t, handler) {
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
 
-describe('self healing loopback suite', { concurrency: 4 }, () => {
+describe('self healing loopback suite', () => {
 before(async () => {
   sharedBrowser = await acquireTestBrowser();
 });
@@ -83,6 +83,7 @@ after(async () => {
   if (sharedBrowser) await sharedBrowser.close();
 });
 
+describe('self healing concurrent tests', { concurrency: 2 }, () => {
 test('session identity cache hits on 2nd job and invalidates immediately on relogin gate', async t => {
   // uses sharedBrowser
   const env = makeFixtureEnv(t);
@@ -233,7 +234,9 @@ test('resolveControlWithLadder falls back Tier-1 -> Tier-2, records selector_dri
     unique: true,
   }), /Ambiguous/);
 });
+});
 
+// Keep timing-sensitive <2000ms chatbot benchmark isolated from concurrent sibling tabs.
 test('event-driven Naukri chatbot completes 5 rounds in <2000ms without fixed 1s sleeps', async t => {
   // uses sharedBrowser
   const ctx = await sharedBrowser.newContext();
@@ -288,6 +291,7 @@ test('event-driven Naukri chatbot completes 5 rounds in <2000ms without fixed 1s
   assert.ok(elapsedMs < 2000, `Expected <2000ms for 5 rounds, took ${elapsedMs}ms`);
 });
 
+describe('self healing post-chatbot concurrent tests', { concurrency: 2 }, () => {
 test('autoReconcileUnconfirmedAttempt reconciles submitted, not_applied, and closed read-only without clicking Apply', async t => {
   // uses sharedBrowser
   const env = makeFixtureEnv(t);
@@ -556,5 +560,6 @@ test('P1-19: assertPageJobSuitability fails closed on evaluate error, guards nul
     expectedTitle: 'Staff QA Engineer',
     ledger: { job_filters: { min_salary_lpa: 25 } },
   }), /Job skipped by suitability filter/);
+});
 });
 });
