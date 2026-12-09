@@ -170,10 +170,13 @@ async function inspectSimplifyInDom(pageOrFrame) {
     let triggerLabel = null;
     let hasSimplifyIframe = false;
 
-    const scanNode = (root, inShadow, insideSimplify, depth) => {
-      if (!root || depth > 5) return;
-      const elements = root.querySelectorAll ? [...root.querySelectorAll('*')] : [];
-      for (const el of elements) {
+    const stack = [[document.documentElement || document, false, false, 0]];
+    while (stack.length > 0) {
+      const [node, inShadow, insideSimplify, shadowDepth] = stack.pop();
+      if (!node || shadowDepth > 5) continue;
+      const children = node.children ? [...node.children] : [];
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        const el = children[i];
         const isContainer = isSimplifyContainer(el);
         const nowInside = insideSimplify || isContainer;
         if (isContainer) {
@@ -191,16 +194,15 @@ async function inspectSimplifyInDom(pageOrFrame) {
             if (!location) location = inShadow ? 'shadow_dom' : 'light_dom';
           }
         }
-        if (el.shadowRoot) {
-          if (isContainer) {
-            detected = true;
-          }
-          scanNode(el.shadowRoot, true, nowInside, depth + 1);
+        if (el.children && el.children.length > 0) {
+          stack.push([el, inShadow, nowInside, shadowDepth]);
+        }
+        if (el.shadowRoot && shadowDepth < 5) {
+          if (isContainer) detected = true;
+          stack.push([el.shadowRoot, true, nowInside, shadowDepth + 1]);
         }
       }
-    };
-
-    scanNode(document, false, false, 0);
+    }
 
     return {
       detected,
@@ -648,23 +650,27 @@ async function clickSimplifyActionInDom(page, kind) {
       return Boolean(label && LAUNCHER_TEXT_RE.test(label) && !AUTOFILL_TEXT_RE.test(label));
     };
 
-    const findAndClick = (root, insideSimplify, depth) => {
-      if (!root || depth > 5) return false;
-      const elements = root.querySelectorAll ? [...root.querySelectorAll('*')] : [];
-      for (const el of elements) {
+    const stack = [[document.documentElement || document, false, 0]];
+    while (stack.length > 0) {
+      const [node, insideSimplify, shadowDepth] = stack.pop();
+      if (!node || shadowDepth > 5) continue;
+      const children = node.children ? [...node.children] : [];
+      for (let i = 0; i < children.length; i += 1) {
+        const el = children[i];
         const nowInside = insideSimplify || isContainer(el);
         if (nowInside && matchesTarget(el)) {
           el.click();
           return true;
         }
-        if (el.shadowRoot) {
-          if (findAndClick(el.shadowRoot, nowInside, depth + 1)) return true;
+        if (el.shadowRoot && shadowDepth < 5) {
+          stack.push([el.shadowRoot, nowInside, shadowDepth + 1]);
+        }
+        if (el.children && el.children.length > 0) {
+          stack.push([el, nowInside, shadowDepth]);
         }
       }
-      return false;
-    };
-
-    return findAndClick(document, false, 0);
+    }
+    return false;
   }, { actionKind: kind, extensionId: SIMPLIFY_EXTENSION_ID }).catch(() => false);
 }
 
@@ -810,12 +816,16 @@ async function readSettleProbe(page, formSelectors) {
       if (pressed) parts.push(`t:${fnv1a(String(btn.innerText || '').trim())}`);
     }
 
-    // Check Simplify widget busy/done status across light + open shadow DOM
+    // Check Simplify widget busy/done status across light + open shadow DOM (tree walk)
     let isBusy = false;
     let isDone = false;
-    const scanStatus = (node, insideSimplify, depth) => {
-      if (!node || depth > 5) return;
-      for (const el of node.querySelectorAll ? node.querySelectorAll('*') : []) {
+    const statusStack = [[document.documentElement || document, false, 0]];
+    while (statusStack.length > 0) {
+      const [node, insideSimplify, shadowDepth] = statusStack.pop();
+      if (!node || shadowDepth > 5) continue;
+      const children = node.children ? [...node.children] : [];
+      for (let i = 0; i < children.length; i += 1) {
+        const el = children[i];
         const tag = el.tagName.toLowerCase();
         const isSim = insideSimplify || tag.startsWith('simplify-') ||
           el.hasAttribute('data-simplify') || el.hasAttribute('data-simplify-copilot') ||
@@ -828,10 +838,14 @@ async function readSettleProbe(page, formSelectors) {
             isDone = true;
           }
         }
-        if (el.shadowRoot) scanStatus(el.shadowRoot, isSim, depth + 1);
+        if (el.shadowRoot && shadowDepth < 5) {
+          statusStack.push([el.shadowRoot, isSim, shadowDepth + 1]);
+        }
+        if (el.children && el.children.length > 0) {
+          statusStack.push([el, isSim, shadowDepth]);
+        }
       }
-    };
-    scanStatus(document, false, 0);
+    }
 
     const mon = window.__autoapplySimplifyMonitor?.state;
     return {

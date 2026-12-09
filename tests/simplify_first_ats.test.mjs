@@ -706,6 +706,11 @@ test('Simplify invalid field repair + disabled mode (--no-simplify) + absent ext
               ph.value = 'bad';
               ph.setAttribute('aria-invalid', 'true');
             });
+            document.getElementById('phone').addEventListener('input', e => {
+              if (String(e.target.value || '').replace(/\D/g, '').length >= 8) {
+                e.target.removeAttribute('aria-invalid');
+              }
+            });
             document.getElementById('application_form').addEventListener('submit', async e => {
               e.preventDefault();
               await fetch('/simco/jobs/9002/submit', {
