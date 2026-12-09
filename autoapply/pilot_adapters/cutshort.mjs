@@ -43,18 +43,21 @@ async function clickWithOverlayGuard(page, locator, { timeout = 8000 } = {}) {
   await locator.waitFor({ state: 'visible', timeout });
   await dismissTransientOverlays(page);
   await scrollCenter(locator);
+  const beforeUrl = page.url();
   try {
-    await locator.click({ timeout: Math.min(timeout, 400) });
+    await locator.click({ timeout: Math.min(timeout, 500), noWaitAfter: true });
   } catch {
+    if (page.url() !== beforeUrl) return;
     await dismissTransientOverlays(page);
     await scrollCenter(locator);
     try {
-      await locator.click({ force: true, timeout: Math.min(timeout, 1500) });
+      await locator.click({ force: true, timeout: Math.min(timeout, 1500), noWaitAfter: true });
     } catch {
+      if (page.url() !== beforeUrl) return;
       await locator.evaluate(el => {
         el.scrollIntoView({ block: 'center', inline: 'center' });
         el.click();
-      });
+      }, null, { timeout: 1500 }).catch(() => null);
     }
   }
 }
@@ -207,6 +210,7 @@ async function attachPdfViaTrigger(page, trigger, resume, { hasFallback = false 
   const isUploadReq = req => ['POST', 'PUT'].includes(req.method()) && !/mixpanel|hubspot|google|analytics|segment/i.test(req.url());
   const createUploadWatcher = (maxMs, { idleNoReqMs = 200, matchCutshortOnly = false } = {}) => {
     let sawRequest = false;
+    let inFlight = 0;
     let settled = false;
     let resolveDone;
     const donePromise = new Promise(r => { resolveDone = r; });
@@ -215,20 +219,47 @@ async function attachPdfViaTrigger(page, trigger, resume, { hasFallback = false 
       settled = true;
       resolveDone(val);
     };
+    let errorSettleTimer = null;
+    const scheduleErrorSettle = () => {
+      if (errorSettleTimer) clearTimeout(errorSettleTimer);
+      errorSettleTimer = setTimeout(async () => {
+        if (settled || inFlight > 0) return;
+        const stillUpdating = await page.getByText(/updating resume|uploading/i).first().isVisible().catch(() => false);
+        if (!stillUpdating && inFlight === 0) finish(null);
+      }, 150);
+      errorSettleTimer.unref?.();
+    };
     const onReq = req => {
       if (!isUploadReq(req)) return;
       if (matchCutshortOnly && !req.url().includes('cutshort')) return;
       sawRequest = true;
+      inFlight += 1;
+      if (errorSettleTimer) {
+        clearTimeout(errorSettleTimer);
+        errorSettleTimer = null;
+      }
     };
     const onRes = res => {
       const req = res.request();
-      if (!isUploadReq(req) || res.status() >= 400) return;
+      if (!isUploadReq(req)) return;
       if (matchCutshortOnly && !res.url().includes('cutshort')) return;
       sawRequest = true;
-      finish(res);
+      inFlight = Math.max(0, inFlight - 1);
+      if (res.status() < 400) {
+        finish(res);
+      } else if (inFlight === 0) {
+        scheduleErrorSettle();
+      }
+    };
+    const onReqFailed = req => {
+      if (!isUploadReq(req)) return;
+      if (matchCutshortOnly && !req.url().includes('cutshort')) return;
+      inFlight = Math.max(0, inFlight - 1);
+      if (inFlight === 0) scheduleErrorSettle();
     };
     page.on('request', onReq);
     page.on('response', onRes);
+    page.on('requestfailed', onReqFailed);
     const toastPromise = page.getByText(/uploaded|updated/i).waitFor({ state: 'visible', timeout: maxMs })
       .then(() => finish('toast')).catch(() => null);
     let maxTimer = null;
@@ -247,8 +278,10 @@ async function attachPdfViaTrigger(page, trigger, resume, { hasFallback = false 
       } finally {
         if (idleTimer) clearTimeout(idleTimer);
         if (maxTimer) clearTimeout(maxTimer);
+        if (errorSettleTimer) clearTimeout(errorSettleTimer);
         page.off('request', onReq);
         page.off('response', onRes);
+        page.off('requestfailed', onReqFailed);
         void toastPromise;
       }
     };

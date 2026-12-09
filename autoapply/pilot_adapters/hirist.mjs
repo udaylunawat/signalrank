@@ -363,16 +363,19 @@ export async function run({
       await rateGovernor?.waitIfCoolingDown?.('hirist');
       await apply.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
       const clickApply = async () => {
+        const beforeUrl = page.url();
         try {
-          await apply.click({ timeout: 400 });
+          await apply.click({ timeout: 500, noWaitAfter: true });
         } catch {
+          if (page.url() !== beforeUrl) return;
           try {
-            await apply.click({ force: true, timeout: 400 });
+            await apply.click({ force: true, timeout: 500, noWaitAfter: true });
           } catch {
+            if (page.url() !== beforeUrl) return;
             await apply.evaluate(el => {
               el.scrollIntoView({ block: 'center', inline: 'center' });
               el.click();
-            });
+            }, null, { timeout: 1500 }).catch(() => null);
           }
         }
       };
