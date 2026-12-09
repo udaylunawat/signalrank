@@ -92,6 +92,63 @@ export async function acquireTestBrowser(options = {}) {
 }
 
 /**
+ * Connects a heavy multi-test browser suite to `count` distinct Chromium servers from
+ * the shared pool and returns a Browser-compatible round-robin facade for `newContext()`.
+ * Falls back cleanly to a single `acquireTestBrowser()` when no multi-server pool is active.
+ */
+export async function acquireTestBrowserPool(count = 2, options = {}) {
+  const endpoints = getSharedBrowserEndpoints(process.env);
+  const desired = Math.max(1, Math.min(Number(count) || 1, endpoints.length));
+  if (desired <= 1) {
+    return acquireTestBrowser(options);
+  }
+
+  const startIdx = claimPoolIndex(endpoints.length, process.env);
+  const selected = [];
+  for (let i = 0; i < desired; i += 1) {
+    selected.push(endpoints[(startIdx + i) % endpoints.length]);
+  }
+
+  const settled = await Promise.allSettled(selected.map(ws => chromium.connect(ws)));
+  const browsers = settled
+    .filter(item => item.status === 'fulfilled' && item.value)
+    .map(item => item.value);
+
+  if (browsers.length === 0) {
+    return acquireTestBrowser(options);
+  }
+  if (browsers.length === 1) {
+    return browsers[0];
+  }
+
+  let nextIdx = 0;
+  return {
+    newContext(...args) {
+      const target = browsers[nextIdx % browsers.length];
+      nextIdx += 1;
+      return target.newContext(...args);
+    },
+    newPage(...args) {
+      const target = browsers[nextIdx % browsers.length];
+      nextIdx += 1;
+      return target.newPage(...args);
+    },
+    contexts() {
+      return browsers.flatMap(b => b.contexts());
+    },
+    isConnected() {
+      return browsers.some(b => b.isConnected());
+    },
+    version() {
+      return browsers[0].version();
+    },
+    async close() {
+      await Promise.allSettled(browsers.map(b => b.close().catch(() => null)));
+    },
+  };
+}
+
+/**
  * Closes a Node http.Server immediately without waiting 4s for undici keep-alive sockets.
  */
 export function closeHttpServerFast(server) {

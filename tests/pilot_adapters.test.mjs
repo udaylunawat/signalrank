@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
+import { acquireTestBrowserPool, closeHttpServerFast } from './_shared_browser.mjs';
 
 let sharedBrowser;
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
@@ -83,9 +83,9 @@ async function startLoopbackFixture(t, handler) {
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
 
-describe('pilot adapters loopback suite', { concurrency: 3 }, () => {
+describe('pilot adapters loopback suite', { concurrency: 6 }, () => {
 before(async () => {
-  sharedBrowser = await acquireTestBrowser();
+  sharedBrowser = await acquireTestBrowserPool(3);
 });
 after(async () => {
   if (sharedBrowser) await sharedBrowser.close();

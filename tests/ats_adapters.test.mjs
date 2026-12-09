@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
+import { acquireTestBrowserPool, closeHttpServerFast } from './_shared_browser.mjs';
 import { run as runGreenhouse } from '../autoapply/pilot_adapters/greenhouse.mjs';
 import { run as runLever } from '../autoapply/pilot_adapters/lever.mjs';
 import { run as runAshby } from '../autoapply/pilot_adapters/ashby.mjs';
@@ -111,9 +111,9 @@ async function startLoopback(t, handler) {
   };
 }
 
-describe('ATS adapters loopback suite', { concurrency: 3 }, () => {
+describe('ATS adapters loopback suite', { concurrency: 5 }, () => {
 before(async () => {
-  sharedBrowser = await acquireTestBrowser();
+  sharedBrowser = await acquireTestBrowserPool(2);
 });
 after(async () => {
   if (sharedBrowser) await sharedBrowser.close();
