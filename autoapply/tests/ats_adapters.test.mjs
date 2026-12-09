@@ -1193,3 +1193,133 @@ test('leaveDraftOpen: true fills Simplify first, deterministic gaps, uploads iso
     await context.close();
   }
 });
+
+
+test('Greenhouse React unmount on resume upload succeeds via DOM filename readback & Full Legal Name resolves', async (t) => {
+  const fullLegalRes = await resolveAtsDeterministicField(
+    { label: 'Full Legal Name', type: 'text', nameAttr: '', idAttr: '' },
+    { full_name: 'Asha Rao', city: 'Bengaluru' },
+  );
+  assert.deepEqual(fullLegalRes, { value: 'Asha Rao', source: 'deterministic_ats:full_name' });
+
+  const locationComboRes = await resolveAtsDeterministicField(
+    { label: 'Location', type: 'combobox', nameAttr: 'location', idAttr: 'location', options: [] },
+    { full_name: 'Asha Rao', city: 'Bengaluru' },
+  );
+  assert.deepEqual(locationComboRes, { value: 'Bengaluru', source: 'deterministic_ats:city' });
+
+  const env = makeEnv(t);
+  const jobUrl = 'https://job-boards.greenhouse.io/unmount-co/jobs/9090';
+  const attachRoute = await startLoopback(t, (url, req) => {
+    if (req.method === 'GET') {
+      return {
+        status: 200,
+        body: `<!doctype html><html><body>
+          <h1>Staff Engineer</h1>
+          <form>
+            <label for="first_name">First Name</label><input id="first_name" name="first_name" type="text" required />
+            <label for="last_name">Last Name</label><input id="last_name" name="last_name" type="text" required />
+            <label for="email">Email</label><input id="email" name="email" type="email" required />
+            <div id="resume-box">
+              <label for="resume">Resume</label>
+              <input id="resume" name="resume" type="file" />
+            </div>
+            <button type="submit">Submit Application</button>
+          </form>
+          <script>
+            document.getElementById('resume').addEventListener('change', (e) => {
+              const name = e.target.files?.[0]?.name || 'resume.pdf';
+              const box = document.getElementById('resume-box');
+              box.innerHTML = '<div class="uploaded-file">' + name + '</div><button type="button" aria-label="Remove file">Remove</button>';
+            });
+          </script>
+        </body></html>`,
+      };
+    }
+    return { status: 200, body: '<h1>Application received</h1>' };
+  });
+
+  const context = await sharedBrowser.newContext();
+  await attachRoute(context, ['job-boards.greenhouse.io']);
+  try {
+    const t0 = Date.now();
+    const res = await runGreenhouse({
+      context,
+      ledgerPath: env.ledgerPath,
+      command: {
+        jobUrl,
+        expectedTitle: 'Staff Engineer',
+        atsMode: 'draft',
+        leaveDraftOpen: true,
+        execute: true,
+        batchId: env.batchId,
+        resumePath: env.resume.path,
+        resumeSha256: env.resume.sha256,
+      },
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.status, 'draft_ready');
+    assert.equal(res.resume_upload?.readback_mode, 'dom_filename_after_unmount');
+    assert.equal(res.resume_upload?.sha256, env.resume.sha256);
+    assert.ok(elapsed < 5000, `Expected fast unmount readback, took ${elapsed}ms`);
+  } finally {
+    await context.close();
+  }
+});
+
+
+test('Greenhouse React unmount fails closed when no filename or new pill is rendered', async (t) => {
+  const env = makeEnv(t);
+  const jobUrl = 'https://job-boards.greenhouse.io/unmount-fail/jobs/9091';
+  const attachRoute = await startLoopback(t, (url, req) => {
+    if (req.method === 'GET') {
+      return {
+        status: 200,
+        body: `<!doctype html><html><body>
+          <h1>Staff Engineer</h1>
+          <form>
+            <label for="first_name">First Name</label><input id="first_name" name="first_name" type="text" required />
+            <label for="last_name">Last Name</label><input id="last_name" name="last_name" type="text" required />
+            <label for="email">Email</label><input id="email" name="email" type="email" required />
+            <button type="button" aria-label="Remove education">Remove education</button>
+            <div id="resume-box">
+              <label for="resume">Resume</label>
+              <input id="resume" name="resume" type="file" />
+            </div>
+            <button type="submit">Submit Application</button>
+          </form>
+          <script>
+            document.getElementById('resume').addEventListener('change', () => {
+              document.getElementById('resume-box').innerHTML = '<p>Upload failed</p>';
+            });
+          </script>
+        </body></html>`,
+      };
+    }
+    return { status: 200, body: '<h1>Application received</h1>' };
+  });
+
+  const context = await sharedBrowser.newContext();
+  await attachRoute(context, ['job-boards.greenhouse.io']);
+  try {
+    await assert.rejects(
+      () => runGreenhouse({
+        context,
+        ledgerPath: env.ledgerPath,
+        command: {
+          jobUrl,
+          expectedTitle: 'Staff Engineer',
+          atsMode: 'draft',
+          leaveDraftOpen: true,
+          execute: true,
+          batchId: env.batchId,
+          resumePath: env.resume.path,
+          resumeSha256: env.resume.sha256,
+        },
+      }),
+      /ATS resume upload readback mismatch/,
+    );
+  } finally {
+    await context.close();
+  }
+});

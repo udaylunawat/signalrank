@@ -335,8 +335,65 @@ export async function runCooperativeSimplifyAutofill(
           return out;
         };
 
+        const findExpandButton = () => {
+          const isAllowedExpand = (el) => {
+            if (!el || el.nodeType !== 1 || isDisabled(el) || !isVisible(el)) return false;
+            const tag = el.tagName;
+            const role = el.getAttribute('role') || '';
+            if (tag !== 'BUTTON' && role !== 'button') return false;
+            const labels = getControlLabels(el);
+            if (labels.some((l) => FORBIDDEN_LABEL_RE.test(l) || /\b(close|dismiss|hide|minimize|sign\s*out|log\s*out)\b/i.test(l))) return false;
+            if (el.id === 'simplify-icon' || Boolean(el.querySelector('#simplify-icon'))) return true;
+            return labels.some((l) => /\b(open|simplify)\b/i.test(l));
+          };
+          const searchRoot = (root, insideSimplifyContext) => {
+            if (!root || !root.querySelectorAll) return null;
+            if (insideSimplifyContext) {
+              for (const ctrl of root.querySelectorAll(CONTROL_SELECTOR)) {
+                if (isAllowedExpand(ctrl)) return ctrl;
+              }
+            } else {
+              for (const container of root.querySelectorAll(CONTAINER_SELECTOR)) {
+                if (container.shadowRoot) {
+                  const found = searchRoot(container.shadowRoot, true);
+                  if (found) return found;
+                }
+                for (const ctrl of container.querySelectorAll(CONTROL_SELECTOR)) {
+                  if (isAllowedExpand(ctrl)) return ctrl;
+                }
+              }
+            }
+            for (const el of root.querySelectorAll('*')) {
+              if (el.shadowRoot) {
+                const hostMatch = (el.tagName || '').toLowerCase().includes('simplify') ||
+                  (el.className && typeof el.className === 'string' && el.className.toLowerCase().includes('simplify'));
+                const found = searchRoot(el.shadowRoot, insideSimplifyContext || hostMatch);
+                if (found) return found;
+              }
+            }
+            return null;
+          };
+          return searchRoot(document, false);
+        };
+
         const warnings = [];
         let { detected, triggerEl, triggerScore } = findTrigger();
+
+        if (detected && !triggerEl) {
+          const expandBtn = findExpandButton();
+          if (expandBtn) {
+            expandBtn.click();
+            const deadline = performance.now() + 500;
+            while (performance.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 40));
+              const res = findTrigger();
+              detected = res.detected;
+              triggerEl = res.triggerEl;
+              triggerScore = res.triggerScore;
+              if (triggerEl) break;
+            }
+          }
+        }
 
         if (runMode === 'prefer' && (!detected || !triggerEl)) {
           await new Promise((resolve) => {

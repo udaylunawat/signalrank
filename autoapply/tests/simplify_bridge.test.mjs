@@ -896,3 +896,80 @@ test('17. Real CWS Simplify Shadow DOM: clicking Autofill nav tab reveals #fill-
     await context.close();
   }
 });
+
+
+test('18. Collapsed Simplify sidebar (#simplify-icon) expands to reveal #fill-button and fills form', async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    await page.setContent(`
+      <form><input id="first_name" type="text" /></form>
+      <div class="simplify-jobs-shadow-root"></div>
+      <script>
+        window.__clicks = [];
+        const mainHost = document.querySelector('.simplify-jobs-shadow-root');
+        const sr = mainHost.attachShadow({ mode: 'open' });
+        sr.innerHTML = \`
+          <button id="toggle-btn" aria-label="Open Simplify">
+            <span id="simplify-icon">S</span>
+          </button>
+          <div id="panel"></div>
+        \`;
+        sr.getElementById('toggle-btn').addEventListener('click', () => {
+          window.__clicks.push('toggle-btn');
+          setTimeout(() => {
+            const panel = sr.getElementById('panel');
+            panel.innerHTML = '<button id="fill-button" aria-label="Autofill this page">Autofill This Page</button>';
+            sr.getElementById('fill-button').addEventListener('click', () => {
+              window.__clicks.push('fill-button');
+              document.getElementById('first_name').value = 'Asha';
+            });
+          }, 40);
+        });
+      </script>
+    `);
+
+    const res = await runCooperativeSimplifyAutofill(page, { mode: 'auto', quietWindowMs: 30, settleTimeoutMs: 800 });
+    assert.equal(res.triggered, true);
+    assert.equal(res.filledFieldCount, 1);
+    const clicks = await page.evaluate(() => window.__clicks);
+    assert.deepEqual(clicks, ['toggle-btn', 'fill-button']);
+  } finally {
+    await context.close();
+  }
+});
+
+
+test('19. Collapsed Simplify sidebar NEVER clicks <a> links or forbidden buttons (Close/Collapse/Settings/Report/Generate with AI)', async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    await page.setContent(`
+      <form><input id="first_name" type="text" /></form>
+      <div class="simplify-jobs-shadow-root"></div>
+      <script>
+        window.__clicks = [];
+        const mainHost = document.querySelector('.simplify-jobs-shadow-root');
+        const sr = mainHost.attachShadow({ mode: 'open' });
+        sr.innerHTML = \`
+          <a href="#navigated" id="simplify-link">Simplify</a>
+          <button id="close-btn" aria-label="Close">Close</button>
+          <button id="collapse-btn" aria-label="Collapse">Collapse</button>
+          <button id="settings-btn" aria-label="Settings">Settings</button>
+          <button id="report-btn" aria-label="Report">Report</button>
+          <button id="ai-btn" aria-label="Generate with AI">Generate with AI</button>
+        \`;
+        for (const el of sr.querySelectorAll('a, button')) {
+          el.addEventListener('click', () => window.__clicks.push(el.id));
+        }
+      </script>
+    `);
+
+    const res = await runCooperativeSimplifyAutofill(page, { mode: 'auto', quietWindowMs: 30, settleTimeoutMs: 300 });
+    assert.equal(res.triggered, false);
+    const clicks = await page.evaluate(() => window.__clicks);
+    assert.deepEqual(clicks, []);
+  } finally {
+    await context.close();
+  }
+});

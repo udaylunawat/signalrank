@@ -170,7 +170,7 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
   if (/\blast\s*name\b|\blast_name\b|\bsurname\b|\bfamily\s*name\b/i.test(combined) && atsFacts.last_name) {
     return { value: atsFacts.last_name, source: 'deterministic_ats:last_name' };
   }
-  if ((/^(?:full\s*)?name\b/.test(label) || /(?:^|\b)(?:full_name|candidate_name|applicant_name)(?:\b|$)/i.test(nameAttr) || nameAttr === 'name') &&
+  if ((/^(?:full\s*(?:legal\s*)?|legal\s*)?name\b/.test(label) || /(?:^|\b)(?:full_name|candidate_name|applicant_name)(?:\b|$)/i.test(nameAttr) || nameAttr === 'name') &&
       !/company|employer|school|university|college|org/i.test(combined) &&
       atsFacts.full_name) {
     return { value: atsFacts.full_name, source: 'deterministic_ats:full_name' };
@@ -223,6 +223,9 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
     if (isOptionControl) {
       const opt = matchBestOption(field.options, atsFacts.city);
       if (opt) return { value: opt, source: 'deterministic_ats:city' };
+      if (field.type === 'combobox' && !field.options?.length) {
+        return { value: atsFacts.city, source: 'deterministic_ats:city' };
+      }
     } else {
       return { value: atsFacts.city, source: 'deterministic_ats:city' };
     }
@@ -766,22 +769,80 @@ export async function verifyAndRepairFilledFields(page, filledRecords) {
 async function uploadIsolatedResume(page, resume, { resumeSelector = ['input[type="file"]'] } = {}) {
   const fileInput = await resolveFirstMatchingLocator(page, resumeSelector);
   await fileInput.waitFor({ state: 'attached', timeout: 15000 });
+  const expectedName = basename(resume.path);
+  const preUploadDom = await page.evaluate((name) => {
+    const isVis = (el) => Boolean(el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
+    const baseNoExt = name.replace(/\.[^.]+$/, '');
+    const isGeneric = /^(?:resume|cv|document|file|upload)$/i.test(baseNoExt);
+    const bodyText = (document.body?.innerText || '').toLowerCase();
+    const pillSelector = 'button[aria-label*="remove" i], button[aria-label*="delete" i], [data-testid*="remove" i], .uploaded-file, [class*="uploaded-file" i], [class*="file-pill" i]';
+    const visiblePills = [...document.querySelectorAll(pillSelector)].filter(isVis).length;
+    return {
+      hadExactName: bodyText.includes(name.toLowerCase()),
+      hadBaseNoExt: !isGeneric && baseNoExt.length >= 4 && bodyText.includes(baseNoExt.toLowerCase()),
+      visiblePills,
+    };
+  }, expectedName).catch(() => ({ hadExactName: false, hadBaseNoExt: false, visiblePills: 0 }));
+
   await fileInput.setInputFiles(resume.path);
 
-  const expectedName = basename(resume.path);
-  const readback = await fileInput.evaluate(el => {
-    const file = el.files?.[0];
-    return file ? { name: file.name, size: file.size } : null;
-  });
-  if (!readback || readback.name !== expectedName || readback.size !== resume.buffer.length) {
-    throw Error(`ATS resume upload readback mismatch (expected ${expectedName} ${resume.buffer.length}B)`);
+  let readback = null;
+  let detachedAfterUpload = false;
+  if ((await fileInput.count().catch(() => 0)) === 0) {
+    detachedAfterUpload = true;
+  } else {
+    try {
+      readback = await fileInput.evaluate((el) => {
+        const file = el.files?.[0];
+        return file ? { name: file.name, size: file.size } : null;
+      }, undefined, { timeout: 1500 });
+    } catch (err) {
+      const msg = String(err?.message || err || '');
+      if (/timeout|detached|not attached|Execution context was destroyed/i.test(msg)) {
+        detachedAfterUpload = true;
+      } else {
+        throw err;
+      }
+    }
   }
-  return {
-    fileName: readback.name,
-    bytes: readback.size,
-    sha256: resume.sha256,
-    shared_profile_asset: false,
-  };
+
+  if (readback && readback.name === expectedName && readback.size === resume.buffer.length) {
+    return {
+      fileName: readback.name,
+      bytes: readback.size,
+      sha256: resume.sha256,
+      shared_profile_asset: false,
+    };
+  }
+
+  if (detachedAfterUpload) {
+    const domConfirmed = await page.evaluate(({ name, pre }) => {
+      const isVis = (el) => Boolean(el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
+      const baseNoExt = name.replace(/\.[^.]+$/, '');
+      const isGeneric = /^(?:resume|cv|document|file|upload)$/i.test(baseNoExt);
+      const bodyText = (document.body?.innerText || '').toLowerCase();
+      if (!pre.hadExactName && bodyText.includes(name.toLowerCase())) {
+        return true;
+      }
+      if (!isGeneric && baseNoExt.length >= 4 && !pre.hadBaseNoExt && bodyText.includes(baseNoExt.toLowerCase())) {
+        return true;
+      }
+      const pillSelector = 'button[aria-label*="remove" i], button[aria-label*="delete" i], [data-testid*="remove" i], .uploaded-file, [class*="uploaded-file" i], [class*="file-pill" i]';
+      const visiblePills = [...document.querySelectorAll(pillSelector)].filter(isVis).length;
+      return visiblePills > pre.visiblePills;
+    }, { name: expectedName, pre: preUploadDom });
+    if (domConfirmed) {
+      return {
+        fileName: expectedName,
+        bytes: resume.buffer.length,
+        sha256: resume.sha256,
+        shared_profile_asset: false,
+        readback_mode: 'dom_filename_after_unmount',
+      };
+    }
+  }
+
+  throw Error(`ATS resume upload readback mismatch (expected ${expectedName} ${resume.buffer.length}B)`);
 }
 
 /**

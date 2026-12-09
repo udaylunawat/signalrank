@@ -1119,3 +1119,79 @@ test('Workday leaveDraftOpen: true fills cooperatively, uploads isolated PDF, pa
     await context.close();
   }
 });
+
+
+test('Workday Unified Auth: SignInWithEmailButton -> createAccountLink -> click_filter overlay on Create Account', async (t) => {
+  const env = makeEnv(t);
+  let stage = 'unified_auth';
+  const attachRoute = await startLoopback(t, (url, req) => {
+    if (req.method === 'POST') return { status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) };
+    if (stage === 'unified_auth') {
+      return {
+        status: 200,
+        body: `<!doctype html><html><body>
+          <h1>ML Engineer</h1>
+          <div data-automation-id="signInContent">
+            <button type="button" data-automation-id="SignInWithEmailButton">Sign in with email</button>
+            <div id="email-auth-panel" style="display:none">
+              <input data-automation-id="email" type="email" />
+              <input data-automation-id="password" type="password" />
+              <button type="button" data-automation-id="createAccountLink">Create Account</button>
+            </div>
+            <div id="create-account-panel" style="display:none">
+              <input data-automation-id="email" type="email" />
+              <input data-automation-id="password" type="password" />
+              <input data-automation-id="verifyPassword" type="password" />
+              <input data-automation-id="createAccountCheckbox" type="checkbox" />
+              <div style="position:relative;display:inline-block">
+                <button type="button" data-automation-id="createAccountSubmitButton">Create Account</button>
+                <div data-automation-id="click_filter" aria-label="Create Account" style="position:absolute;inset:0;z-index:10;cursor:pointer"></div>
+              </div>
+            </div>
+          </div>
+          <script>
+            document.querySelector('[data-automation-id="SignInWithEmailButton"]').addEventListener('click', (e) => {
+              e.target.style.display = 'none';
+              document.getElementById('email-auth-panel').style.display = 'block';
+            });
+            document.querySelector('[data-automation-id="createAccountLink"]').addEventListener('click', () => {
+              document.getElementById('email-auth-panel').style.display = 'none';
+              document.getElementById('create-account-panel').style.display = 'block';
+            });
+            document.querySelector('[data-automation-id="click_filter"]').addEventListener('click', () => {
+              document.body.innerHTML = '<h1>ML Engineer</h1><form><input data-automation-id="file-upload-input-ref" type="file" /><button data-automation-id="bottom-navigation-next-button" type="button">Submit</button></form>';
+            });
+          </script>
+        </body></html>`,
+      };
+    }
+    return { status: 200, body: '<h1>Done</h1>' };
+  });
+
+  const context = await sharedBrowser.newContext();
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  const vault = createMemoryCredentialVault();
+  try {
+    const res = await runWorkday({
+      context,
+      ledgerPath: env.ledgerPath,
+      credentialVault: vault,
+      command: {
+        jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/ML-Engineer_R999',
+        expectedTitle: 'ML Engineer',
+        atsMode: 'draft',
+        leaveDraftOpen: true,
+        execute: true,
+        allowAccountCreation: true,
+        batchId: env.batchId,
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+        simplifyMode: 'off',
+      },
+    });
+    assert.equal(res.status, 'draft_ready');
+    assert.equal(res.account_created, true);
+  } finally {
+    await context.close();
+  }
+});

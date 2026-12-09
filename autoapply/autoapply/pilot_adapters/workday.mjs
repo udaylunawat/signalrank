@@ -104,7 +104,7 @@ async function detectWorkdayAccountWall(page) {
 
     const hasPassword = [...document.querySelectorAll('input[type="password"]')].some(isVisible);
     const hasSignInBlock = [...document.querySelectorAll(
-      '[data-automation-id="signInContent"], [data-automation-id="createAccountLink"], [data-automation-id="signInSubmitButton"]',
+      '[data-automation-id="signInContent"], [data-automation-id="createAccountLink"], [data-automation-id="signInSubmitButton"], [data-automation-id="SignInWithEmailButton"]',
     )].some(isVisible);
     if (hasPassword || hasSignInBlock || /\/(?:login|signIn)\b/i.test(pathname)) {
       return { detected: true, wallType: 'sign_in' };
@@ -258,7 +258,7 @@ export async function run({
 
     await page.goto(command.jobUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.locator(
-      '[data-automation-id="adventureButton"], [data-automation-id="autofillWithResume"], [data-automation-id="signInContent"], [data-automation-id="createAccountHeading"], input[autocomplete="one-time-code"], [data-automation-id="bottom-navigation-next-button"], input[data-automation-id="file-upload-input-ref"]',
+      '[data-automation-id="adventureButton"], [data-automation-id="autofillWithResume"], [data-automation-id="SignInWithEmailButton"], [data-automation-id="signInContent"], [data-automation-id="createAccountHeading"], input[autocomplete="one-time-code"], [data-automation-id="bottom-navigation-next-button"], input[data-automation-id="file-upload-input-ref"]',
     ).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
 
     // Dismiss optional Workday cookie consent banner if present (non-blocking)
@@ -280,14 +280,16 @@ export async function run({
     if (await applyBtn.isVisible().catch(() => false)) {
       await applyBtn.click();
       await page.locator(
-        '[data-automation-id="autofillWithResume"], [data-automation-id="applyManually"], [data-automation-id="signInContent"], input[type="password"]',
+        '[data-automation-id="autofillWithResume"], [data-automation-id="applyManually"], [data-automation-id="SignInWithEmailButton"], [data-automation-id="signInContent"], input[type="password"]',
       ).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
     }
-    const autofillBtn = page.locator('[data-automation-id="autofillWithResume"], button:has-text("Autofill with Resume")').first();
+    const autofillBtn = page.locator(
+      '[data-automation-id="autofillWithResume"], a:has-text("Autofill with Resume"), button:has-text("Autofill with Resume"), [data-automation-id="applyManually"], a:has-text("Apply Manually"), button:has-text("Apply Manually")',
+    ).first();
     if (await autofillBtn.isVisible().catch(() => false)) {
       await autofillBtn.click();
       await page.locator(
-        '[data-automation-id="signInContent"], input[type="password"], input[data-automation-id="file-upload-input-ref"], [data-automation-id="bottom-navigation-next-button"]',
+        '[data-automation-id="SignInWithEmailButton"], [data-automation-id="signInContent"], input[type="password"], input[data-automation-id="file-upload-input-ref"], [data-automation-id="bottom-navigation-next-button"]',
       ).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
     }
 
@@ -307,6 +309,13 @@ export async function run({
             rateGovernor,
           });
         }
+        const signInWithEmailBtn = page.locator('[data-automation-id="SignInWithEmailButton"]:visible, button:has-text("Sign in with email"):visible').first();
+        if (await signInWithEmailBtn.isVisible().catch(() => false)) {
+          await signInWithEmailBtn.click({ force: true });
+          await page.locator(
+            '[data-automation-id="email"], [data-automation-id="createAccountLink"], input[type="email"], input[type="password"]',
+          ).first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
+        }
         const candidateEmail = normalize(atsFacts.email || '');
         if (candidateEmail) {
           const vault = getVault();
@@ -324,9 +333,11 @@ export async function run({
                 throw Error('Workday sign-in password fill failed');
               }
             }
-            const signInBtn = page.locator('[data-automation-id="signInSubmitButton"]:visible, button[type="submit"]:visible, button:has-text("Sign In"):visible').first();
+            const signInBtn = page.locator(
+              '[data-automation-id="click_filter"][aria-label*="Sign In" i]:visible, [data-automation-id="signInSubmitButton"]:visible, button[type="submit"]:visible, button:has-text("Sign In"):visible',
+            ).first();
             if (await signInBtn.isVisible().catch(() => false)) {
-              await signInBtn.click();
+              await signInBtn.click({ force: true });
               await page.waitForTimeout(400);
             }
             const afterSignIn = await detectWorkdayAccountWall(page);
@@ -339,9 +350,11 @@ export async function run({
               continue;
             }
           } else if (allowAccountCreation) {
-            const createLink = page.locator('[data-automation-id="createAccountLink"], button:has-text("Create Account"), a:has-text("Create Account")').first();
+            const createLink = page.locator(
+              '[data-automation-id="click_filter"][aria-label*="Create Account" i]:visible, [data-automation-id="createAccountLink"]:visible, button:has-text("Create Account"):visible, a:has-text("Create Account"):visible',
+            ).first();
             if (await createLink.isVisible().catch(() => false)) {
-              await createLink.click();
+              await createLink.click({ force: true });
               await page.locator(
                 '[data-automation-id="createAccountSubmitButton"], [data-automation-id="createAccountHeading"], [data-automation-id="verifyPassword"]',
               ).first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
@@ -403,9 +416,11 @@ export async function run({
             }
           }
 
-          const createBtn = page.locator('[data-automation-id="createAccountSubmitButton"]:visible, button[type="submit"]:visible, button:has-text("Create Account"):visible').first();
+          const createBtn = page.locator(
+            '[data-automation-id="click_filter"][aria-label*="Create Account" i]:visible, [data-automation-id="createAccountSubmitButton"]:visible, button[type="submit"]:visible, [role="button"]:has-text("Create Account"):visible, button:has-text("Create Account"):visible',
+          ).first();
           if (await createBtn.isVisible().catch(() => false)) {
-            await createBtn.click();
+            await createBtn.click({ force: true });
             await page.waitForTimeout(400);
           }
 
