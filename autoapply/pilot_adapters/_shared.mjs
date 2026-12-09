@@ -1199,12 +1199,14 @@ export async function resolveExternalPortalRedirect({
 
   try {
     try {
-      await targetLocator.click({ timeout: 400 });
+      await targetLocator.click({ timeout: 1000, noWaitAfter: true });
     } catch {
-      await targetLocator.evaluate(el => {
-        el.scrollIntoView({ block: 'center', inline: 'center' });
-        el.click();
-      });
+      if (!popupPage && page.url() === initialUrl) {
+        await targetLocator.evaluate(el => {
+          el.scrollIntoView({ block: 'center', inline: 'center' });
+          el.click();
+        }, null, { timeout: 1500 }).catch(() => null);
+      }
     }
 
     const winner = await Promise.race([

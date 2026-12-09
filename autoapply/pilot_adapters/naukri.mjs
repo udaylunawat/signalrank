@@ -857,13 +857,15 @@ async function clickApplyButton(page, applyLocator) {
   const idBtn = page.locator('#apply-button').filter({ hasText: /^Apply$/i }).filter({ visible: true }).first();
   const target = await idBtn.count() > 0 ? idBtn : applyLocator.first();
   await target.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
+  const beforeUrl = page.url();
   try {
-    await target.click({ timeout: 400 });
+    await target.click({ timeout: 500, noWaitAfter: true });
   } catch {
+    if (page.url() !== beforeUrl) return;
     await target.evaluate(el => {
       el.scrollIntoView({ block: 'center', inline: 'center' });
       el.click();
-    });
+    }, null, { timeout: 1500 }).catch(() => null);
   }
 }
 
