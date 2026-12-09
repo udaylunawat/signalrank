@@ -786,11 +786,13 @@ test('executeUnifiedTarget chains Naukri -> Greenhouse (Tier-1 ATS) with Simplif
       expectedTitle: 'Staff QA Engineer',
       execute: false,
       allowExternalRedirect: true,
+      allowLoopbackTargets: true,
     },
     adapterLoaders: {
       naukri: async () => ({
         run: async ({ command }) => {
           assert.equal(command.allowExternalRedirect, true);
+          assert.equal(command.allowLoopbackTargets, true);
           assert.equal(command.simplifyFirst, true);
           return {
             status: 'external_company_portal',
@@ -935,11 +937,12 @@ test('executeUnifiedTarget enforces strict draft-only on Naukri -> Tier-2 iCIMS 
     },
   });
 
-  assert.equal(capturedExtCmd.execute, false, 'Tier-2 ATS must NEVER receive execute: true');
-  assert.equal(capturedExtCmd.atsMode, 'draft');
+  assert.equal(capturedExtCmd.execute, true, 'Must forward execute=true so runExternalPortalAutofill executes draft pre-fill');
+  assert.equal(capturedExtCmd.atsMode, 'draft', 'Tier-2 ATS must ALWAYS force atsMode=draft');
   assert.equal(capturedExtCmd.allowAccountCreation, false);
   assert.equal(outcome.status, 'draft_ready_for_review');
   assert.equal(outcome.autonomous_submit_allowed, false);
+  assert.equal(outcome.submitted, false);
   assert.equal(outcome.target_site, 'icims');
 
   const ledgerAfter = JSON.parse(readFileSync(ledgerPath, 'utf8'));

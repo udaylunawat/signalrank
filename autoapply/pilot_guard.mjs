@@ -59,6 +59,7 @@ export const ALL_SUPPORTED_SITES = [
   'icims', 'taleo', 'successfactors', 'smartrecruiters', 'bamboohr', 'workable',
   'company_portal',
 ];
+const ALL_SUPPORTED_SITES_SET = new Set(ALL_SUPPORTED_SITES);
 const TIER2_HOST_RULES = [
   { site: 'icims', re: /(?:^|\.)icims\.com$/i },
   { site: 'taleo', re: /(?:^|\.)taleo\.net$/i },
@@ -78,16 +79,16 @@ const LOCK_WAIT_SAB = new Int32Array(new SharedArrayBuffer(4));
 function isAllowedCanonicalHost(site, hostname) {
   const lower = String(hostname ?? '').toLowerCase();
   if (site === 'workday') {
-    return /^[a-z0-9-]+\.(?:wd\d+\.)?(?:myworkdayjobs|myworkdaysite|workday)\.com$/i.test(lower);
+    return /^(?:[a-z0-9-]+\.)+(?:myworkdayjobs|myworkdaysite|workday)\.com$/i.test(lower);
   }
   if (site === 'greenhouse') {
-    return hosts.greenhouse.includes(lower) || /^[a-z0-9-]+\.greenhouse\.io$/i.test(lower);
+    return hosts.greenhouse.includes(lower) || /^(?:[a-z0-9-]+\.)+greenhouse\.io$/i.test(lower);
   }
   if (site === 'lever') {
-    return hosts.lever.includes(lower) || /^[a-z0-9-]+\.lever\.co$/i.test(lower);
+    return hosts.lever.includes(lower) || /^(?:[a-z0-9-]+\.)+lever\.co$/i.test(lower);
   }
   if (site === 'ashby') {
-    return hosts.ashby.includes(lower) || /^[a-z0-9-]+\.ashbyhq\.com$/i.test(lower);
+    return hosts.ashby.includes(lower) || /^(?:[a-z0-9-]+\.)+ashbyhq\.com$/i.test(lower);
   }
   return Boolean(hosts[site]?.includes(lower));
 }
@@ -1314,7 +1315,7 @@ export function clearOpenRouterMappings(ledgerPath, { preservePinned = true } = 
 }
 
 export function updatePortalRateState(ledgerPath, site, ratePatch, { now = new Date().toISOString() } = {}) {
-  if (!Object.hasOwn(hosts, site)) throw Error(`Unsupported site: ${site}`);
+  if (!Object.hasOwn(hosts, site) && !ALL_SUPPORTED_SITES_SET.has(site)) throw Error(`Unsupported site: ${site}`);
   if (!ratePatch || typeof ratePatch !== 'object' || Array.isArray(ratePatch)) {
     throw Error('Valid ratePatch object required');
   }
@@ -1344,7 +1345,7 @@ export function recordSelectorDrift(ledgerPath, {
   url = null,
   now = new Date().toISOString(),
 } = {}) {
-  if (!Object.hasOwn(hosts, site)) throw Error(`Unsupported site: ${site}`);
+  if (!Object.hasOwn(hosts, site) && !ALL_SUPPORTED_SITES_SET.has(site)) throw Error(`Unsupported site: ${site}`);
   const trimmedControl = typeof control === 'string' ? control.trim() : '';
   if (!trimmedControl) throw Error('Control name required');
 

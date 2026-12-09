@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findSavedFormAnswer } from '../autoapply/form_answers.mjs';
+import { canonicalJob, recordSelectorDrift, updatePortalRateState } from '../autoapply/pilot_guard.mjs';
 import { initPilotWorkspace, runCli, runDoctor } from '../.agents/skills/autoapply/bin/apply.mjs';
 import { appendQueueItems, classifyQueueUrl, inferSiteFromUrl, pickNextJobs, readQueue, recordQueueRedirectHop } from '../.agents/skills/autoapply/scripts/queue.mjs';
 import { sanitizeHtmlForFixture, scanFilesForPii, scanTextForPii } from '../.agents/skills/autoapply/scripts/sanitizer.mjs';
@@ -358,11 +359,32 @@ test('apply.mjs go, discover, learn batch/pending, mark-unconfirmed, and doctor 
   assert.equal(queueAfterGo[0].redirected_to_site, 'icims');
   assert.equal(queueAfterGo[0].simplify_filled, 4);
 
-  // 3. apply.mjs go refuses --execute without --batch
+  // 3. apply.mjs go refuses --execute without --batch; apply.mjs run requires --enable-ats for direct ATS targets
   await assert.rejects(
     () => runCli(['go', '--pilot-dir', pilotDir, '--execute']),
     /requires explicit --batch/,
   );
+  await assert.rejects(
+    () => runCli(['run', '--pilot-dir', pilotDir, '--url', 'https://boards.greenhouse.io/acme/jobs/123456', '--title', 'Staff QA']),
+    /requires --enable-ats/,
+  );
+
+  // 3b. Multi-label ATS subdomains & Tier-2/company_portal telemetry in pilot_guard
+  assert.equal(
+    canonicalJob('greenhouse', 'https://job-boards.eu.greenhouse.io/acme/jobs/123456').key,
+    'greenhouse:acme:123456',
+  );
+  assert.throws(() => canonicalJob('greenhouse', 'https://evilgreenhouse.io/acme/jobs/123456'));
+  assert.throws(() => canonicalJob('greenhouse', 'https://greenhouse.io.evil.test/acme/jobs/123456'));
+  const tier2Rate = updatePortalRateState(initRes.ledger_path, 'icims', { state: 'closed', currentGapMs: 1500 });
+  assert.equal(tier2Rate.state, 'closed');
+  const genericDrift = recordSelectorDrift(initRes.ledger_path, {
+    site: 'company_portal',
+    control: 'submit_button',
+    tierUsed: 1,
+    fallbackSelector: 'button[type="submit"]',
+  });
+  assert.equal(genericDrift.site, 'company_portal');
 
   // 4. learn batch crystallizes multiple answers atomically
   const batchExit = await runCli([

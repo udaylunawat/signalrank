@@ -139,7 +139,7 @@ export async function executeUnifiedTarget({
   adapterLoaders = null,
   onQueueHop = null,
 } = {}) {
-  const allowLoopback = Boolean(command.allowLoopback);
+  const allowLoopback = Boolean(command.allowLoopback || command.allowLoopbackTargets);
   const rawUrl = String(command.jobUrl ?? command.url ?? '').trim();
   const inferred = rawUrl
     ? classifySiteAndUrl(rawUrl, { allowLoopback })
@@ -159,7 +159,9 @@ export async function executeUnifiedTarget({
     registerAllowedHostOnBridge(cdpBridge, rawUrl, { allowLoopback });
   }
 
-  // Direct Tier-2 ATS or generic company portal -> strictly draft/assisted-only, never autonomous submit
+  // Direct Tier-2 ATS or generic company portal -> strictly draft/assisted-only, never autonomous submit.
+  // Forward `execute` so `runExternalPortalAutofill` runs Simplify-first + AutoApply draft pre-fill when execute=true
+  // (it has zero submit click path and always returns submitted: false).
   if (tier2OrGeneric) {
     const runner = await loadExternalPortalRunner(adapterLoaders);
     const effectiveCommand = {
@@ -168,10 +170,12 @@ export async function executeUnifiedTarget({
       ats: command.ats || site,
       portalType: command.portalType || inferred?.portalType || (TIER2_ATS_SITES.has(site) ? 'tier2_ats' : 'company_portal'),
       jobUrl: rawUrl,
-      execute: false,
+      execute,
       atsMode: 'draft',
       simplifyFirst,
       allowAccountCreation: false,
+      allowLoopback,
+      allowLoopbackTargets: allowLoopback,
     };
 
     let outcome;
@@ -264,6 +268,7 @@ export async function executeUnifiedTarget({
     execute,
     simplifyFirst,
     allowAccountCreation,
+    ...(allowLoopback ? { allowLoopback: true, allowLoopbackTargets: true } : {}),
     ...(TIER1_ATS_SITES.has(site) && command.atsMode === undefined ? { atsMode: 'draft' } : {}),
   };
 
@@ -342,6 +347,7 @@ export async function executeUnifiedTarget({
           atsMode: command.atsMode ?? 'draft',
           simplifyFirst,
           allowAccountCreation,
+          ...(allowLoopback ? { allowLoopback: true, allowLoopbackTargets: true } : {}),
           useCurrentPage,
         };
         downstreamOutcome = await tier1Adapter.run({
@@ -367,10 +373,11 @@ export async function executeUnifiedTarget({
           sourceSite,
           sourceKey: sourceKey ?? undefined,
           sourceUrl,
-          execute: false,
+          execute,
           atsMode: 'draft',
           simplifyFirst,
           allowAccountCreation: false,
+          ...(allowLoopback ? { allowLoopback: true, allowLoopbackTargets: true } : {}),
           useCurrentPage,
         };
         if (externalRunner) {
@@ -965,11 +972,12 @@ export async function runAutonomousBatch({
   const siteBudgets = new Map();
 
   if (hasExplicitTargets) {
+    const batchAllowLoopback = Boolean(command.allowLoopback || command.allowLoopbackTargets);
     for (const rawTarget of rawTargets.slice(0, limit)) {
       const targetUrl = String(rawTarget.jobUrl ?? rawTarget.url ?? '').trim();
       let resolvedSite = String(rawTarget.site ?? '').trim().toLowerCase();
       if ((!resolvedSite || resolvedSite === 'auto') && targetUrl) {
-        resolvedSite = classifySiteAndUrl(targetUrl, { allowLoopback: Boolean(command.allowLoopback) }).site;
+        resolvedSite = classifySiteAndUrl(targetUrl, { allowLoopback: batchAllowLoopback }).site;
       }
       const normalizedTarget = {
         ...rawTarget,
@@ -1193,7 +1201,12 @@ export async function runAutonomousBatch({
           allowAccountCreation,
           ...(command.simplifyTimeoutMs !== undefined ? { simplifyTimeoutMs: command.simplifyTimeoutMs } : {}),
           ...(command.simplifySettleMs !== undefined ? { simplifySettleMs: command.simplifySettleMs } : {}),
-          ...(command.allowLoopback !== undefined ? { allowLoopback: command.allowLoopback } : {}),
+          ...(command.allowLoopback !== undefined || command.allowLoopbackTargets !== undefined
+            ? {
+              allowLoopback: Boolean(command.allowLoopback || command.allowLoopbackTargets),
+              allowLoopbackTargets: Boolean(command.allowLoopback || command.allowLoopbackTargets),
+            }
+            : {}),
           ...(command.openRouterKey !== undefined ? { openRouterKey: command.openRouterKey } : {}),
           ...(command.openRouterFetcher !== undefined ? { openRouterFetcher: command.openRouterFetcher } : {}),
           ...(command.openRouterModelId !== undefined ? { openRouterModelId: command.openRouterModelId } : {}),

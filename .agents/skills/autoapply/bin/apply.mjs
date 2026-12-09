@@ -577,11 +577,11 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       return 0;
     }
 
-    const hasAtsOrExternalTarget = targets.some(t => ATS_SITES.has(t.site) || t.site === 'company_portal');
-    const enableAts = Boolean(flags['enable-ats'] || isGo || allowExternalRedirect || (!execute && hasAtsOrExternalTarget));
+    const enableAtsForDirectTargets = Boolean(flags['enable-ats'] || isGo);
+    const enableAtsForContext = Boolean(enableAtsForDirectTargets || allowExternalRedirect);
 
     for (const target of targets) {
-      if (ATS_SITES.has(target.site) && !enableAts) {
+      if (ATS_SITES.has(target.site) && !enableAtsForDirectTargets) {
         throw new Error(`Target site "${target.site}" requires --enable-ats`);
       }
       if (!target.title && (execute || !isGo)) {
@@ -590,7 +590,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     }
 
     const session = await openContextFn(flags, {
-      enableAts,
+      enableAts: enableAtsForContext,
       autoAttach: isGo || !flags['profile-dir'],
       extraHosts,
     });
@@ -658,6 +658,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               allowAccountCreation,
               atsMode: typeof flags['ats-mode'] === 'string' ? flags['ats-mode'] : 'draft',
               allowLoopback: Boolean(flags['allow-loopback']),
+              allowLoopbackTargets: Boolean(flags['allow-loopback']),
             },
           });
 
