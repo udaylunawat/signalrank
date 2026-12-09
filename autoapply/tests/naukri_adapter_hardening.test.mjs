@@ -769,3 +769,166 @@ test('Live Naukri fix: round-0 waits up to 4000ms for 600ms async-delayed chatbo
   });
   assert.equal(res.status, 'submitted');
 });
+
+test('Live Naukri fix (#182): ignores pre-existing and visible "Report this job" / offscreen / opacity:0 dialogs during one-click Apply and real chatbot', async t => {
+  const reportJobDialogHtml = `
+    <div role="dialog" class="styles_reportDrawer__abc" id="report-job-drawer">
+      <h3>Report this job</h3>
+      <label><input type="radio" name="reportReason" value="inappropriate" /> Inappropriate Content</label>
+      <label><input type="radio" name="reportReason" value="incomplete" /> Incomplete information about job / company</label>
+      <label><input type="radio" name="reportReason" value="fake" /> Fake job / Non-recruitment related job / Scam</label>
+      <label><input type="radio" name="reportReason" value="dup" /> Duplicate of another job on the site</label>
+      <label><input type="radio" name="reportReason" value="email" /> Incorrect Email ID</label>
+      <label><input type="radio" name="reportReason" value="phone" /> Phone number not contactable</label>
+      <textarea id="reportOther" placeholder="Other">500/500 Characters left</textarea>
+      <button type="button" id="reportSubmit">Submit</button>
+    </div>
+    <div role="dialog" class="generic-preexisting-drawer">
+      <p>Share feedback about this listing</p>
+      <input type="text" id="feedbackInput" />
+      <button type="button">Submit</button>
+    </div>
+    <div class="chatbot_Drawer" style="opacity:0; pointer-events:none;">
+      <div class="botMsg">Invisible ghost question</div>
+      <input type="text" />
+    </div>
+    <div class="chatbot_Drawer" style="position:fixed; left:200vw; top:0; width:300px; height:300px;">
+      <div class="botMsg">Off-viewport ghost question</div>
+      <input type="text" />
+    </div>`;
+
+  // 1) One-click Naukri Apply ignores "Report this job" + pre-existing generic dialog + ghost drawers and submits cleanly
+  let oneClickApplied = false;
+  let chatbotApplied = false;
+  const attachRoute = await startNaukriLoopback(t, url => {
+    if (url.pathname === '/mnjuser/profile') {
+      return {
+        body: `<p>Alex Example</p><p>alex.example@example.invalid</p><p>Resume headline</p>
+          <input id="attachCV" type="file" accept=".pdf" />
+          <div id="toast" style="display:none">Resume has been successfully uploaded</div>
+          <script>document.getElementById('attachCV').addEventListener('change', () => { document.getElementById('toast').style.display = 'block'; });</script>`,
+      };
+    }
+    if (url.pathname === '/job-listings-oneclick-report-dialog-120326501901') {
+      return {
+        body: `<h1>Senior SDET</h1>
+          ${oneClickApplied ? '<button>Applied</button>' : '<button id="apply-button">Apply</button>'}
+          ${reportJobDialogHtml}
+          <div id="statusBanner"></div>
+          <script>
+            document.getElementById('apply-button')?.addEventListener('click', () => {
+              setTimeout(() => {
+                document.getElementById('statusBanner').textContent = 'You have successfully applied to "Senior SDET"';
+                const btn = document.getElementById('apply-button');
+                if (btn) btn.textContent = 'Applied';
+              }, 250);
+            });
+          </script>`,
+      };
+    }
+    if (url.pathname === '/job-listings-chatbot-report-dialog-120326501902') {
+      return {
+        body: `<h1>Lead QA Engineer</h1>
+          ${chatbotApplied ? '<button>Applied</button>' : '<button id="apply-button">Apply</button>'}
+          ${reportJobDialogHtml}
+          <script>
+            document.getElementById('apply-button')?.addEventListener('click', () => {
+              // Also inject a dynamically-created "Report this job" dialog without preexisting attr
+              const dynReport = document.createElement('div');
+              dynReport.setAttribute('role', 'dialog');
+              dynReport.innerHTML = '<h4>Report this job</h4><p>Fake job / Non-recruitment related job</p><textarea></textarea><button>Submit</button>';
+              document.body.appendChild(dynReport);
+
+              setTimeout(() => {
+                const realDrawer = document.createElement('div');
+                realDrawer.className = 'chatbot_Drawer';
+                realDrawer.innerHTML = '<div class="botMsg">What is your current CTC in LPA?</div>'
+                  + '<input type="text" id="realCtc" />'
+                  + '<button type="button" id="realSave">Save</button>';
+                document.body.appendChild(realDrawer);
+                document.getElementById('realSave').addEventListener('click', () => {
+                  if (document.getElementById('realCtc').value.trim() === '24') {
+                    realDrawer.innerHTML = '<p>Applied to "Lead QA Engineer"</p>';
+                  }
+                });
+              }, 400);
+            });
+          </script>`,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx1 = await sharedBrowser.newContext();
+  t.after(() => ctx1.close());
+  await attachRoute(ctx1, ['naukri.com', 'www.naukri.com']);
+  let loads1 = 0;
+  ctx1.on('response', r => {
+    if (r.url().includes('/job-listings-oneclick-report-dialog-120326501901')) {
+      loads1 += 1;
+      if (loads1 >= 2) oneClickApplied = true;
+    }
+  });
+  const env1 = makeNaukriFixtureEnv(t);
+  const res1 = await runNaukri({
+    context: ctx1,
+    ledgerPath: env1.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri',
+      execute: true,
+      directOnly: true,
+      batchId: env1.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-oneclick-report-dialog-120326501901',
+      expectedTitle: 'Senior SDET',
+      resumePath: env1.resumePath,
+      resumeSha256: env1.resumeSha256,
+    },
+  });
+  assert.equal(res1.status, 'submitted');
+  const evidence1 = JSON.parse(readFileSync(res1.evidencePath, 'utf8'));
+  assert.equal(evidence1.chatbot_trace, undefined);
+  assert.ok(['confirmed_text', 'applied_button'].includes(evidence1.confirmation?.signal));
+
+  // 2) Delayed real chatbot drawer alongside "Report this job" (both pre-existing & dynamic) submits cleanly
+  const ctx2 = await sharedBrowser.newContext();
+  t.after(() => ctx2.close());
+  await attachRoute(ctx2, ['naukri.com', 'www.naukri.com']);
+  let loads2 = 0;
+  ctx2.on('response', r => {
+    if (r.url().includes('/job-listings-chatbot-report-dialog-120326501902')) {
+      loads2 += 1;
+      if (loads2 >= 2) chatbotApplied = true;
+    }
+  });
+  const env2 = makeNaukriFixtureEnv(t);
+  const ledgerData2 = JSON.parse(readFileSync(env2.ledgerPath, 'utf8'));
+  ledgerData2.candidate_facts = { current_ctc_lpa: 24 };
+  writeFileSync(env2.ledgerPath, JSON.stringify(ledgerData2, null, 2));
+
+  const res2 = await runNaukri({
+    context: ctx2,
+    ledgerPath: env2.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri',
+      execute: true,
+      directOnly: true,
+      batchId: env2.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-chatbot-report-dialog-120326501902',
+      expectedTitle: 'Lead QA Engineer',
+      resumePath: env2.resumePath,
+      resumeSha256: env2.resumeSha256,
+    },
+  });
+  assert.equal(res2.status, 'submitted');
+  const evidence2 = JSON.parse(readFileSync(res2.evidencePath, 'utf8'));
+  assert.equal(evidence2.confirmation?.signal, 'chatbot_confirmed_text');
+  assert.ok(Array.isArray(evidence2.chatbot_trace) && evidence2.chatbot_trace.length > 0);
+  assert.equal(evidence2.chatbot_trace.some(step => /report this job/i.test(String(step.questionText || ''))), false);
+  assert.equal(evidence2.chatbot_trace.some(step => /ghost question/i.test(String(step.questionText || ''))), false);
+  assert.equal(evidence2.chatbot_trace[0].questionText, 'What is your current CTC in LPA?');
+  assert.deepEqual(evidence2.chatbot_trace[0].resolvedAnswer, ['24']);
+});

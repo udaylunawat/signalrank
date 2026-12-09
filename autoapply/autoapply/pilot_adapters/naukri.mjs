@@ -604,13 +604,33 @@ const NAUKRI_DRAWER_SELECTORS = [
 const NAUKRI_FALLBACK_CONTAINER_SELECTORS = '[class*="drawer" i], [role="dialog"]';
 const NAUKRI_QUESTIONNAIRE_CONTROL_SELECTORS =
   '.botMsg, .botItem, [contenteditable="true"], input[type="radio"], input[type="checkbox"], [role="radiogroup"], [role="radio"], [class*="chipInDrawer" i], input[type="text"], input[type="number"], textarea';
+const NAUKRI_NON_APP_DIALOG_TEXT_PATTERN =
+  'report this job|inappropriate content|fake job|non-recruitment|duplicate of another job|report abuse|incorrect email id';
+const NAUKRI_NON_APP_DIALOG_ATTR_PATTERN = 'report|flag|abuse';
+const NAUKRI_PREEXISTING_DIALOG_ATTR = 'data-autoapply-preexisting-dialog';
+
+const NAUKRI_DIALOG_CONFIG = {
+  primarySel: NAUKRI_DRAWER_SELECTORS,
+  fallbackSel: NAUKRI_FALLBACK_CONTAINER_SELECTORS,
+  controlSel: NAUKRI_QUESTIONNAIRE_CONTROL_SELECTORS,
+  nonAppTextPattern: NAUKRI_NON_APP_DIALOG_TEXT_PATTERN,
+  nonAppAttrPattern: NAUKRI_NON_APP_DIALOG_ATTR_PATTERN,
+  preexistingAttr: NAUKRI_PREEXISTING_DIALOG_ATTR,
+};
 
 /**
  * Single batched browser-side snapshot of the entire chatbot state.
  * Replaces ~13 serial Playwright CDP round-trips per chatbot round with ONE page.evaluate().
  */
 async function snapshotChatbotState(page) {
-  return await page.evaluate(({ primarySel, fallbackSel, controlSel }) => {
+  return await page.evaluate(({
+    primarySel,
+    fallbackSel,
+    controlSel,
+    nonAppTextPattern,
+    nonAppAttrPattern,
+    preexistingAttr,
+  }) => {
     if (/\/myapply\/saveApply/i.test(location.pathname)) {
       return { status: 'confirmed_save_apply' };
     }
@@ -619,13 +639,44 @@ async function snapshotChatbotState(page) {
     const greetingRe = /thank you for showing interest|kindly answer all(?: the recruiter'?s questions)?/i;
     const appliedRe = /^(?:already )?applied$/i;
     const submitRe = /^(?:save|submit|next|send|continue)$/i;
+    const nonAppTextRe = new RegExp(nonAppTextPattern, 'i');
+    const nonAppAttrRe = new RegExp(nonAppAttrPattern, 'i');
 
-    const isVisible = el => Boolean(
-      el &&
-      el.getClientRects().length > 0 &&
-      getComputedStyle(el).visibility !== 'hidden' &&
-      getComputedStyle(el).display !== 'none',
-    );
+    const isVisible = el => {
+      if (!el || el.getClientRects().length === 0) return false;
+      const st = getComputedStyle(el);
+      if (st.visibility === 'hidden' || st.display === 'none') return false;
+      if (Number.parseFloat(st.opacity) === 0 || st.pointerEvents === 'none') return false;
+      return true;
+    };
+
+    const isContainerVisible = el => {
+      if (!isVisible(el)) return false;
+      for (let cur = el.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) {
+        const ps = getComputedStyle(cur);
+        if (ps.display === 'none' || ps.visibility === 'hidden' || Number.parseFloat(ps.opacity) === 0) {
+          return false;
+        }
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) {
+        return false;
+      }
+      return true;
+    };
+
+    const isExcludedNonAppDialog = el => {
+      if (!el) return true;
+      const id = String(el.id || '');
+      const cls = typeof el.className === 'string' ? el.className : String(el.getAttribute?.('class') || '');
+      const ariaLabel = String(el.getAttribute?.('aria-label') || '');
+      if (nonAppAttrRe.test(id) || nonAppAttrRe.test(cls) || nonAppAttrRe.test(ariaLabel)) {
+        return true;
+      }
+      const txt = norm(el.innerText || el.textContent);
+      return nonAppTextRe.test(txt);
+    };
 
     const bodyText = norm(document.body?.innerText);
     if (confirmRe.test(bodyText)) {
@@ -645,14 +696,15 @@ async function snapshotChatbotState(page) {
 
     let drawer = null;
     for (const cand of document.querySelectorAll(primarySel)) {
-      if (isVisible(cand)) {
+      if (isContainerVisible(cand) && !isExcludedNonAppDialog(cand)) {
         drawer = cand;
         break;
       }
     }
     if (!drawer) {
       for (const cand of document.querySelectorAll(fallbackSel)) {
-        if (!isVisible(cand)) continue;
+        if (cand.getAttribute(preexistingAttr) === '1') continue;
+        if (!isContainerVisible(cand) || isExcludedNonAppDialog(cand)) continue;
         // Skip unrelated search-only dialogs; require at least one visible questionnaire/bot control
         const hasControl = [...cand.querySelectorAll(controlSel)].some(el => {
           if (el.tagName === 'INPUT' && el.type === 'search') return false;
@@ -671,13 +723,15 @@ async function snapshotChatbotState(page) {
     }
     if (!drawer) {
       const visibleContainers = [...document.querySelectorAll(`${primarySel}, ${fallbackSel}, [class*="modal" i]`)]
-        .filter(isVisible)
+        .filter(isContainerVisible)
         .slice(0, 6)
         .map(el => ({
           tag: el.tagName,
           id: el.id || null,
           role: el.getAttribute('role') || null,
           className: typeof el.className === 'string' ? el.className.slice(0, 120) : null,
+          excluded: isExcludedNonAppDialog(el),
+          preexisting: el.getAttribute(preexistingAttr) === '1',
         }));
       return { status: 'no_drawer', visibleContainers };
     }
@@ -795,11 +849,7 @@ async function snapshotChatbotState(page) {
       controls: { checkboxes, radios, chips, textInputs },
       submit: { exists: submitExists, disabled: submitDisabled },
     };
-  }, {
-    primarySel: NAUKRI_DRAWER_SELECTORS,
-    fallbackSel: NAUKRI_FALLBACK_CONTAINER_SELECTORS,
-    controlSel: NAUKRI_QUESTIONNAIRE_CONTROL_SELECTORS,
-  });
+  }, NAUKRI_DIALOG_CONFIG);
 }
 
 async function resolveWithOpenRouterIfConfigured(questionText, controlType, options, facts, openRouterCfg) {
@@ -892,22 +942,78 @@ async function resolveWithOpenRouterIfConfigured(questionText, controlType, opti
 }
 
 async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, timeout = 5000 } = {}) {
-  await page.waitForFunction(({ prevCount, prevSig, primarySel, fallbackSel }) => {
+  await page.waitForFunction(({
+    prevCount,
+    prevSig,
+    primarySel,
+    fallbackSel,
+    controlSel,
+    nonAppTextPattern,
+    nonAppAttrPattern,
+    preexistingAttr,
+  }) => {
     if (/\/myapply\/saveApply/i.test(location.pathname)) return true;
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+    const nonAppTextRe = new RegExp(nonAppTextPattern, 'i');
+    const nonAppAttrRe = new RegExp(nonAppAttrPattern, 'i');
+    const isVisible = el => {
+      if (!el || el.getClientRects().length === 0) return false;
+      const st = getComputedStyle(el);
+      if (st.visibility === 'hidden' || st.display === 'none') return false;
+      if (Number.parseFloat(st.opacity) === 0 || st.pointerEvents === 'none') return false;
+      return true;
+    };
+    const isContainerVisible = el => {
+      if (!isVisible(el)) return false;
+      for (let cur = el.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) {
+        const ps = getComputedStyle(cur);
+        if (ps.display === 'none' || ps.visibility === 'hidden' || Number.parseFloat(ps.opacity) === 0) {
+          return false;
+        }
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) {
+        return false;
+      }
+      return true;
+    };
+    const isExcludedNonAppDialog = el => {
+      if (!el) return true;
+      const id = String(el.id || '');
+      const cls = typeof el.className === 'string' ? el.className : String(el.getAttribute?.('class') || '');
+      const ariaLabel = String(el.getAttribute?.('aria-label') || '');
+      if (nonAppAttrRe.test(id) || nonAppAttrRe.test(cls) || nonAppAttrRe.test(ariaLabel)) {
+        return true;
+      }
+      return nonAppTextRe.test(norm(el.innerText || el.textContent));
+    };
+    const hasVisibleControl = cand => [...cand.querySelectorAll(controlSel)].some(el => {
+      if (el.tagName === 'INPUT' && el.type === 'search') return false;
+      if (isVisible(el)) return true;
+      if (el.id) {
+        const lbl = cand.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (isVisible(lbl)) return true;
+      }
+      return false;
+    });
     const bodyText = norm(document.body?.innerText);
     if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(bodyText)) {
       return true;
     }
     if ([...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')]
-      .some(b => /^(?:already )?applied$/i.test(norm(b.innerText)) && b.getClientRects().length > 0)) {
+      .some(b => isVisible(b) && /^(?:already )?applied$/i.test(norm(b.innerText)))) {
       return true;
     }
-    const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
     const drawer =
-      [...document.querySelectorAll('[data-autoapply-naukri-drawer="1"]')].find(isVisible) ||
-      [...document.querySelectorAll(primarySel)].find(isVisible) ||
-      [...document.querySelectorAll(fallbackSel)].find(isVisible);
+      [...document.querySelectorAll('[data-autoapply-naukri-drawer="1"]')].find(el => isContainerVisible(el) && !isExcludedNonAppDialog(el)) ||
+      [...document.querySelectorAll(primarySel)].find(el => isContainerVisible(el) && !isExcludedNonAppDialog(el)) ||
+      [...document.querySelectorAll(fallbackSel)].find(el =>
+        el.getAttribute(preexistingAttr) !== '1' &&
+        isContainerVisible(el) &&
+        !isExcludedNonAppDialog(el) &&
+        hasVisibleControl(el),
+      );
     if (!drawer) return true;
     const drawerText = norm(drawer.innerText);
     if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(drawerText)) {
@@ -921,10 +1027,9 @@ async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, 
     const latestMsg = nonEmptyMsgs.length > 0 ? nonEmptyMsgs[nonEmptyMsgs.length - 1] : '';
     return Boolean(prevSig && latestMsg && !prevSig.startsWith(`${latestMsg}::`));
   }, {
+    ...NAUKRI_DIALOG_CONFIG,
     prevCount: prevBotMsgCount,
     prevSig: prevSignature,
-    primarySel: NAUKRI_DRAWER_SELECTORS,
-    fallbackSel: NAUKRI_FALLBACK_CONTAINER_SELECTORS,
   }, { timeout, polling: 15 }).catch(() => null);
 }
 
@@ -933,7 +1038,7 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
   const initialWaitMs = Number.isFinite(Number(handoverCtx?.initialDrawerWaitMs)) && Number(handoverCtx.initialDrawerWaitMs) > 0
     ? Number(handoverCtx.initialDrawerWaitMs)
     : 4000;
-  const drawer = page.locator(`[data-autoapply-naukri-drawer="1"], ${NAUKRI_DRAWER_SELECTORS}`).filter({ visible: true }).first();
+  const drawer = page.locator('[data-autoapply-naukri-drawer="1"]').first();
   for (let round = 0; round < 12; round++) {
     const snap = await snapshotChatbotState(page);
     if (snap.status === 'confirmed_save_apply') {
@@ -952,14 +1057,50 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
       if (round === 0) {
         // Condition-driven wait (up to 4000ms): wakes immediately as soon as EITHER a visible
         // chatbot/questionnaire drawer mounts OR an explicit confirmation/applied state appears.
-        const appeared = await page.waitForFunction(({ primarySel, fallbackSel, controlSel }) => {
+        const appeared = await page.waitForFunction(({
+          primarySel,
+          fallbackSel,
+          controlSel,
+          nonAppTextPattern,
+          nonAppAttrPattern,
+          preexistingAttr,
+        }) => {
           if (/\/myapply\/saveApply/i.test(location.pathname)) return true;
           const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-          const isVis = el => Boolean(
-            el && el.getClientRects().length > 0 &&
-            getComputedStyle(el).visibility !== 'hidden' &&
-            getComputedStyle(el).display !== 'none',
-          );
+          const nonAppTextRe = new RegExp(nonAppTextPattern, 'i');
+          const nonAppAttrRe = new RegExp(nonAppAttrPattern, 'i');
+          const isVis = el => {
+            if (!el || el.getClientRects().length === 0) return false;
+            const st = getComputedStyle(el);
+            if (st.visibility === 'hidden' || st.display === 'none') return false;
+            if (Number.parseFloat(st.opacity) === 0 || st.pointerEvents === 'none') return false;
+            return true;
+          };
+          const isContainerVis = el => {
+            if (!isVis(el)) return false;
+            for (let cur = el.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) {
+              const ps = getComputedStyle(cur);
+              if (ps.display === 'none' || ps.visibility === 'hidden' || Number.parseFloat(ps.opacity) === 0) {
+                return false;
+              }
+            }
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return false;
+            if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) {
+              return false;
+            }
+            return true;
+          };
+          const isExcludedNonAppDialog = el => {
+            if (!el) return true;
+            const id = String(el.id || '');
+            const cls = typeof el.className === 'string' ? el.className : String(el.getAttribute?.('class') || '');
+            const ariaLabel = String(el.getAttribute?.('aria-label') || '');
+            if (nonAppAttrRe.test(id) || nonAppAttrRe.test(cls) || nonAppAttrRe.test(ariaLabel)) {
+              return true;
+            }
+            return nonAppTextRe.test(norm(el.innerText || el.textContent));
+          };
           const bodyText = norm(document.body?.innerText);
           if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(bodyText)) {
             return true;
@@ -968,17 +1109,24 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
             .some(b => isVis(b) && /^(?:already )?applied$/i.test(norm(b.innerText)))) {
             return true;
           }
-          if ([...document.querySelectorAll(primarySel)].some(isVis)) return true;
+          if ([...document.querySelectorAll(primarySel)].some(cand => isContainerVis(cand) && !isExcludedNonAppDialog(cand))) {
+            return true;
+          }
           return [...document.querySelectorAll(fallbackSel)].some(cand =>
-            isVis(cand) && [...cand.querySelectorAll(controlSel)].some(el =>
-              !(el.tagName === 'INPUT' && el.type === 'search') && isVis(el),
-            ),
+            cand.getAttribute(preexistingAttr) !== '1' &&
+            isContainerVis(cand) &&
+            !isExcludedNonAppDialog(cand) &&
+            [...cand.querySelectorAll(controlSel)].some(el => {
+              if (el.tagName === 'INPUT' && el.type === 'search') return false;
+              if (isVis(el)) return true;
+              if (el.id) {
+                const lbl = cand.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                if (isVis(lbl)) return true;
+              }
+              return false;
+            }),
           );
-        }, {
-          primarySel: NAUKRI_DRAWER_SELECTORS,
-          fallbackSel: NAUKRI_FALLBACK_CONTAINER_SELECTORS,
-          controlSel: NAUKRI_QUESTIONNAIRE_CONTROL_SELECTORS,
-        }, { timeout: initialWaitMs, polling: 25 }).then(() => true).catch(() => false);
+        }, NAUKRI_DIALOG_CONFIG, { timeout: initialWaitMs, polling: 25 }).then(() => true).catch(() => false);
         if (appeared) continue;
       }
       trace.push({
@@ -1729,8 +1877,29 @@ export async function run({
       }
 
       try {
+        // Tag pre-existing generic dialogs/drawers (e.g. Naukri's "Report this job" modal)
+        // BEFORE clicking Apply so generic fallback detection ignores them while genuine
+        // `[class*="chatbot" i]` drawers remain allowed.
+        await page.evaluate(({ primarySel, fallbackSel, preexistingAttr }) => {
+          for (const el of document.querySelectorAll(`[${preexistingAttr}]`)) {
+            el.removeAttribute(preexistingAttr);
+          }
+          for (const el of document.querySelectorAll(fallbackSel)) {
+            if (el.matches?.(primarySel)) continue;
+            el.setAttribute(preexistingAttr, '1');
+          }
+        }, NAUKRI_DIALOG_CONFIG).catch(() => null);
+
         await clickApplyButton(page, apply);
-        const waitConfirmationPromise = page.waitForFunction(({ directOnlyMode, primarySel, fallbackSel, controlSel }) => {
+        const waitConfirmationPromise = page.waitForFunction(({
+          directOnlyMode,
+          primarySel,
+          fallbackSel,
+          controlSel,
+          nonAppTextPattern,
+          nonAppAttrPattern,
+          preexistingAttr,
+        }) => {
           if (directOnlyMode) {
             const host = (location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
             const isLocal = host === '127.0.0.1' || host === 'localhost' || host === '::1';
@@ -1743,30 +1912,71 @@ export async function run({
             return 'confirmed_save_apply';
           }
           const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+          const nonAppTextRe = new RegExp(nonAppTextPattern, 'i');
+          const nonAppAttrRe = new RegExp(nonAppAttrPattern, 'i');
+          const isVisible = el => {
+            if (!el || el.getClientRects().length === 0) return false;
+            const st = getComputedStyle(el);
+            if (st.visibility === 'hidden' || st.display === 'none') return false;
+            if (Number.parseFloat(st.opacity) === 0 || st.pointerEvents === 'none') return false;
+            return true;
+          };
+          const isContainerVisible = el => {
+            if (!isVisible(el)) return false;
+            for (let cur = el.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) {
+              const ps = getComputedStyle(cur);
+              if (ps.display === 'none' || ps.visibility === 'hidden' || Number.parseFloat(ps.opacity) === 0) {
+                return false;
+              }
+            }
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return false;
+            if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) {
+              return false;
+            }
+            return true;
+          };
+          const isExcludedNonAppDialog = el => {
+            if (!el) return true;
+            const id = String(el.id || '');
+            const cls = typeof el.className === 'string' ? el.className : String(el.getAttribute?.('class') || '');
+            const ariaLabel = String(el.getAttribute?.('aria-label') || '');
+            if (nonAppAttrRe.test(id) || nonAppAttrRe.test(cls) || nonAppAttrRe.test(ariaLabel)) {
+              return true;
+            }
+            return nonAppTextRe.test(norm(el.innerText || el.textContent));
+          };
           const text = norm(document.body?.innerText);
           if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(text)) {
             return 'confirmed_text';
           }
-          if ([...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')].some(b => /^(?:already )?applied$/i.test(norm(b.innerText)))) {
+          if ([...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')]
+            .some(b => isVisible(b) && /^(?:already )?applied$/i.test(norm(b.innerText)))) {
             return 'applied_button';
           }
-          const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
-          if ([...document.querySelectorAll(primarySel)].some(isVisible)) {
+          if ([...document.querySelectorAll(primarySel)].some(cand => isContainerVisible(cand) && !isExcludedNonAppDialog(cand))) {
             return 'questionnaire_opened';
           }
           if ([...document.querySelectorAll(fallbackSel)].some(cand =>
-            isVisible(cand) && [...cand.querySelectorAll(controlSel)].some(el =>
-              !(el.tagName === 'INPUT' && el.type === 'search') && isVisible(el),
-            ),
+            cand.getAttribute(preexistingAttr) !== '1' &&
+            isContainerVisible(cand) &&
+            !isExcludedNonAppDialog(cand) &&
+            [...cand.querySelectorAll(controlSel)].some(el => {
+              if (el.tagName === 'INPUT' && el.type === 'search') return false;
+              if (isVisible(el)) return true;
+              if (el.id) {
+                const lbl = cand.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                if (isVisible(lbl)) return true;
+              }
+              return false;
+            }),
           )) {
             return 'questionnaire_opened';
           }
           return false;
         }, {
+          ...NAUKRI_DIALOG_CONFIG,
           directOnlyMode: directOnly,
-          primarySel: NAUKRI_DRAWER_SELECTORS,
-          fallbackSel: NAUKRI_FALLBACK_CONTAINER_SELECTORS,
-          controlSel: NAUKRI_QUESTIONNAIRE_CONTROL_SELECTORS,
         }, { timeout: 30000 })
           .then(async handle => {
             const val = await handle.jsonValue();
