@@ -385,16 +385,26 @@ const TRACKER_HOSTS = [
 
 const ALLOWED_FIRST_PARTY_AND_GATE_HOSTS = [
   'hirist.com',
+  'hirist.tech',
   'naukri.com',
   'cutshort.io',
   'instahyre.com',
   'hiring.cafe',
   'hiringcafe.com',
+  'openingsfirst.com',
   'greenhouse.io',
   'lever.co',
   'ashbyhq.com',
   'myworkdayjobs.com',
   'myworkdaysite.com',
+  'workday.com',
+  'icims.com',
+  'taleo.net',
+  'successfactors.com',
+  'successfactors.eu',
+  'smartrecruiters.com',
+  'bamboohr.com',
+  'workable.com',
   '127.0.0.1',
   'localhost',
   'challenges.cloudflare.com',
@@ -634,5 +644,614 @@ export async function autoReconcileUnconfirmedAttempt({
     return { status_observed: statusObserved, evidence_path: evidencePath, reconciliation };
   } finally {
     if (ownPage) await targetPage.close().catch(() => null);
+  }
+}
+
+// --- Host Allowlists, External Portal Classification & Redirect Handoff ---
+
+const SITE_HOST_RULES = {
+  naukri: { exact: ['naukri.com', 'www.naukri.com'] },
+  cutshort: { exact: ['cutshort.io', 'www.cutshort.io'] },
+  hirist: { exact: ['hirist.com', 'www.hirist.com', 'hirist.tech', 'www.hirist.tech'] },
+  instahyre: { exact: ['instahyre.com', 'www.instahyre.com'] },
+  hiringcafe: { exact: ['hiring.cafe', 'www.hiring.cafe', 'hiringcafe.com', 'www.hiringcafe.com'] },
+  openingsfirst: { exact: ['openingsfirst.com', 'www.openingsfirst.com'] },
+  greenhouse: { suffixes: ['greenhouse.io'] },
+  lever: { suffixes: ['lever.co'] },
+  ashby: { suffixes: ['ashbyhq.com'] },
+  workday: { suffixes: ['myworkdayjobs.com', 'myworkdaysite.com', 'workday.com'] },
+  icims: { suffixes: ['icims.com'] },
+  taleo: { suffixes: ['taleo.net'] },
+  successfactors: { suffixes: ['successfactors.com', 'successfactors.eu'] },
+  smartrecruiters: { suffixes: ['smartrecruiters.com'] },
+  bamboohr: { suffixes: ['bamboohr.com'] },
+  workable: { suffixes: ['workable.com'] },
+};
+
+const TIER1_EXTERNAL_ATS_PATTERNS = [
+  { ats: 'greenhouse', re: /(?:^|\.)greenhouse\.io$/i },
+  { ats: 'lever', re: /(?:^|\.)lever\.co$/i },
+  { ats: 'ashby', re: /(?:^|\.)ashbyhq\.com$/i },
+  { ats: 'workday', re: /(?:^|\.)(?:myworkdayjobs\.com|myworkdaysite\.com|workday\.com)$/i },
+];
+
+const TIER2_EXTERNAL_ATS_PATTERNS = [
+  { ats: 'icims', re: /(?:^|\.)icims\.com$/i, reason: 'tier2_assisted_ats' },
+  { ats: 'taleo', re: /(?:^|\.)taleo\.net$/i, reason: 'tier2_assisted_ats' },
+  { ats: 'successfactors', re: /(?:^|\.)successfactors\.(?:com|eu)$/i, reason: 'tier2_assisted_ats' },
+  { ats: 'smartrecruiters', re: /(?:^|\.)smartrecruiters\.com$/i, reason: 'tier2_assisted_ats' },
+  { ats: 'bamboohr', re: /(?:^|\.)bamboohr\.com$/i, reason: 'tier2_assisted_ats' },
+  { ats: 'workable', re: /(?:^|\.)workable\.com$/i, reason: 'tier2_assisted_ats' },
+];
+
+export const EXTERNAL_APPLY_TEXT_RE = /^(?:apply\s+on\s+(?:company|employer|career)(?:'s)?\s+(?:web)?site|apply\s+externally|visit\s+company\s+(?:web)?site(?:\s+to\s+apply)?|go\s+to\s+company\s+(?:web)?site)$/i;
+
+export function isLoopbackHost(hostname) {
+  const low = String(hostname ?? '').trim().toLowerCase();
+  return low === '127.0.0.1' || low === 'localhost' || low === '::1' || low === '[::1]';
+}
+
+export function isHostAllowedForSite(site, hostname) {
+  const key = String(site ?? '').trim().toLowerCase();
+  const host = String(hostname ?? '').trim().toLowerCase();
+  const rule = SITE_HOST_RULES[key];
+  if (!rule || !host) return false;
+  if (Array.isArray(rule.exact) && rule.exact.includes(host)) return true;
+  if (Array.isArray(rule.suffixes)) {
+    return rule.suffixes.some(s => host === s || host.endsWith(`.${s}`));
+  }
+  return false;
+}
+
+/**
+ * Classify an external company-portal destination URL into:
+ * - Tier-1 automated ATS (greenhouse, lever, ashby, workday)
+ * - Tier-2 assisted-queue ATS (icims, taleo, successfactors, smartrecruiters, bamboohr, workable)
+ * - Generic company career portal (company_portal)
+ * Fails closed on invalid, non-http(s), credential-bearing, same-portal, or disallowed loopback URLs.
+ */
+export function classifyExternalPortalUrl(rawUrl, {
+  allowLoopback = false,
+  sourceSite = null,
+} = {}) {
+  const invalid = (reason, applyUrl = '') => ({
+    valid: false,
+    ats: 'unknown',
+    portalType: 'invalid',
+    tier: null,
+    canonicalKey: null,
+    canonicalUrl: null,
+    postingId: null,
+    applyUrl,
+    autoSubmitAllowed: false,
+    reason,
+  });
+
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return invalid('missing_apply_url');
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return invalid('invalid_apply_url', rawUrl.trim());
+  }
+  if (!['https:', 'http:'].includes(parsed.protocol)) {
+    return invalid('unsupported_protocol', parsed.toString());
+  }
+  if (parsed.username || parsed.password) {
+    return invalid('credential_bearing_url');
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (isLoopbackHost(host) || host === '0.0.0.0' || host.endsWith('.local')) {
+    if (!allowLoopback || !isLoopbackHost(host)) {
+      return invalid('loopback_not_allowed', parsed.toString());
+    }
+  }
+  if (parsed.protocol === 'http:' && !(allowLoopback && isLoopbackHost(host))) {
+    return invalid('insecure_http_not_allowed', parsed.toString());
+  }
+  if (sourceSite && isHostAllowedForSite(sourceSite, host)) {
+    return {
+      valid: false,
+      ats: 'same_portal',
+      portalType: 'same_portal',
+      tier: null,
+      canonicalKey: null,
+      canonicalUrl: null,
+      postingId: null,
+      applyUrl: parsed.toString(),
+      autoSubmitAllowed: false,
+      reason: 'same_portal_url',
+    };
+  }
+
+  for (const entry of TIER1_EXTERNAL_ATS_PATTERNS) {
+    if (entry.re.test(host)) {
+      try {
+        const canonical = canonicalJob(entry.ats, parsed.toString());
+        return {
+          valid: true,
+          ats: entry.ats,
+          portalType: 'tier1_ats',
+          tier: 1,
+          canonicalKey: canonical.key,
+          canonicalUrl: canonical.url,
+          postingId: canonical.posting_id,
+          applyUrl: canonical.url,
+          autoSubmitAllowed: true,
+          reason: null,
+        };
+      } catch {
+        return {
+          valid: true,
+          ats: entry.ats,
+          portalType: 'tier1_ats',
+          tier: 2,
+          canonicalKey: null,
+          canonicalUrl: null,
+          postingId: null,
+          applyUrl: parsed.toString(),
+          autoSubmitAllowed: false,
+          reason: 'tier1_non_posting_path',
+        };
+      }
+    }
+  }
+
+  for (const entry of TIER2_EXTERNAL_ATS_PATTERNS) {
+    if (entry.re.test(host)) {
+      return {
+        valid: true,
+        ats: entry.ats,
+        portalType: 'tier2_ats',
+        tier: 2,
+        canonicalKey: null,
+        canonicalUrl: null,
+        postingId: null,
+        applyUrl: parsed.toString(),
+        autoSubmitAllowed: false,
+        reason: entry.reason,
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    ats: 'company_portal',
+    portalType: 'company_portal',
+    tier: 2,
+    canonicalKey: null,
+    canonicalUrl: null,
+    postingId: null,
+    applyUrl: parsed.toString(),
+    autoSubmitAllowed: false,
+    reason: 'generic_company_portal',
+  };
+}
+
+const REDIRECT_QUERY_KEYS = [
+  'redirecturl', 'redirect_url', 'redirect', 'targeturl', 'target_url',
+  'target', 'applyurl', 'apply_url', 'url', 'dest', 'destination', 'next',
+];
+
+function tryExtractRedirectQueryTarget(rawUrl, { sourceSite, allowLoopback }) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (!sourceSite || !isHostAllowedForSite(sourceSite, parsed.hostname)) {
+    return null;
+  }
+  for (const [k, v] of parsed.searchParams.entries()) {
+    if (!REDIRECT_QUERY_KEYS.includes(k.toLowerCase())) continue;
+    const candidate = String(v ?? '').trim();
+    if (!/^https?:\/\//i.test(candidate)) continue;
+    const classified = classifyExternalPortalUrl(candidate, { allowLoopback, sourceSite });
+    if (classified.valid) return { url: candidate, source: `query_param:${k}` };
+  }
+  return null;
+}
+
+export function extractStaticExternalUrlFromCandidate({
+  href = '',
+  dataUrls = [],
+  onclick = '',
+  baseUrl = '',
+  sourceSite = null,
+  allowLoopback = false,
+} = {}) {
+  const rawCandidates = [];
+  if (typeof href === 'string' && href.trim() && !/^(?:#|javascript:)/i.test(href.trim())) {
+    rawCandidates.push({ raw: href.trim(), source: 'href' });
+  }
+  if (Array.isArray(dataUrls)) {
+    for (const item of dataUrls) {
+      if (item && typeof item.value === 'string' && item.value.trim()) {
+        rawCandidates.push({ raw: item.value.trim(), source: item.attr || 'data_attr' });
+      }
+    }
+  }
+  if (typeof onclick === 'string' && onclick.trim()) {
+    const m = /(?:window\.open|location\.assign|location\.replace)\(\s*['"](https?:\/\/[^'"\s)]+)['"]|(?:window\.)?location(?:\.href)?\s*=\s*['"](https?:\/\/[^'"\s;]+)['"]/i.exec(onclick);
+    const extracted = m?.[1] || m?.[2];
+    if (extracted) rawCandidates.push({ raw: extracted, source: 'onclick' });
+  }
+
+  for (const { raw, source } of rawCandidates) {
+    let resolved;
+    try {
+      resolved = baseUrl ? new URL(raw, baseUrl).toString() : new URL(raw).toString();
+    } catch {
+      continue;
+    }
+    const direct = classifyExternalPortalUrl(resolved, { allowLoopback, sourceSite });
+    if (direct.valid) {
+      return { url: resolved, source, destination: direct };
+    }
+    const unwrapped = tryExtractRedirectQueryTarget(resolved, { sourceSite, allowLoopback });
+    if (unwrapped) {
+      const dest = classifyExternalPortalUrl(unwrapped.url, { allowLoopback, sourceSite });
+      if (dest.valid) return { url: unwrapped.url, source: `${source}:${unwrapped.source}`, destination: dest };
+    }
+  }
+  return null;
+}
+
+export async function inspectExternalApplyControl(page, {
+  sourceSite = null,
+  allowLoopback = false,
+} = {}) {
+  const raw = await page.evaluate(({ sourceSiteName }) => {
+    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+    const isVisible = el => Boolean(
+      el && el.getClientRects().length > 0 &&
+      getComputedStyle(el).visibility !== 'hidden' &&
+      getComputedStyle(el).display !== 'none',
+    );
+    const isInRecommendation = el => Boolean(
+      el.closest('[class*="similar" i], [class*="recommend" i], [class*="related" i]'),
+    );
+    const externalTextRe = /^(?:apply\s+on\s+(?:company|employer|career)(?:'s)?\s+(?:web)?site|apply\s+externally|visit\s+company\s+(?:web)?site(?:\s+to\s+apply)?|go\s+to\s+company\s+(?:web)?site)$/i;
+    const applyTextRe = /^apply(?:\s+now|\s+to\s+this\s+job)?$/i;
+    const dataAttrs = ['data-href', 'data-url', 'data-apply-url', 'data-redirect-url', 'data-external-url'];
+
+    const readEl = el => {
+      const anchor = el.tagName === 'A' ? el : el.closest('a[href]');
+      const dataUrls = [];
+      for (const attr of dataAttrs) {
+        const val = el.getAttribute(attr) || anchor?.getAttribute(attr) || '';
+        if (val) dataUrls.push({ attr, value: val });
+      }
+      return {
+        tagName: el.tagName.toLowerCase(),
+        id: el.id || null,
+        label: norm(el.innerText || el.getAttribute('aria-label') || el.value || ''),
+        href: anchor?.getAttribute('href') ? anchor.href : (el.getAttribute('href') || ''),
+        onclick: el.getAttribute('onclick') || anchor?.getAttribute('onclick') || '',
+        dataUrls,
+      };
+    };
+
+    const controls = [...document.querySelectorAll('button, [role="button"], a[href], a[onclick], #company-site-button, [id*="company-site" i], [class*="company-site" i]')]
+      .filter(el => isVisible(el) && !isInRecommendation(el));
+
+    let chosen = controls.find(el => {
+      const txt = norm(el.innerText || el.getAttribute('aria-label') || '');
+      return externalTextRe.test(txt) || /company[-_]?site/i.test(el.id || '');
+    }) ?? null;
+
+    let matchKind = chosen ? 'explicit_external_control' : null;
+
+    if (!chosen) {
+      // Fallback: an Apply anchor whose href directly points off the current host
+      const pageHost = location.hostname.toLowerCase();
+      chosen = controls.find(el => {
+        if (el.tagName !== 'A') return false;
+        const txt = norm(el.innerText || el.getAttribute('aria-label') || '');
+        if (!applyTextRe.test(txt)) return false;
+        const href = el.href || '';
+        if (!/^https?:\/\//i.test(href)) return false;
+        try {
+          const targetHost = new URL(href).hostname.toLowerCase();
+          return targetHost !== pageHost && !targetHost.endsWith(`.${pageHost}`) && !pageHost.endsWith(`.${targetHost}`);
+        } catch {
+          return false;
+        }
+      }) ?? null;
+      if (chosen) matchKind = 'external_href_apply_anchor';
+    }
+
+    const companyEl = document.querySelector(
+      '.styles_jd-header-comp-name__MvqAI a, [class*="comp-name" i] a, [class*="company-name" i], .company-name, [data-testid*="company" i]',
+    );
+    const locEls = [...document.querySelectorAll(
+      '.styles_jhc__location__W_pVs, .chip-location, [class*="location" i], [data-testid*="location" i]',
+    )].slice(0, 3).map(el => norm(el.innerText)).filter(t => t && t.length < 120);
+
+    return {
+      found: Boolean(chosen),
+      matchKind,
+      control: chosen ? readEl(chosen) : null,
+      company: norm(companyEl?.innerText) || null,
+      location: locEls.join(', ') || null,
+      pageUrl: location.href,
+      sourceSiteName,
+    };
+  }, { sourceSiteName: sourceSite }).catch(() => ({
+    found: false,
+    matchKind: null,
+    control: null,
+    company: null,
+    location: null,
+    pageUrl: page.url(),
+  }));
+
+  if (!raw.found || !raw.control) {
+    return {
+      found: false,
+      matchKind: null,
+      control: null,
+      staticUrl: null,
+      staticSource: null,
+      destination: null,
+      company: raw.company,
+      location: raw.location,
+    };
+  }
+
+  const staticHit = extractStaticExternalUrlFromCandidate({
+    href: raw.control.href,
+    dataUrls: raw.control.dataUrls,
+    onclick: raw.control.onclick,
+    baseUrl: raw.pageUrl,
+    sourceSite,
+    allowLoopback,
+  });
+
+  return {
+    found: true,
+    matchKind: raw.matchKind,
+    control: raw.control,
+    staticUrl: staticHit?.url ?? null,
+    staticSource: staticHit?.source ?? null,
+    destination: staticHit?.destination ?? null,
+    company: raw.company,
+    location: raw.location,
+  };
+}
+
+async function waitForPageToLeavePortal(targetPage, { sourceSite, initialUrl = '', timeoutMs = 10000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (targetPage.isClosed()) return null;
+    const current = targetPage.url();
+    if (current && current !== 'about:blank' && current !== initialUrl) {
+      let parsed = null;
+      try { parsed = new URL(current); } catch { parsed = null; }
+      if (parsed && ['http:', 'https:'].includes(parsed.protocol)) {
+        if (!sourceSite || !isHostAllowedForSite(sourceSite, parsed.hostname)) {
+          await targetPage.waitForLoadState('domcontentloaded', { timeout: Math.min(4000, Math.max(500, deadline - Date.now())) }).catch(() => null);
+          return targetPage.url();
+        }
+      }
+    }
+    const remaining = Math.max(50, deadline - Date.now());
+    await Promise.race([
+      targetPage.waitForURL(url => {
+        const href = String(url);
+        if (!href || href === 'about:blank' || href === initialUrl) return false;
+        try {
+          const parsed = new URL(href);
+          return !sourceSite || !isHostAllowedForSite(sourceSite, parsed.hostname);
+        } catch {
+          return false;
+        }
+      }, { timeout: Math.min(remaining, 1500), waitUntil: 'domcontentloaded' }).catch(() => null),
+      new Promise(r => setTimeout(r, Math.min(80, remaining))),
+    ]);
+  }
+  return targetPage.isClosed() ? null : targetPage.url();
+}
+
+export async function resolveExternalPortalRedirect({
+  context,
+  page,
+  sourceSite,
+  job,
+  expectedTitle,
+  classification = null,
+  locator = null,
+  preview = null,
+  allowLoopback = false,
+  followClick = true,
+  clickStaticExternalLink = false,
+  timeoutMs = 12000,
+  evidence = {},
+  requestHandover = null,
+  rateGovernor = null,
+} = {}) {
+  const info = preview ?? await inspectExternalApplyControl(page, { sourceSite, allowLoopback });
+  const buildHandoff = ({ targetUrl, destination, popupOpened, targetPage, resolutionMethod }) => {
+    const finalUrl = destination.canonicalUrl || destination.applyUrl || targetUrl;
+    evidence.external_redirect = {
+      source_site: sourceSite,
+      source_key: job.key,
+      target_url: finalUrl,
+      ats_site: destination.ats,
+      portal_type: destination.portalType,
+      tier: destination.tier,
+      canonical_key: destination.canonicalKey,
+      auto_submit_allowed: destination.autoSubmitAllowed,
+      popup_opened: popupOpened,
+      resolution_method: resolutionMethod,
+    };
+    return {
+      status: 'external_company_portal',
+      sourceSite,
+      sourceKey: job.key,
+      sourceUrl: job.url,
+      targetUrl: finalUrl,
+      expectedTitle,
+      ...(info.company ? { company: info.company } : {}),
+      ...(info.location ? { location: info.location } : {}),
+      atsSite: destination.ats,
+      portalType: destination.portalType,
+      destination,
+      popupOpened,
+      targetPage,
+      job,
+      ...(classification ? { classification } : {}),
+      evidence,
+    };
+  };
+
+  if (info.staticUrl && info.destination?.valid && !clickStaticExternalLink) {
+    return buildHandoff({
+      targetUrl: info.staticUrl,
+      destination: info.destination,
+      popupOpened: false,
+      targetPage: null,
+      resolutionMethod: `static:${info.staticSource || 'href'}`,
+    });
+  }
+
+  if (!followClick) {
+    throw Error(`${sourceSite} external company portal URL could not be extracted passively without clicking`);
+  }
+
+  const targetLocator = locator ?? (
+    info.control?.id
+      ? page.locator(`#${info.control.id.replace(/[^a-zA-Z0-9_-]/g, '\\$&')}`).filter({ visible: true }).first()
+      : page.locator('button, [role="button"], a').filter({ hasText: EXTERNAL_APPLY_TEXT_RE }).filter({ visible: true }).first()
+  );
+  if (await targetLocator.count() === 0) {
+    throw Error(`${sourceSite} external company portal control unavailable`);
+  }
+
+  const initialUrl = page.url();
+  let popupPage = null;
+  let popupCleanup = null;
+  const popupPromise = new Promise(resolvePopup => {
+    const onPage = newPage => {
+      context.off('page', onPage);
+      popupPage = newPage;
+      resolvePopup({ kind: 'popup', page: newPage });
+    };
+    context.on('page', onPage);
+    popupCleanup = () => context.off('page', onPage);
+  });
+
+  await targetLocator.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
+  const sameTabPromise = page.waitForURL(url => {
+    const href = String(url);
+    if (!href || href === initialUrl || href === 'about:blank') return false;
+    try {
+      const parsed = new URL(href);
+      return !sourceSite || !isHostAllowedForSite(sourceSite, parsed.hostname);
+    } catch {
+      return false;
+    }
+  }, { timeout: timeoutMs, waitUntil: 'domcontentloaded' }).then(() => ({ kind: 'same_tab', page })).catch(() => null);
+
+  let timerId = null;
+  const timeoutPromise = new Promise(resolveTimeout => {
+    timerId = setTimeout(() => resolveTimeout({ kind: 'timeout' }), timeoutMs);
+    timerId.unref?.();
+  });
+
+  try {
+    try {
+      await targetLocator.click({ timeout: 5000 });
+    } catch {
+      await targetLocator.evaluate(el => {
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        el.click();
+      });
+    }
+
+    const winner = await Promise.race([
+      popupPromise,
+      sameTabPromise.then(res => res ?? new Promise(() => {})),
+      timeoutPromise,
+    ]);
+
+    if (winner?.kind === 'popup' && winner.page) {
+      const resolvedUrl = await waitForPageToLeavePortal(winner.page, {
+        sourceSite,
+        initialUrl: 'about:blank',
+        timeoutMs: Math.min(timeoutMs, 10000),
+      });
+      const destination = classifyExternalPortalUrl(resolvedUrl, { allowLoopback, sourceSite });
+      if (!destination.valid) {
+        await winner.page.close().catch(() => null);
+        throw Error(`${sourceSite} external company portal redirect resolved to unsupported destination (${destination.reason})`);
+      }
+      return buildHandoff({
+        targetUrl: resolvedUrl,
+        destination,
+        popupOpened: true,
+        targetPage: winner.page,
+        resolutionMethod: 'click_popup',
+      });
+    }
+
+    if (winner?.kind === 'same_tab') {
+      const resolvedUrl = await waitForPageToLeavePortal(page, {
+        sourceSite,
+        initialUrl,
+        timeoutMs: Math.min(timeoutMs, 8000),
+      });
+      const destination = classifyExternalPortalUrl(resolvedUrl, { allowLoopback, sourceSite });
+      if (!destination.valid) {
+        throw Error(`${sourceSite} external company portal redirect resolved to unsupported destination (${destination.reason})`);
+      }
+      return buildHandoff({
+        targetUrl: resolvedUrl,
+        destination,
+        popupOpened: false,
+        targetPage: page,
+        resolutionMethod: 'click_same_tab',
+      });
+    }
+
+    // Check if clicking triggered a human gate (login/CAPTCHA/OTP) on the source portal
+    const gate = await detectHumanGate(page, { site: sourceSite });
+    if (gate) {
+      await pauseForHumanGate(page, {
+        site: sourceSite,
+        stage: 'external_redirect_click',
+        jobUrl: job.url,
+        requestHandover,
+        rateGovernor,
+        notReadyMessage: `${sourceSite} ${gate.kind} verification or login is required before external redirect`,
+      });
+    }
+
+    // Final check in case page navigated right before timeout
+    const currentUrl = page.url();
+    if (currentUrl && currentUrl !== initialUrl) {
+      const destination = classifyExternalPortalUrl(currentUrl, { allowLoopback, sourceSite });
+      if (destination.valid) {
+        return buildHandoff({
+          targetUrl: currentUrl,
+          destination,
+          popupOpened: false,
+          targetPage: page,
+          resolutionMethod: 'click_same_tab',
+        });
+      }
+    }
+
+    if (popupPage && !popupPage.isClosed()) {
+      await popupPage.close().catch(() => null);
+    }
+    throw Error(`${sourceSite} external company portal redirect timed out without leaving ${sourceSite}`);
+  } finally {
+    if (timerId) clearTimeout(timerId);
+    popupCleanup?.();
   }
 }

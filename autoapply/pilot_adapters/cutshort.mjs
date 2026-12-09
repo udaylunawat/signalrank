@@ -11,10 +11,12 @@ import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
   getCachedIdentity,
+  inspectExternalApplyControl,
   invalidateCachedIdentity,
   normalize,
   pauseForHumanGate,
   resolveControlWithLadder,
+  resolveExternalPortalRedirect,
   reviewedResume,
   setCachedIdentity,
   shouldReuseSharedProfileResume,
@@ -23,7 +25,7 @@ import {
   writeAdapterEvidence,
 } from './_shared.mjs';
 
-const closedPattern = /already applied|application (?:has been )?submitted|job (?:expired|closed|no longer accepting)/i;
+const closedPattern = /already applied|application (?:has been )?submitted|job (?:expired|closed|no longer accepting|no longer available)|no longer accepting applications|position (?:is )?(?:closed|filled)/i;
 
 async function dismissTransientOverlays(page) {
   await page.evaluate(() => {
@@ -170,7 +172,7 @@ const CUTSHORT_APPLY_TIERS = [
   },
 ];
 
-async function verifyJob(page, job, expectedTitle, { ledgerPath = null } = {}) {
+async function verifyJob(page, job, expectedTitle, { ledgerPath = null, allowLoopback = false } = {}) {
   if (canonicalJob('cutshort', page.url()).key !== job.key) {
     throw Error('Cutshort posting identity changed');
   }
@@ -179,9 +181,17 @@ async function verifyJob(page, job, expectedTitle, { ledgerPath = null } = {}) {
   if (closedPattern.test(body)) {
     throw Error('Posting is already applied, unavailable or uncertain');
   }
-  const applied = page.getByRole('button', { name: /^Applied$/i }).filter({ visible: true });
+  const applied = page.getByRole('button', { name: /^(?:already )?applied$/i }).filter({ visible: true });
   if (await applied.count() > 0) {
     throw Error('Posting already shows Applied');
+  }
+  const externalPreview = await inspectExternalApplyControl(page, {
+    sourceSite: 'cutshort',
+    allowLoopback,
+  });
+  if (externalPreview.found &&
+      await page.locator('button, [role="button"]').filter({ hasText: /^Apply(?: to this job| now)?$/i }).filter({ visible: true }).count() === 0) {
+    return { mode: 'external_redirect', locator: null, externalPreview };
   }
   const resolved = await resolveControlWithLadder(page, {
     site: 'cutshort',
@@ -190,7 +200,7 @@ async function verifyJob(page, job, expectedTitle, { ledgerPath = null } = {}) {
     ledgerPath,
     url: page.url(),
   });
-  return resolved.locator;
+  return { mode: 'native', locator: resolved.locator, externalPreview: null };
 }
 
 async function attachPdfViaTrigger(page, trigger, resume) {
@@ -942,6 +952,31 @@ export async function completeCutshortPostApplyQuestionnaire(page, ledger, ledge
           source = 'deterministic';
         }
       }
+      if (!value && command.handoverPostApply === true && typeof requestHandover === 'function') {
+        const reply = await requestHandover({
+          kind: 'form_question',
+          site: 'cutshort',
+          posting_id: evidence?.posting_id,
+          jobUrl: evidence?.job_url,
+          questionText: question,
+          controlType: 'text',
+          options: [],
+        });
+        const rawReply = reply && !reply.abort
+          ? (reply.value ?? reply.answer ?? (Array.isArray(reply.values) ? reply.values[0] : null))
+          : null;
+        if (rawReply != null && String(rawReply).trim()) {
+          value = normalize(rawReply);
+          source = reply.source || 'handover';
+          if (reply.saveAnswer !== false && reply.saveToBank !== false && ledgerPath) {
+            try {
+              upsertSavedFormAnswer(ledgerPath, {
+                question, answer: value, site: 'cutshort', controlType: 'text', source,
+              });
+            } catch {}
+          }
+        }
+      }
       if (value) {
         await scrollCenter(textInput);
         await textInput.fill(String(value));
@@ -988,6 +1023,7 @@ export async function run({
     await attachSafeTrackerTrimming(page);
   }
   let attempt;
+  let handoffOwnsPage = false;
   const resolvedGates = [];
   const recordGates = res => {
     if (res?.gates?.length) resolvedGates.push(...res.gates);
@@ -1045,6 +1081,8 @@ export async function run({
     }
 
     let needsIdentityFallback = false;
+    let verifiedJob = null;
+    const allowLoopback = command.allowLoopbackTargets === true;
     await benchmark.measure('cutshort.job_preflight', async () => {
       await rateGovernor?.waitIfCoolingDown?.('cutshort');
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -1062,14 +1100,14 @@ export async function run({
         needsIdentityFallback = true;
         return;
       }
-      await verifyJob(page, job, command.expectedTitle, { ledgerPath });
+      verifiedJob = await verifyJob(page, job, command.expectedTitle, { ledgerPath, allowLoopback });
     });
     if (needsIdentityFallback) {
       await runIdentityVerification();
       await benchmark.measure('cutshort.job_preflight_recheck', async () => {
         await rateGovernor?.waitIfCoolingDown?.('cutshort');
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        await verifyJob(page, job, command.expectedTitle, { ledgerPath });
+        verifiedJob = await verifyJob(page, job, command.expectedTitle, { ledgerPath, allowLoopback });
       });
     }
     evidence.suitability = await assertPageJobSuitability(page, {
@@ -1080,6 +1118,52 @@ export async function run({
     const pendingOnboarding = Array.isArray(ledger.sites?.cutshort?.pending)
       ? ledger.sites.cutshort.pending
       : [];
+
+    if (verifiedJob?.mode === 'external_redirect') {
+      const preview = verifiedJob.externalPreview;
+      if (preview?.staticUrl && preview.destination?.valid) {
+        evidence.external_redirect_preview = {
+          target_url: preview.destination.canonicalUrl || preview.destination.applyUrl,
+          ats_site: preview.destination.ats,
+          portal_type: preview.destination.portalType,
+          tier: preview.destination.tier,
+          canonical_key: preview.destination.canonicalKey,
+        };
+      }
+      if (command.allowExternalRedirect === true) {
+        const handoff = await benchmark.measure('cutshort.external_redirect_handoff', () => resolveExternalPortalRedirect({
+          context,
+          page,
+          sourceSite: 'cutshort',
+          job,
+          expectedTitle: command.expectedTitle,
+          preview,
+          allowLoopback,
+          followClick: command.followExternalRedirect !== false,
+          clickStaticExternalLink: command.clickStaticExternalLink === true,
+          timeoutMs: command.externalRedirectTimeoutMs ?? 12000,
+          evidence,
+          requestHandover,
+          rateGovernor,
+        }));
+        if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
+        if (handoff.targetPage === page && ownPage) handoffOwnsPage = true;
+        return handoff;
+      }
+      if (command.execute !== true) {
+        if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
+        return {
+          status: 'ready',
+          job,
+          apply_mode: 'external_redirect',
+          onboarding_pending: pendingOnboarding,
+          ...(evidence.external_redirect_preview ? { external_redirect_preview: evidence.external_redirect_preview } : {}),
+          evidence,
+        };
+      }
+      throw Error('Cutshort external company portal redirect requires allowExternalRedirect: true');
+    }
+
     if (command.execute !== true) {
       if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
       return {
@@ -1136,6 +1220,7 @@ export async function run({
       evidence.resume_capture = await capture(page, 'cutshort-resume-uploaded');
     }
 
+    let apply;
     await benchmark.measure('cutshort.final_job_validation', async () => {
       if (!evidence.resume_upload?.skipped) {
         await rateGovernor?.waitIfCoolingDown?.('cutshort');
@@ -1151,9 +1236,19 @@ export async function run({
         notReadyMessage: 'Cutshort login or setup is required',
         rateGovernor,
       }));
-      await verifyJob(page, job, command.expectedTitle, { ledgerPath });
+      const fresh = await verifyJob(page, job, command.expectedTitle, { ledgerPath, allowLoopback });
+      if (fresh.mode !== 'native' || !fresh.locator) {
+        throw Error('Cutshort posting switched away from native Apply');
+      }
+      apply = fresh.locator;
     });
-    const apply = await verifyJob(page, job, command.expectedTitle, { ledgerPath });
+    if (!apply) {
+      const fresh = await verifyJob(page, job, command.expectedTitle, { ledgerPath, allowLoopback });
+      if (fresh.mode !== 'native' || !fresh.locator) {
+        throw Error('Cutshort posting switched away from native Apply');
+      }
+      apply = fresh.locator;
+    }
 
     attempt = claimPilotAttempt(ledgerPath, {
       site: 'cutshort',
@@ -1323,8 +1418,11 @@ export async function run({
         }
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
         await page.waitForLoadState('load', { timeout: 10000 }).catch(() => null);
-        const retryBtn = await verifyJob(page, job, command.expectedTitle);
-        outcome = await clickAndWaitOutcome(page, retryBtn, { timeout: 20000 });
+        const retryVerified = await verifyJob(page, job, command.expectedTitle, { ledgerPath, allowLoopback });
+        if (retryVerified.mode !== 'native' || !retryVerified.locator) {
+          throw Error('Cutshort posting switched away from native Apply after Step 2 onboarding');
+        }
+        outcome = await clickAndWaitOutcome(page, retryVerified.locator, { timeout: 20000 });
       }
       const confirmUrl = new URL(page.url());
       if (outcome === 'auth_redirect' || /\/(?:login|sign[-_]?in|signup|register|auth|otp)\b/i.test(confirmUrl.pathname)) {
@@ -1403,6 +1501,6 @@ export async function run({
     throw error;
   } finally {
     unsubscribeRate?.();
-    if (ownPage) await page.close().catch(() => null);
+    if (ownPage && !handoffOwnsPage) await page.close().catch(() => null);
   }
 }

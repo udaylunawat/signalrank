@@ -1,4 +1,4 @@
-import test, { after, before } from 'node:test';
+import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
@@ -11,16 +11,9 @@ import {
   buildHiringCafeSearchUrl,
   classifyAtsDestination,
   discoverHiringCafeJobs,
+  normalizeOpeningsFirstTargets,
 } from '../autoapply/pilot_adapters/hiringcafe.mjs';
 import { runAutonomousBatch } from '../autoapply/autonomous_pilot.mjs';
-
-let sharedBrowser;
-before(async () => {
-  sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
-});
-after(async () => {
-  if (sharedBrowser) await sharedBrowser.close();
-});
 
 function makeEnv(t, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hiringcafe-test-'));
@@ -143,6 +136,42 @@ test('classifyAtsDestination separates Tier-1 ATS canonical keys from Tier-2 ass
   assert.equal(ghBoardRoot.tier, 2);
   assert.equal(ghBoardRoot.reason, 'tier1_non_posting_path');
 });
+
+test('classifyAtsDestination supports includeWorkdayInTier1 and Tier-1 subdomains; normalizeOpeningsFirstTargets classifies exports', () => {
+  const wdTier1 = classifyAtsDestination(
+    'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/Staff-QA_R1234',
+    { includeWorkdayInTier1: true },
+  );
+  assert.equal(wdTier1.tier, 1);
+  assert.equal(wdTier1.ats, 'workday');
+  assert.equal(wdTier1.canonicalKey, 'workday:acme:Staff-QA_R1234');
+
+  const euGh = classifyAtsDestination('https://job-boards.eu.greenhouse.io/acme/jobs/555');
+  assert.equal(euGh.ats, 'greenhouse');
+
+  const ofOut = normalizeOpeningsFirstTargets([
+    { id: 'of-1', title: 'Staff SDET', company: 'Acme', apply_url: 'https://boards.greenhouse.io/acme/jobs/101' },
+    { id: 'of-2', title: 'Lead QA', company: 'BigCo', apply_url: 'https://bigco.wd5.myworkdayjobs.com/en-US/Careers/job/Lead-QA_R202' },
+    { id: 'of-3', title: 'QA Manager', company: 'Enterprise', apply_url: 'https://careers-ent.icims.com/jobs/303/job' },
+    { id: 'of-4', title: 'SDET', company: 'DirectCo', apply_url: 'https://careers.directco.invalid/jobs/404' },
+    { id: 'of-dup', title: 'Duplicate', company: 'Acme', apply_url: 'https://boards.greenhouse.io/acme/jobs/101?ref=dup' },
+    { id: 'of-bad', title: 'Bad', company: 'BadCo', apply_url: 'javascript:alert(1)' },
+  ]);
+  assert.equal(ofOut.jobs.length, 2);
+  assert.deepEqual(ofOut.jobs.map(j => j.site), ['greenhouse', 'workday']);
+  assert.equal(ofOut.assisted_queue.length, 2);
+  assert.deepEqual(ofOut.assisted_queue.map(j => j.ats), ['icims', 'company_portal']);
+  assert.equal(ofOut.skipped, 2);
+});
+
+describe('hiringcafe browser loopback discovery', () => {
+  let sharedBrowser;
+  before(async () => {
+    sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
+  });
+  after(async () => {
+    if (sharedBrowser) await sharedBrowser.close();
+  });
 
 test('discoverHiringCafeJobs passively intercepts /api/search-jobs, deduplicates dual keys, filters, and persists Tier-2 queue', async t => {
   const env = makeEnv(t, {
@@ -514,4 +543,38 @@ test('P1-30: classifyAtsDestination and discoverHiringCafeJobs reject credential
   assert.equal(report.skipped_filtered, 2);
   assert.equal(report.assisted_queue.length, 1);
   assert.equal(report.assisted_queue[0].source_job_id, 'good-wd');
+});
+
+test('discoverHiringCafeJobs with tier1Only:false includes Tier-2 and generic company_portal targets', async t => {
+  const env = makeEnv(t);
+  const attachRoute = await startLoopback(t, url => {
+    if (url.hostname === 'hiring.cafe' && url.pathname === '/api/search-jobs') {
+      return {
+        contentType: 'application/json',
+        body: JSON.stringify({
+          results: [
+            { id: 'hc-t1', title: 'Staff QA', company: 'Acme', apply_url: 'https://boards.greenhouse.io/acme/jobs/111' },
+            { id: 'hc-t2', title: 'QA Lead', company: 'DirectCo', apply_url: 'https://careers.directco.invalid/jobs/222' },
+          ],
+        }),
+      };
+    }
+    return { body: '<script>fetch("/api/search-jobs")</script>' };
+  });
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await attachRoute(ctx, ['hiring.cafe']);
+
+  const allReport = await discoverHiringCafeJobs({
+    context: ctx,
+    searchUrl: 'https://hiring.cafe/',
+    ledgerPath: env.ledgerPath,
+    limit: 5,
+    tier1Only: false,
+  });
+  assert.equal(allReport.jobs.length, 2);
+  assert.equal(allReport.jobs[0].site, 'greenhouse');
+  assert.equal(allReport.jobs[1].site, 'company_portal');
+  assert.equal(allReport.jobs[1].assisted_only, true);
+});
 });

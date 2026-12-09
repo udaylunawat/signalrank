@@ -9,17 +9,20 @@ import {
   isAttemptKeyBlocked,
   upsertAssistedAtsQueueItems,
 } from '../pilot_guard.mjs';
-import { normalize } from './_shared.mjs';
+import { classifyExternalPortalUrl, normalize } from './_shared.mjs';
 
-const TIER1_HOST_TO_ATS = {
-  'boards.greenhouse.io': 'greenhouse',
-  'job-boards.greenhouse.io': 'greenhouse',
-  'jobs.lever.co': 'lever',
-  'jobs.ashbyhq.com': 'ashby',
-};
+export { classifyExternalPortalUrl };
+
+const TIER1_HOST_PATTERNS = [
+  { ats: 'greenhouse', re: /(?:^|\.)greenhouse\.io$/i },
+  { ats: 'lever', re: /(?:^|\.)lever\.co$/i },
+  { ats: 'ashby', re: /(?:^|\.)ashbyhq\.com$/i },
+];
+
+const WORKDAY_HOST_RE = /(?:^|\.)(?:myworkdayjobs\.com|myworkdaysite\.com|workday\.com)$/i;
 
 const TIER2_HOST_PATTERNS = [
-  { ats: 'workday', re: /(?:^|\.)(?:myworkdayjobs\.com|myworkdaysite\.com|workday\.com)$/i, reason: 'tier2_account_wall_ats' },
+  { ats: 'workday', re: WORKDAY_HOST_RE, reason: 'tier2_account_wall_ats' },
   { ats: 'icims', re: /(?:^|\.)icims\.com$/i, reason: 'tier2_account_wall_ats' },
   { ats: 'taleo', re: /(?:^|\.)taleo\.net$/i, reason: 'tier2_account_wall_ats' },
   { ats: 'successfactors', re: /(?:^|\.)successfactors\.(?:com|eu)$/i, reason: 'tier2_account_wall_ats' },
@@ -80,7 +83,7 @@ export function buildHiringCafeSearchUrl({
 /**
  * Classify an external job apply URL into Tier-1 (automated ATS) vs Tier-2 (assisted queue).
  */
-export function classifyAtsDestination(rawUrl) {
+export function classifyAtsDestination(rawUrl, { includeWorkdayInTier1 = false } = {}) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     return { ats: 'unknown', tier: 2, canonicalKey: null, canonicalUrl: null, applyUrl: '', reason: 'missing_apply_url' };
   }
@@ -98,8 +101,10 @@ export function classifyAtsDestination(rawUrl) {
   }
 
   const host = parsed.hostname.toLowerCase();
-  const tier1Ats = TIER1_HOST_TO_ATS[host];
-  if (tier1Ats) {
+  const tier1Match = TIER1_HOST_PATTERNS.find(entry => entry.re.test(host))
+    ?? (includeWorkdayInTier1 && WORKDAY_HOST_RE.test(host) ? { ats: 'workday' } : null);
+  if (tier1Match) {
+    const tier1Ats = tier1Match.ats;
     try {
       const canonical = canonicalJob(tier1Ats, parsed.toString());
       return {
@@ -291,6 +296,7 @@ export async function discoverHiringCafeJobs({
   ledgerPath = null,
   limit = 15,
   tier1Only = true,
+  includeWorkdayInTier1 = false,
   persistAssistedQueue = true,
 } = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 25) {
@@ -480,7 +486,7 @@ export async function discoverHiringCafeJobs({
       const normalized = normalizeHiringCafeItem(raw);
       if (!normalized) continue;
 
-      const atsInfo = classifyAtsDestination(normalized.apply_url);
+      const atsInfo = classifyAtsDestination(normalized.apply_url, { includeWorkdayInTier1 });
       if (['missing_apply_url', 'invalid_apply_url', 'unsupported_protocol', 'credential_bearing_url'].includes(atsInfo.reason)) {
         skippedFiltered += 1;
         continue;
@@ -560,6 +566,29 @@ export async function discoverHiringCafeJobs({
       upsertAssistedAtsQueueItems(ledgerPath, tier2Queue);
     }
 
+    const combinedJobs = tier1Only
+      ? tier1Jobs
+      : [
+          ...tier1Jobs,
+          ...tier2Queue.map(item => ({
+            site: item.ats === 'custom' ? 'company_portal' : item.ats,
+            ats: item.ats === 'custom' ? 'company_portal' : item.ats,
+            tier: 2,
+            assisted_only: true,
+            key: item.key,
+            url: item.apply_url,
+            expectedTitle: item.title || `${item.ats} Role`,
+            source: 'hiringcafe',
+            ...(item.source_job_id ? { source_job_id: item.source_job_id } : {}),
+            ...(item.company ? { company: item.company } : {}),
+            ...(item.location ? { location: item.location } : {}),
+            ...(item.salary_lpa != null ? { salary_lpa: item.salary_lpa } : {}),
+            ...(item.max_salary_lpa != null ? { max_salary_lpa: item.max_salary_lpa } : {}),
+            reason: item.reason,
+            discovery_mode: discoverySource,
+          })),
+        ].slice(0, limit);
+
     return {
       site: 'hiringcafe',
       feed_url: feedUrl,
@@ -568,7 +597,7 @@ export async function discoverHiringCafeJobs({
       links_found: rawItems.length,
       skipped_seen: skippedSeen,
       skipped_filtered: skippedFiltered,
-      jobs: tier1Only ? tier1Jobs : [...tier1Jobs],
+      jobs: combinedJobs,
       assisted_queue: tier2Queue,
       ...(rawItems.length === 0 && observedJsonResponses.length > 0 ? { observed_json: observedJsonResponses } : {}),
     };
@@ -576,4 +605,79 @@ export async function discoverHiringCafeJobs({
     page.off('response', onResponse);
     if (ownsPage) await page.close().catch(() => null);
   }
+}
+
+/**
+ * Normalize & classify exported OpeningsFirst (openingsfirst.com / MCP --targets-file) job items
+ * into Tier-1 automated ATS targets vs Tier-2 assisted/company-portal targets.
+ */
+export function normalizeOpeningsFirstTargets(rawItems, { allowLoopback = false } = {}) {
+  const list = Array.isArray(rawItems) ? rawItems : extractJobsArrayFromApiPayload(rawItems);
+  const tier1Jobs = [];
+  const assistedQueue = [];
+  let skipped = 0;
+  const seen = new Set();
+
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') {
+      skipped += 1;
+      continue;
+    }
+    const applyUrl = normalize(raw.apply_url ?? raw.applyUrl ?? raw.jobUrl ?? raw.url ?? '');
+    const dest = classifyExternalPortalUrl(applyUrl, { allowLoopback, sourceSite: 'openingsfirst' });
+    if (!dest.valid) {
+      skipped += 1;
+      continue;
+    }
+    const dedupeKey = dest.canonicalKey || dest.applyUrl.replace(/\/+$/, '').toLowerCase();
+    if (seen.has(dedupeKey)) {
+      skipped += 1;
+      continue;
+    }
+    seen.add(dedupeKey);
+
+    const id = normalize(raw.id ?? raw.job_id ?? raw.source_job_id ?? '');
+    const sourceKey = id && /^[A-Za-z0-9_-]+$/.test(id) ? `openingsfirst:${id}` : null;
+    const title = normalize(raw.expectedTitle ?? raw.title ?? raw.role ?? '') || `${dest.ats} Role`;
+    const company = normalize(raw.company ?? raw.company_name ?? '');
+    const location = normalize(raw.location ?? '');
+
+    if (dest.tier === 1 && dest.canonicalKey) {
+      tier1Jobs.push({
+        site: dest.ats,
+        ats: dest.ats,
+        tier: 1,
+        posting_id: dest.postingId,
+        key: dest.canonicalKey,
+        url: dest.canonicalUrl,
+        expectedTitle: title,
+        source: 'openingsfirst',
+        ...(sourceKey ? { source_key: sourceKey } : {}),
+        ...(company ? { company } : {}),
+        ...(location ? { location } : {}),
+      });
+    } else {
+      assistedQueue.push({
+        key: sourceKey || dest.applyUrl,
+        source: 'openingsfirst',
+        ...(id ? { source_job_id: id } : {}),
+        ats: dest.ats,
+        portal_type: dest.portalType,
+        title,
+        company,
+        location,
+        apply_url: dest.applyUrl,
+        reason: dest.reason || 'tier2_assisted_ats',
+        status: 'manual_apply_recommended',
+      });
+    }
+  }
+
+  return {
+    site: 'openingsfirst',
+    total_observed: list.length,
+    skipped,
+    jobs: tier1Jobs,
+    assisted_queue: assistedQueue,
+  };
 }

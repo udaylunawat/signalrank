@@ -1,4 +1,4 @@
-import test, { after, before } from 'node:test';
+import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
@@ -6,14 +6,6 @@ import {
   resolveOptionSelection,
   tryHandleChatbot,
 } from '../autoapply/pilot_adapters/naukri.mjs';
-
-let sharedBrowser;
-before(async () => {
-  sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
-});
-after(async () => {
-  if (sharedBrowser) await sharedBrowser.close();
-});
 
 test('P0-10: resolveOptionSelection never fabricates Yes for background check, WFO, hybrid, shift, or full-time', () => {
   const facts = {
@@ -116,6 +108,15 @@ test('P0-10: resolveOptionSelection blocks unlisted relocation city ("relocate t
   );
 });
 
+describe('naukri chatbot browser hardening', () => {
+  let sharedBrowser;
+  before(async () => {
+    sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
+  });
+  after(async () => {
+    if (sharedBrowser) await sharedBrowser.close();
+  });
+
 test('P1-17: tryHandleChatbot ignores hidden chatbot_Drawer, avoids "No" matching "Noida", and supports [role="radio"]', async t => {
   const ctx = await sharedBrowser.newContext();
   t.after(() => ctx.close());
@@ -168,4 +169,5 @@ test('P1-17: tryHandleChatbot ignores hidden chatbot_Drawer, avoids "No" matchin
   const roleRadioTrace = [];
   const roleRadioRes = await tryHandleChatbot(page, { skill_experience_years: { Playwright: 4 } }, roleRadioTrace, {});
   assert.equal(roleRadioRes, 'confirmed_text');
+});
 });

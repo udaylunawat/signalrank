@@ -6,9 +6,11 @@ import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
   getCachedIdentity,
+  inspectExternalApplyControl,
   invalidateCachedIdentity,
   normalize,
   pauseForHumanGate,
+  resolveExternalPortalRedirect,
   reviewedResume,
   setCachedIdentity,
   shouldReuseSharedProfileResume,
@@ -17,7 +19,7 @@ import {
   writeAdapterEvidence,
 } from './_shared.mjs';
 
-const closedPattern = /already applied|application (?:has been )?submitted|job (?:expired|closed|no longer accepting)/i;
+const closedPattern = /already applied|application (?:has been )?submitted|job (?:expired|closed|no longer accepting|no longer available)|no longer accepting applications|position (?:is )?(?:closed|filled)/i;
 
 function isAuthOrOtpGate(url, bodyText, hasPassword) {
   const pathname = new URL(url).pathname;
@@ -75,6 +77,13 @@ async function openOpportunityModalInSpa(page, job, expectedTitle, { rateGoverno
       throw Error('Instahyre SPA modal title mismatch');
     }
   }
+  if (closedPattern.test(modalBody)) {
+    throw Error('Instahyre SPA posting is already applied, unavailable or uncertain');
+  }
+  const modalApplied = modalContainer.locator('button').filter({ hasText: /^(?:already )?applied$/i }).filter({ visible: true });
+  if (await modalApplied.count() > 0) {
+    throw Error('Instahyre SPA posting already shows Applied');
+  }
   const modalApply = modalContainer.locator('button')
     .filter({ hasText: /^Apply(?: Now)?$/i })
     .filter({ visible: true });
@@ -82,10 +91,10 @@ async function openOpportunityModalInSpa(page, job, expectedTitle, { rateGoverno
   return modalApply.first();
 }
 
-async function verifyJob(page, job, expectedTitle, { rateGovernor } = {}) {
+async function verifyJob(page, job, expectedTitle, { rateGovernor, allowLoopback = false } = {}) {
   if (/\/candidate\/opportunities/i.test(page.url())) {
     const applyBtn = await openOpportunityModalInSpa(page, job, expectedTitle, { rateGovernor });
-    return { button: applyBtn, mode: 'spa_modal' };
+    return { button: applyBtn, mode: 'spa_modal', externalPreview: null };
   }
   if (canonicalJob('instahyre', page.url()).key !== job.key) {
     throw Error('Instahyre posting identity changed');
@@ -97,20 +106,28 @@ async function verifyJob(page, job, expectedTitle, { rateGovernor } = {}) {
   if (closedPattern.test(body)) {
     throw Error('Instahyre posting is already applied, unavailable or uncertain');
   }
-  const applied = page.getByRole('button', { name: /^Applied$/i }).filter({ visible: true });
+  const applied = page.getByRole('button', { name: /^(?:already )?applied$/i }).filter({ visible: true });
   if (await applied.count() > 0) {
     throw Error('Instahyre posting already shows Applied');
   }
   const buttons = page.getByRole('button', { name: /^Apply(?: Now)?$/i }).filter({ visible: true });
   if (await buttons.count() >= 1) {
     await verifyExpectedHeading(page, expectedTitle);
-    return { button: buttons.first(), mode: 'direct_page' };
+    return { button: buttons.first(), mode: 'direct_page', externalPreview: null };
+  }
+  const externalPreview = await inspectExternalApplyControl(page, {
+    sourceSite: 'instahyre',
+    allowLoopback,
+  });
+  if (externalPreview.found) {
+    await verifyExpectedHeading(page, expectedTitle);
+    return { button: null, mode: 'external_redirect', externalPreview };
   }
   // Live Instahyre public job pages (/job-<id>-...) do not expose an Apply button;
   // logged-in candidates apply via the AngularJS SPA modal on /candidate/opportunities/.
   if (new URL(page.url()).hostname.endsWith('instahyre.com')) {
     const applyBtn = await openOpportunityModalInSpa(page, job, expectedTitle, { rateGovernor });
-    return { button: applyBtn, mode: 'spa_modal' };
+    return { button: applyBtn, mode: 'spa_modal', externalPreview: null };
   }
   throw Error('Unqualified Instahyre Apply controls');
 }
@@ -135,6 +152,7 @@ export async function run({
     await attachSafeTrackerTrimming(page);
   }
   let attempt;
+  let handoffOwnsPage = false;
   const resolvedGates = [];
   const recordGates = res => {
     if (res?.gates?.length) resolvedGates.push(...res.gates);
@@ -217,11 +235,12 @@ export async function run({
 
     let needsIdentityFallback = false;
     let verifiedControl = null;
+    const allowLoopback = command.allowLoopbackTargets === true;
     await benchmark.measure('instahyre.job_preflight', async () => {
       await rateGovernor?.waitIfCoolingDown?.('instahyre');
       if (command.useSpaOpportunities === true || /\/candidate\/opportunities/i.test(page.url())) {
         const button = await openOpportunityModalInSpa(page, job, command.expectedTitle, { rateGovernor });
-        verifiedControl = { button, mode: 'spa_modal' };
+        verifiedControl = { button, mode: 'spa_modal', externalPreview: null };
         return;
       }
       await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -239,14 +258,14 @@ export async function run({
         needsIdentityFallback = true;
         return;
       }
-      verifiedControl = await verifyJob(page, job, command.expectedTitle, { rateGovernor });
+      verifiedControl = await verifyJob(page, job, command.expectedTitle, { rateGovernor, allowLoopback });
     });
     if (needsIdentityFallback) {
       await runIdentityVerification();
       await benchmark.measure('instahyre.job_preflight_recheck', async () => {
         await rateGovernor?.waitIfCoolingDown?.('instahyre');
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        verifiedControl = await verifyJob(page, job, command.expectedTitle, { rateGovernor });
+        verifiedControl = await verifyJob(page, job, command.expectedTitle, { rateGovernor, allowLoopback });
       });
     }
     evidence.apply_mode = verifiedControl?.mode ?? 'direct_page';
@@ -254,6 +273,51 @@ export async function run({
       site: 'instahyre', expectedTitle: command.expectedTitle, ledger, command,
     });
     evidence.job_capture = await capture(page, 'instahyre-job-preflight');
+
+    if (verifiedControl?.mode === 'external_redirect') {
+      const preview = verifiedControl.externalPreview;
+      if (preview?.staticUrl && preview.destination?.valid) {
+        evidence.external_redirect_preview = {
+          target_url: preview.destination.canonicalUrl || preview.destination.applyUrl,
+          ats_site: preview.destination.ats,
+          portal_type: preview.destination.portalType,
+          tier: preview.destination.tier,
+          canonical_key: preview.destination.canonicalKey,
+        };
+      }
+      if (command.allowExternalRedirect === true) {
+        const handoff = await benchmark.measure('instahyre.external_redirect_handoff', () => resolveExternalPortalRedirect({
+          context,
+          page,
+          sourceSite: 'instahyre',
+          job,
+          expectedTitle: command.expectedTitle,
+          preview,
+          allowLoopback,
+          followClick: command.followExternalRedirect !== false,
+          clickStaticExternalLink: command.clickStaticExternalLink === true,
+          timeoutMs: command.externalRedirectTimeoutMs ?? 12000,
+          evidence,
+          requestHandover,
+          rateGovernor,
+        }));
+        if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
+        if (handoff.targetPage === page && ownPage) handoffOwnsPage = true;
+        return handoff;
+      }
+      if (command.execute !== true) {
+        if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
+        return {
+          status: 'ready',
+          job,
+          apply_mode: 'external_redirect',
+          deferred_in_ledger: Boolean(ledger.playwright_batch?.deferred?.includes('instahyre')),
+          ...(evidence.external_redirect_preview ? { external_redirect_preview: evidence.external_redirect_preview } : {}),
+          evidence,
+        };
+      }
+      throw Error('Instahyre external company portal redirect requires allowExternalRedirect: true');
+    }
 
     if (command.execute !== true) {
       if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
@@ -467,6 +531,6 @@ export async function run({
     throw error;
   } finally {
     unsubscribeRate?.();
-    if (ownPage) await page.close().catch(() => null);
+    if (ownPage && !handoffOwnsPage) await page.close().catch(() => null);
   }
 }

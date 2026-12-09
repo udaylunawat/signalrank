@@ -10,13 +10,16 @@ import {
 } from '../pilot_guard.mjs';
 import { computeFactKeysHash } from '../openrouter_cache.mjs';
 import {
+  EXTERNAL_APPLY_TEXT_RE,
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
   getCachedIdentity,
+  inspectExternalApplyControl,
   invalidateCachedIdentity,
   normalize,
   pauseForHumanGate,
   resolveControlWithLadder,
+  resolveExternalPortalRedirect,
   reviewedResume,
   setCachedIdentity,
   shouldReuseSharedProfileResume,
@@ -32,11 +35,23 @@ async function inspectJob(page, job, expectedTitle) {
   await verifyExpectedHeading(page, expectedTitle);
   const snapshot = await page.evaluate(() => {
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-    const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+    const visible = el => Boolean(
+      el && el.getClientRects().length &&
+      getComputedStyle(el).visibility !== 'hidden' &&
+      getComputedStyle(el).display !== 'none',
+    );
+    const inRec = el => Boolean(el.closest('[class*="similar" i], [class*="recommend" i], [class*="related" i]'));
     const headings = [...document.querySelectorAll('h1,h2,h3')].filter(visible).map(el => norm(el.innerText)).filter(Boolean);
-    const buttons = [...document.querySelectorAll('button,[role="button"]')].filter(visible).map(el => norm(el.innerText)).filter(Boolean);
+    const buttons = [...document.querySelectorAll('button,[role="button"]')].filter(el => visible(el) && !inRec(el)).map(el => norm(el.innerText)).filter(Boolean);
+    const links = [...document.querySelectorAll('a[href], a[onclick], #company-site-button')].filter(el => visible(el) && !inRec(el)).map(el => ({
+      text: norm(el.innerText || el.getAttribute('aria-label') || ''),
+      href: el.tagName === 'A' ? (el.href || '') : (el.getAttribute('data-href') || el.getAttribute('data-url') || ''),
+    })).filter(item => item.text || item.href);
     const inputs = [...document.querySelectorAll('input')].map(el => ({ type: el.type || 'text' }));
-    return { headings, buttons, inputs };
+    const rawBody = norm(document.body?.innerText);
+    const simIdx = rawBody.search(/\bsimilar jobs\b|\bjobs you might be interested\b|\bpeople also viewed\b/i);
+    const bodyText = (simIdx > 80 ? rawBody.slice(0, simIdx) : rawBody).slice(0, 3000);
+    return { headings, buttons, links, inputs, bodyText };
   });
   const classification = classifyObservedPage(snapshot);
   if (['authentication_required', 'authentication_entry_observed'].includes(classification.status)) {
@@ -843,7 +858,26 @@ const NAUKRI_APPLY_TIERS = [
   },
   {
     name: 'button-hasText-Apply',
-    locator: page => page.locator('button, [role="button"]').filter({ hasText: /^Apply$/i }).filter({ visible: true }),
+    locator: page => page.locator('button, [role="button"]').filter({ hasText: /^Apply(?:\s+Now)?$/i }).filter({ visible: true }),
+  },
+];
+
+const NAUKRI_EXTERNAL_APPLY_TIERS = [
+  {
+    name: 'id-company-site-button',
+    locator: page => page.locator('#company-site-button').filter({ visible: true }),
+  },
+  {
+    name: 'control-external-apply-text',
+    locator: page => page.locator('button, [role="button"], a').filter({ hasText: EXTERNAL_APPLY_TEXT_RE }).filter({ visible: true }),
+  },
+  {
+    name: 'attr-company-site-control',
+    locator: page => page.locator('[id*="company-site" i], [class*="company-site" i], [data-testid*="company-site" i]').filter({ visible: true }),
+  },
+  {
+    name: 'anchor-apply-external',
+    locator: page => page.locator('a[href^="http"]').filter({ hasText: /^Apply(?:\s+Now)?$/i }).filter({ visible: true }),
   },
 ];
 
@@ -875,6 +909,7 @@ export async function run({
   };
   page.on('dialog', onDialog);
   let attempt;
+  let handoffOwnsPage = false;
   let profileMatchesLedger = false;
   let observedProfile = null;
   const resolvedGates = [];
@@ -1002,6 +1037,61 @@ export async function run({
     });
     evidence.job_capture = await capture(page, 'naukri-job-preflight');
 
+    if (classification.status === 'employer_redirect_entry') {
+      const allowLoopback = command.allowLoopbackTargets === true;
+      const preview = await inspectExternalApplyControl(page, {
+        sourceSite: 'naukri',
+        allowLoopback,
+      });
+      if (preview.staticUrl && preview.destination?.valid) {
+        evidence.external_redirect_preview = {
+          target_url: preview.destination.canonicalUrl || preview.destination.applyUrl,
+          ats_site: preview.destination.ats,
+          portal_type: preview.destination.portalType,
+          tier: preview.destination.tier,
+          canonical_key: preview.destination.canonicalKey,
+        };
+      }
+      if (command.allowExternalRedirect === true) {
+        if (command.execute === true && !profileMatchesLedger && command.allowMixedProfile !== true) {
+          throw Error('Naukri mixed-profile live execution requires allowMixedProfile: true');
+        }
+        let externalLocator = null;
+        if (!preview.staticUrl || command.clickStaticExternalLink === true) {
+          const resolvedExt = await resolveControlWithLadder(page, {
+            site: 'naukri',
+            controlName: 'external_apply_button',
+            tiers: NAUKRI_EXTERNAL_APPLY_TIERS,
+            ledgerPath,
+            url: page.url(),
+          });
+          externalLocator = resolvedExt.locator;
+        }
+        const handoff = await benchmark.measure('naukri.external_redirect_handoff', () => resolveExternalPortalRedirect({
+          context,
+          page,
+          sourceSite: 'naukri',
+          job,
+          expectedTitle: command.expectedTitle,
+          classification,
+          locator: externalLocator,
+          preview,
+          allowLoopback,
+          followClick: command.followExternalRedirect !== false,
+          clickStaticExternalLink: command.clickStaticExternalLink === true,
+          timeoutMs: command.externalRedirectTimeoutMs ?? 12000,
+          evidence,
+          requestHandover,
+          rateGovernor,
+        }));
+        if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
+        if (handoff.targetPage === page && ownPage) {
+          handoffOwnsPage = true;
+        }
+        return handoff;
+      }
+    }
+
     if (command.execute !== true) {
       if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
       return {
@@ -1010,6 +1100,7 @@ export async function run({
         classification,
         profile_matches_ledger: profileMatchesLedger,
         observed_profile: observedProfile,
+        ...(evidence.external_redirect_preview ? { external_redirect_preview: evidence.external_redirect_preview } : {}),
         evidence,
       };
     }
@@ -1229,6 +1320,6 @@ export async function run({
   } finally {
     page.off('dialog', onDialog);
     unsubscribeRate?.();
-    if (ownPage) await page.close().catch(() => null);
+    if (ownPage && !handoffOwnsPage) await page.close().catch(() => null);
   }
 }
