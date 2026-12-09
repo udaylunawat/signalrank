@@ -24,6 +24,7 @@ import {
   importPreferencesSnapshot,
   updateCandidatePreferences,
   updatePortalRateState,
+  upsertAssistedAtsQueueItems,
 } from './pilot_guard.mjs';
 import { PortalRateGovernor } from './rate_governor.mjs';
 
@@ -1186,6 +1187,27 @@ export async function runOneCommandApply(options, deps = {}) {
 
     const handoverTimeoutMs = deps.handoverTimeoutMs ?? 300000;
     const requestHandover = async (payload = {}) => {
+      if (payload.kind === 'captcha' && options.pauseOnCaptcha !== true) {
+        const jobUrl = payload.jobUrl || payload.observedUrl || null;
+        if (jobUrl) {
+          try {
+            upsertAssistedAtsQueueItems(staged.ledgerPath, [{
+              key: `${payload.site || 'portal'}:captcha:${createHash('sha256').update(jobUrl).digest('hex').slice(0, 12)}`,
+              source: payload.site || 'portal',
+              ats: payload.site || 'portal',
+              title: payload.title || payload.reason || 'CAPTCHA-gated application',
+              apply_url: jobUrl,
+              reason: 'captcha_skipped',
+              status: 'manual_apply_recommended',
+            }]);
+            dashboard.broadcast?.('state_changed', { reason: 'captcha_skipped', site: payload.site || 'portal' });
+          } catch {}
+        }
+        log(
+          `[Skipped CAPTCHA] ${payload.site || 'portal'}${jobUrl ? ` (${jobUrl})` : ''} — queued for manual review; continuing with other applications`,
+        );
+        return { op: 'answer', abort: true, reason: 'captcha_skipped' };
+      }
       const handover = dashboard.handoverStore.create(payload);
       dashboard.broadcast?.('handover_created', { token: handover.token, handover });
       dashboard.broadcast?.('state_changed', { reason: 'handover_created', token: handover.token });

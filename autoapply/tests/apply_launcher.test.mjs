@@ -1262,3 +1262,59 @@ test('Dashboard onControl rejects auto_reconcile while runInFlight is true and d
     await outcome.shutdown();
   }
 });
+
+test('runOneCommandApply never stops on CAPTCHA: skips immediately, queues for manual review, and continues', async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'autoapply-captcha-skip-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const resumePath = writeSyntheticPdf(tmpDir).path;
+  const pilotDir = join(tmpDir, 'pilot');
+  const logs = [];
+  let handoverReply = null;
+
+  const outcome = await runOneCommandApply({
+    resumePath,
+    pilotDir,
+    profileDir: join(tmpDir, 'profile'),
+    sites: ['greenhouse'],
+    perSiteLimit: 2,
+    limit: 2,
+    execute: false,
+    directOnly: true,
+    port: 0,
+    noOpen: true,
+    skipOnboarding: true,
+    lowMemory: false,
+  }, {
+    waitForExit: false,
+    handoverTimeoutMs: 15000,
+    openSessionFn: async () => ({
+      context: { pages: () => [] },
+      close: async () => {},
+    }),
+    runAutonomousBatchFn: async ({ requestHandover }) => {
+      handoverReply = await requestHandover({
+        kind: 'captcha',
+        site: 'greenhouse',
+        jobUrl: 'https://job-boards.greenhouse.io/example/jobs/123',
+        reason: 'CAPTCHA widget detected',
+      });
+      return { status: 'batch_preflight_complete', execute: false, sites: {} };
+    },
+    log: (l) => logs.push(l),
+    logErr: (l) => logs.push(`ERR:${l}`),
+  });
+
+  try {
+    assert.deepEqual(handoverReply, { op: 'answer', abort: true, reason: 'captcha_skipped' });
+    assert.ok(logs.some((l) => l.includes('[Skipped CAPTCHA]') && l.includes('continuing with other applications')));
+    const ledger = JSON.parse(readFileSync(join(pilotDir, 'pilot-ledger.json'), 'utf8'));
+    assert.ok(
+      (ledger.assisted_ats_queue || []).some(
+        (item) => item.apply_url === 'https://job-boards.greenhouse.io/example/jobs/123' && item.reason === 'captcha_skipped',
+      ),
+    );
+  } finally {
+    await outcome.shutdown();
+  }
+});
+

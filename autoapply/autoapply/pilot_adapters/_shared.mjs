@@ -292,6 +292,10 @@ export async function pauseForHumanGate(page, {
       actionRequired: 'complete_in_browser_and_resume',
     });
     if (reply?.abort) {
+      if (gate.kind === 'captcha' && reply?.reason === 'captcha_skipped') {
+        // Per-job CAPTCHA skip: do not keep the whole site lane paused so other jobs continue.
+        rateGovernor?.resumePortal?.(site);
+      }
       throw Error(`${site} ${gate.kind} assistance aborted: ${reply?.reason || 'user_aborted'}`);
     }
     if (reloadUrl) {
