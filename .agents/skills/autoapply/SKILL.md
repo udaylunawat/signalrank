@@ -85,30 +85,39 @@ node .agents/skills/autoapply/bin/apply.mjs init \
   --pilot-dir private/my-pilot \
   --resume /abs/path/to/reviewed-resume.pdf
 
-# 2. Check environment, CDP Chrome (127.0.0.1:9222), ledger, drift & pending fixtures
+# 2. Check environment, Chrome CDP (127.0.0.1:9222), Simplify Copilot readiness, ledger & queue
 node .agents/skills/autoapply/bin/apply.mjs doctor --pilot-dir private/my-pilot
 
-# 3. Feed jobs from SignalRank, HiringCafe, or manually (completely decoupled)
+# 3. Feed ANY job URL (Indian portals, HiringCafe, OpeningsFirst, Tier-1 ATS, Tier-2 ATS, or company career portals)
 node .agents/skills/autoapply/bin/apply.mjs queue add \
   --pilot-dir private/my-pilot \
   --url "https://www.hirist.com/j/example-role-123456" \
   --title "Staff QA Engineer" \
   --score 92
 
-# 4. Dry-run preflight first (default — never submits)
-node .agents/skills/autoapply/bin/apply.mjs run \
+# 4. Effortless one-command preflight (auto-attaches Chrome CDP, Simplify-first ON, Naukri -> External Portal chaining ON)
+node .agents/skills/autoapply/bin/apply.mjs go \
   --pilot-dir private/my-pilot \
-  --attach-existing \
-  --limit 3
+  --limit 5
 
-# 5. Live run (ONLY with explicit user authorization and active batch)
-node .agents/skills/autoapply/bin/apply.mjs run \
+# 4b. Or target a single URL directly (auto-detects site & job type; --no-simplify to opt out of Simplify-first)
+node .agents/skills/autoapply/bin/apply.mjs go \
   --pilot-dir private/my-pilot \
-  --attach-existing \
+  --url "https://www.naukri.com/job-listings-example-123456789012"
+
+# 5. Live run (ONLY with explicit user authorization and active batch; Tier-2 ATS & company portals ALWAYS stay draft-only)
+node .agents/skills/autoapply/bin/apply.mjs go \
+  --pilot-dir private/my-pilot \
   --execute \
   --batch pilot-batch-001 \
   --limit 3
 ```
+
+## Simplify-First Hybrid Execution & Naukri External-Portal Chaining
+
+- **Simplify Copilot First (default ON):** On ATS (`greenhouse`, `lever`, `ashby`, `workday`), Tier-2 assisted ATS (`icims`, `taleo`, `successfactors`, `smartrecruiters`, `bamboohr`, `workable`), and generic company portals, AutoApply checks for the Simplify Copilot Chrome extension, triggers Simplify autofill first, snapshots filled fields (PII-free), and runs AutoApply's deterministic/cached engine strictly on residual unfilled fields. Pass `--no-simplify` to bypass Simplify and run 100% AutoApply.
+- **Seamless Naukri → External Company Portal Chaining:** When a Naukri (or Hirist/Cutshort/Instahyre) job redirects to an external company portal ("Apply on company site"), AutoApply automatically follows and classifies the destination (Tier-1 ATS vs Tier-2 assisted ATS vs generic company portal), runs Simplify-first + AutoApply residual fill, and records full `source_key` lineage in both `pilot-ledger.json` (`redirect_lineage`, `assisted_ats_queue`, `simplify_metrics`) and `jobs.jsonl` without dropping the job or double-applying. Pass `--native-only` to skip external redirects.
+- **Strict Tier-2 & Workday Safety:** Tier-2 ATS platforms and generic company portals are **strictly draft/assisted-only** (never autonomously submitted). Workday account creation remains strictly opt-in (`--allow-account-creation`).
 
 ---
 
@@ -125,15 +134,23 @@ When running applications, escalate strictly in order:
    - For unfamiliar question labels, maps schema metadata only (never candidate
      values) and caches by `factKeysHash`.
 3. **Tier 2 — Agentic Handover → Crystallize**
-   - When a run pauses for an unknown question, ask the user for the truthful
-     answer and immediately persist it so future runs stay Tier 0:
+   - When a run pauses for unknown questions, inspect pending questions and crystallize answers in one step (single or batch) so future runs stay Tier 0:
      ```bash
+     # Inspect unresolved unknown questions (outputs ready-to-fill JSON template)
+     node .agents/skills/autoapply/bin/apply.mjs learn pending --pilot-dir private/my-pilot
+
+     # Learn one answer
      node .agents/skills/autoapply/bin/apply.mjs learn answer \
        --pilot-dir private/my-pilot \
        --site naukri \
        --question "Are you currently serving notice period?" \
        --answer "No" \
        --control radio
+
+     # Or batch-learn multiple answers atomically in one step
+     node .agents/skills/autoapply/bin/apply.mjs learn batch \
+       --pilot-dir private/my-pilot \
+       --file answers.json
      ```
    - When a portal fails or hits selector drift (`tierIndex > 0`), capture a
      **PII-scrubbed loopback fixture**:

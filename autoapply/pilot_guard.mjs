@@ -14,14 +14,15 @@ import {
 
 const hosts = {
   cutshort: ['cutshort.io', 'www.cutshort.io'],
-  hirist: ['hirist.com', 'www.hirist.com'],
+  hirist: ['hirist.com', 'www.hirist.com', 'hirist.tech', 'www.hirist.tech'],
   instahyre: ['instahyre.com', 'www.instahyre.com'],
   naukri: ['naukri.com', 'www.naukri.com'],
   hiringcafe: ['hiring.cafe', 'www.hiring.cafe', 'hiringcafe.com', 'www.hiringcafe.com'],
+  openingsfirst: ['openingsfirst.com', 'www.openingsfirst.com'],
   greenhouse: ['boards.greenhouse.io', 'job-boards.greenhouse.io'],
   lever: ['jobs.lever.co'],
   ashby: ['jobs.ashbyhq.com'],
-  workday: ['myworkdayjobs.com', 'myworkdaysite.com'],
+  workday: ['myworkdayjobs.com', 'myworkdaysite.com', 'workday.com'],
 };
 const paths = {
   cutshort: /^\/job\/[A-Za-z0-9][A-Za-z0-9-]*-([A-Za-z0-9]+)\/?$/,
@@ -29,6 +30,7 @@ const paths = {
   instahyre: /^\/job-(\d+)(?:-[A-Za-z0-9-]+)?\/?$/,
   naukri: /^\/job-listings-[A-Za-z0-9][A-Za-z0-9-]*-(\d{12})\/?$/,
   hiringcafe: /^\/(?:job|viewjob)\/([A-Za-z0-9_-]+)\/?$/,
+  openingsfirst: /^\/(?:jobs?|role|opening)\/([A-Za-z0-9_-]+)\/?$/i,
   greenhouse: /^\/([A-Za-z0-9_-]+)\/jobs\/(\d+)\/?$/,
   lever: /^\/([A-Za-z0-9_.-]+)\/([0-9a-f-]{8,})(?:\/apply)?\/?$/i,
   ashby: /^\/([A-Za-z0-9_.-]+)\/([0-9a-f-]{8,})(?:\/application)?\/?$/i,
@@ -40,9 +42,31 @@ const CANONICAL_ORIGINS = {
   instahyre: 'https://www.instahyre.com',
   naukri: 'https://www.naukri.com',
   hiringcafe: 'https://hiring.cafe',
+  openingsfirst: 'https://openingsfirst.com',
   lever: 'https://jobs.lever.co',
   ashby: 'https://jobs.ashbyhq.com',
 };
+export const TIER1_ATS_SITES = new Set(['greenhouse', 'lever', 'ashby', 'workday']);
+export const TIER2_ATS_SITES = new Set([
+  'icims', 'taleo', 'successfactors', 'smartrecruiters', 'bamboohr', 'workable',
+]);
+export const INDIAN_PORTAL_SITES = new Set(['naukri', 'cutshort', 'hirist', 'instahyre']);
+export const AGGREGATOR_SITES = new Set(['hiringcafe', 'openingsfirst']);
+export const ALL_SUPPORTED_SITES = [
+  'naukri', 'cutshort', 'hirist', 'instahyre',
+  'hiringcafe', 'openingsfirst',
+  'greenhouse', 'lever', 'ashby', 'workday',
+  'icims', 'taleo', 'successfactors', 'smartrecruiters', 'bamboohr', 'workable',
+  'company_portal',
+];
+const TIER2_HOST_RULES = [
+  { site: 'icims', re: /(?:^|\.)icims\.com$/i },
+  { site: 'taleo', re: /(?:^|\.)taleo\.net$/i },
+  { site: 'successfactors', re: /(?:^|\.)successfactors\.(?:com|eu)$/i },
+  { site: 'smartrecruiters', re: /(?:^|\.)smartrecruiters\.com$/i },
+  { site: 'bamboohr', re: /(?:^|\.)bamboohr\.com$/i },
+  { site: 'workable', re: /(?:^|\.)workable\.com$/i },
+];
 const statuses = new Set(['submit_intent', 'submitted', 'unconfirmed']);
 const reconciliationStatuses = new Set(['not_applied_observed', 'submitted_observed', 'closed_observed']);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -51,11 +75,27 @@ export const MAX_BATCH_SITE_LIMIT = 25;
 const LOCK_RETRY_DELAYS_MS = [15, 18, 20, 20, 22, 25];
 const LOCK_WAIT_SAB = new Int32Array(new SharedArrayBuffer(4));
 
+function isAllowedCanonicalHost(site, hostname) {
+  const lower = String(hostname ?? '').toLowerCase();
+  if (site === 'workday') {
+    return /^[a-z0-9-]+\.(?:wd\d+\.)?(?:myworkdayjobs|myworkdaysite|workday)\.com$/i.test(lower);
+  }
+  if (site === 'greenhouse') {
+    return hosts.greenhouse.includes(lower) || /^[a-z0-9-]+\.greenhouse\.io$/i.test(lower);
+  }
+  if (site === 'lever') {
+    return hosts.lever.includes(lower) || /^[a-z0-9-]+\.lever\.co$/i.test(lower);
+  }
+  if (site === 'ashby') {
+    return hosts.ashby.includes(lower) || /^[a-z0-9-]+\.ashbyhq\.com$/i.test(lower);
+  }
+  return Boolean(hosts[site]?.includes(lower));
+}
+
 export function canonicalJob(site, rawUrl) {
   const url = new URL(rawUrl);
-  const hostOk = site === 'workday'
-    ? /^[a-z0-9-]+\.(?:wd\d+\.)?(?:myworkdayjobs|myworkdaysite)\.com$/i.test(url.hostname)
-    : hosts[site]?.includes(url.hostname);
+  const hostLower = url.hostname.toLowerCase();
+  const hostOk = isAllowedCanonicalHost(site, hostLower);
   if (!Object.hasOwn(hosts, site) || url.protocol !== 'https:' ||
       !hostOk || url.username || url.password ||
       url.port) throw Error('Unsupported job destination');
@@ -63,7 +103,7 @@ export function canonicalJob(site, rawUrl) {
   if (!match) throw Error('Unsupported job posting path');
   let posting_id;
   if (site === 'workday') {
-    const tenant = url.hostname.split('.')[0].toLowerCase();
+    const tenant = hostLower.split('.')[0];
     const lastSeg = url.pathname.replace(/\/apply\/?$/i, '').replace(/\/$/, '').split('/').pop();
     posting_id = `${tenant}:${lastSeg}`;
   } else if (site === 'greenhouse') {
@@ -73,13 +113,156 @@ export function canonicalJob(site, rawUrl) {
   } else {
     posting_id = match[2] ? `${match[1]}:${match[2]}` : match[1];
   }
-  const origin = (site === 'greenhouse' || site === 'workday') ? `https://${url.hostname}` : CANONICAL_ORIGINS[site];
+  let origin;
+  if (site === 'greenhouse' || site === 'workday') {
+    origin = `https://${hostLower}`;
+  } else if (site === 'hirist' && hostLower.endsWith('hirist.tech')) {
+    origin = 'https://www.hirist.tech';
+  } else if ((site === 'lever' || site === 'ashby') && !hosts[site].includes(hostLower)) {
+    origin = `https://${hostLower}`;
+  } else {
+    origin = CANONICAL_ORIGINS[site];
+  }
   const cleanPath = site === 'greenhouse'
     ? `/${match[1].toLowerCase()}/jobs/${match[2]}`
     : url.pathname.replace(/\/$/, '');
   return {
     site, posting_id, key: `${site}:${posting_id}`,
     url: `${origin}${cleanPath}`,
+  };
+}
+
+/**
+ * Deterministic key & sanitized URL for Tier-2 assisted ATS or generic company portals.
+ * Never accepted by claimPilotAttempt (which enforces strict live-submit allowlists).
+ */
+export function canonicalExternalKey(site, rawUrl, { allowLoopback = false } = {}) {
+  const parsed = new URL(String(rawUrl ?? '').trim());
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host);
+  if (!['https:', 'http:'].includes(parsed.protocol)) {
+    throw Error(`Unsupported URL protocol: ${parsed.protocol}`);
+  }
+  if (parsed.protocol === 'http:' && !(allowLoopback && isLoopback)) {
+    throw Error('Non-loopback external job URL must use https:');
+  }
+  if (parsed.username || parsed.password) {
+    throw Error('Credential-bearing URLs are not allowed');
+  }
+  const normalizedSite = String(site || 'company_portal').trim().toLowerCase();
+  const cleanPath = (parsed.pathname || '/').replace(/\/+$/, '') || '/';
+  const cleanUrl = `${parsed.origin}${cleanPath}`;
+  const idHash = digest(Buffer.from(`${host}${cleanPath}`)).slice(0, 12);
+  return {
+    site: normalizedSite,
+    posting_id: `${host}:${idHash}`,
+    key: `${normalizedSite}:${host}:${idHash}`,
+    url: cleanUrl,
+  };
+}
+
+/**
+ * Auto-detect site, category, tier, and canonical identity for ANY supported job URL.
+ */
+export function classifySiteAndUrl(rawUrl, { allowLoopback = false } = {}) {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed) throw Error('Job URL is required');
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw Error(`Invalid job URL: ${trimmed}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw Error('Credential-bearing URLs are not allowed');
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host);
+  if (!['https:', 'http:'].includes(parsed.protocol)) {
+    throw Error(`Unsupported URL protocol: ${parsed.protocol}`);
+  }
+  if (parsed.protocol === 'http:' && !(allowLoopback && isLoopback)) {
+    throw Error(`Unsupported URL protocol for non-loopback host: ${parsed.protocol}`);
+  }
+
+  const cleanUrl = `${parsed.origin}${(parsed.pathname || '/').replace(/\/+$/, '') || '/'}`;
+  const tryCanonical = (site, category, tier, autoSubmitAllowed) => {
+    try {
+      const c = canonicalJob(site, parsed.toString());
+      return {
+        site,
+        category,
+        tier,
+        autoSubmitAllowed,
+        canonicalKey: c.key,
+        canonicalUrl: c.url,
+        postingId: c.posting_id,
+        host,
+        url: c.url,
+        portalType: category,
+        reason: null,
+      };
+    } catch {
+      const ext = canonicalExternalKey(site, parsed.toString(), { allowLoopback });
+      return {
+        site,
+        category,
+        tier: tier === 1 && TIER1_ATS_SITES.has(site) ? 2 : tier,
+        autoSubmitAllowed: false,
+        canonicalKey: ext.key,
+        canonicalUrl: ext.url,
+        postingId: ext.posting_id,
+        host,
+        url: cleanUrl,
+        portalType: category,
+        reason: 'non_canonical_posting_path',
+      };
+    }
+  };
+
+  if (/(?:^|\.)naukri\.com$/i.test(host)) return tryCanonical('naukri', 'indian_portal', 1, true);
+  if (/(?:^|\.)cutshort\.io$/i.test(host)) return tryCanonical('cutshort', 'indian_portal', 1, true);
+  if (/(?:^|\.)hirist\.(?:com|tech)$/i.test(host)) return tryCanonical('hirist', 'indian_portal', 1, true);
+  if (/(?:^|\.)instahyre\.com$/i.test(host)) return tryCanonical('instahyre', 'indian_portal', 1, true);
+  if (/(?:^|\.)(?:hiring\.cafe|hiringcafe\.com)$/i.test(host)) return tryCanonical('hiringcafe', 'aggregator', 1, false);
+  if (/(?:^|\.)openingsfirst\.com$/i.test(host)) return tryCanonical('openingsfirst', 'aggregator', 1, false);
+  if (/(?:^|\.)greenhouse\.io$/i.test(host)) return tryCanonical('greenhouse', 'tier1_ats', 1, true);
+  if (/(?:^|\.)lever\.co$/i.test(host)) return tryCanonical('lever', 'tier1_ats', 1, true);
+  if (/(?:^|\.)ashbyhq\.com$/i.test(host)) return tryCanonical('ashby', 'tier1_ats', 1, true);
+  if (/(?:^|\.)(?:myworkdayjobs|myworkdaysite|workday)\.com$/i.test(host)) return tryCanonical('workday', 'tier1_ats', 1, true);
+
+  for (const rule of TIER2_HOST_RULES) {
+    if (rule.re.test(host)) {
+      const ext = canonicalExternalKey(rule.site, parsed.toString(), { allowLoopback });
+      return {
+        site: rule.site,
+        category: 'tier2_ats',
+        tier: 2,
+        autoSubmitAllowed: false,
+        canonicalKey: ext.key,
+        canonicalUrl: ext.url,
+        postingId: ext.posting_id,
+        host,
+        url: ext.url,
+        portalType: 'tier2_ats',
+        reason: 'tier2_assisted_draft_only',
+      };
+    }
+  }
+
+  const ext = canonicalExternalKey('company_portal', parsed.toString(), { allowLoopback });
+  return {
+    site: 'company_portal',
+    category: 'company_portal',
+    tier: 2,
+    autoSubmitAllowed: false,
+    canonicalKey: ext.key,
+    canonicalUrl: ext.url,
+    postingId: ext.posting_id,
+    host,
+    url: ext.url,
+    portalType: 'company_portal',
+    reason: 'generic_company_portal_draft_only',
   };
 }
 
@@ -473,9 +656,12 @@ const FACT_TO_CUTSHORT_MAP = [
   ['college', 'college'],
   ['linkedin_url', 'linkedin_url'],
 ];
-const ALLOWED_QA_SITES = new Set([
+export const ALLOWED_QA_SITES = new Set([
   'all', 'naukri', 'hirist', 'cutshort', 'instahyre',
-  'hiringcafe', 'greenhouse', 'lever', 'ashby', 'workday',
+  'hiringcafe', 'openingsfirst',
+  'greenhouse', 'lever', 'ashby', 'workday',
+  'icims', 'taleo', 'successfactors', 'smartrecruiters', 'bamboohr', 'workable',
+  'company_portal', 'custom',
 ]);
 const ALLOWED_QA_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'chip']);
 const ALLOWED_OPENROUTER_PURPOSES = new Set(['facts', 'requirements']);
@@ -875,6 +1061,11 @@ export function upsertSavedFormAnswer(ledgerPath, {
         updated_at: now,
         last_used_at: existing.last_used_at ?? null,
       });
+      if (Array.isArray(ledger.pending_unknown_questions) && normalized_question) {
+        ledger.pending_unknown_questions = ledger.pending_unknown_questions.filter(
+          q => !q || q.normalized_question !== normalized_question,
+        );
+      }
       return { ...existing, values: [...existing.values] };
     }
 
@@ -893,6 +1084,11 @@ export function upsertSavedFormAnswer(ledgerPath, {
       last_used_at: null,
     };
     list.push(entry);
+    if (Array.isArray(ledger.pending_unknown_questions) && normalized_question) {
+      ledger.pending_unknown_questions = ledger.pending_unknown_questions.filter(
+        q => !q || q.normalized_question !== normalized_question,
+      );
+    }
     return { ...entry, values: [...entry.values] };
   });
 }
@@ -1459,13 +1655,27 @@ export function upsertAssistedAtsQueueItems(ledgerPath, items = [], { now = new 
         existing.location = raw.location || existing.location;
         existing.salary_lpa = raw.salary_lpa ?? existing.salary_lpa ?? null;
         existing.max_salary_lpa = raw.max_salary_lpa ?? existing.max_salary_lpa ?? null;
+        if (raw.source_key) existing.source_key = String(raw.source_key);
+        if (raw.source_site) existing.source_site = String(raw.source_site);
+        if (raw.source_url) existing.source_url = String(raw.source_url);
+        if (raw.portal_type) existing.portal_type = String(raw.portal_type);
+        if (raw.simplify_summary && typeof raw.simplify_summary === 'object') {
+          existing.simplify_summary = { ...raw.simplify_summary };
+        }
         existing.updated_at = now;
         addedOrUpdated.push(existing);
       } else {
         const entry = {
           key,
-          source: raw.source || 'hiringcafe',
+          source: raw.source || raw.source_site || 'hiringcafe',
           source_job_id: raw.source_job_id ?? null,
+          ...(raw.source_site ? { source_site: String(raw.source_site) } : {}),
+          ...(raw.source_key ? { source_key: String(raw.source_key) } : {}),
+          ...(raw.source_url ? { source_url: String(raw.source_url) } : {}),
+          ...(raw.portal_type ? { portal_type: String(raw.portal_type) } : {}),
+          ...(raw.simplify_summary && typeof raw.simplify_summary === 'object'
+            ? { simplify_summary: { ...raw.simplify_summary } }
+            : {}),
           ats: raw.ats || 'custom',
           title: raw.title || '',
           company: raw.company || '',
@@ -1497,5 +1707,323 @@ export function updateAssistedAtsQueueStatus(ledgerPath, key, status, { now = ne
     item.status = status;
     item.updated_at = now;
     return item;
+  });
+}
+
+const MAX_REDIRECT_LINEAGE_ENTRIES = 200;
+const MAX_PENDING_UNKNOWN_QUESTIONS = 100;
+
+function sanitizeUrlOriginPath(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const u = new URL(rawUrl.trim());
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeSimplifyTelemetry(simplify, autoapply) {
+  const s = simplify && typeof simplify === 'object' ? simplify : null;
+  const a = autoapply && typeof autoapply === 'object' ? autoapply : null;
+  if (!s && !a) return null;
+  const simplifyFilled = Number.isFinite(Number(s?.filledCount)) ? Number(s.filledCount) : 0;
+  const autoapplyFilled = Number.isFinite(Number(a?.filledCount)) ? Number(a.filledCount) : 0;
+  const residualCount = Number.isFinite(Number(a?.residualCount ?? s?.remainingCount))
+    ? Number(a?.residualCount ?? s?.remainingCount)
+    : 0;
+  return {
+    enabled: s?.enabled !== false,
+    detected: Boolean(s?.detected),
+    triggered: Boolean(s?.triggered),
+    status: String(s?.status || (s?.detected ? 'detected' : 'absent')),
+    simplify_filled: simplifyFilled,
+    autoapply_filled: autoapplyFilled,
+    residual_count: residualCount,
+    elapsed_ms: Number.isFinite(Number(s?.elapsedMs)) ? Math.round(Number(s.elapsedMs)) : null,
+  };
+}
+
+function accumulateSimplifyMetricsInLedger(ledger, site, telemetry, now) {
+  if (!telemetry) return;
+  if (!ledger.simplify_metrics || typeof ledger.simplify_metrics !== 'object' || Array.isArray(ledger.simplify_metrics)) {
+    ledger.simplify_metrics = {
+      runs: 0,
+      simplify_detected_runs: 0,
+      simplify_triggered_runs: 0,
+      simplify_filled_fields: 0,
+      autoapply_filled_fields: 0,
+      residual_fields: 0,
+      by_site: {},
+      updated_at: now,
+    };
+  }
+  const m = ledger.simplify_metrics;
+  m.runs = (Number(m.runs) || 0) + 1;
+  if (telemetry.detected) m.simplify_detected_runs = (Number(m.simplify_detected_runs) || 0) + 1;
+  if (telemetry.triggered) m.simplify_triggered_runs = (Number(m.simplify_triggered_runs) || 0) + 1;
+  m.simplify_filled_fields = (Number(m.simplify_filled_fields) || 0) + (telemetry.simplify_filled || 0);
+  m.autoapply_filled_fields = (Number(m.autoapply_filled_fields) || 0) + (telemetry.autoapply_filled || 0);
+  m.residual_fields = (Number(m.residual_fields) || 0) + (telemetry.residual_count || 0);
+  m.updated_at = now;
+
+  const siteKey = String(site || 'company_portal').trim().toLowerCase();
+  if (!m.by_site || typeof m.by_site !== 'object') m.by_site = {};
+  const bs = m.by_site[siteKey] || {
+    runs: 0,
+    simplify_detected_runs: 0,
+    simplify_filled_fields: 0,
+    autoapply_filled_fields: 0,
+  };
+  bs.runs += 1;
+  if (telemetry.detected) bs.simplify_detected_runs += 1;
+  bs.simplify_filled_fields += telemetry.simplify_filled || 0;
+  bs.autoapply_filled_fields += telemetry.autoapply_filled || 0;
+  m.by_site[siteKey] = bs;
+}
+
+/**
+ * Atomically record PII-free Simplify-first vs AutoApply fill metrics in the ledger.
+ */
+export function recordSimplifyMetrics(ledgerPath, {
+  site = 'company_portal',
+  simplify = null,
+  autoapply = null,
+  now = new Date().toISOString(),
+} = {}) {
+  const telemetry = sanitizeSimplifyTelemetry(simplify, autoapply);
+  if (!telemetry) return null;
+  return mutate(ledgerPath, ledger => {
+    accumulateSimplifyMetricsInLedger(ledger, site, telemetry, now);
+    return structuredClone(ledger.simplify_metrics);
+  });
+}
+
+/**
+ * Atomically record a portal -> external company portal redirect hop with full PII-free lineage.
+ */
+export function recordRedirectLineage(ledgerPath, {
+  sourceSite,
+  sourceKey,
+  sourceUrl,
+  targetSite,
+  targetKey = null,
+  targetUrl,
+  portalType = 'company_portal',
+  expectedTitle = '',
+  company = '',
+  status = 'routed',
+  attemptId = null,
+  simplify = null,
+  autoapply = null,
+  now = new Date().toISOString(),
+} = {}) {
+  if (!sourceSite || !targetUrl) throw Error('sourceSite and targetUrl are required for redirect lineage');
+  const telemetry = sanitizeSimplifyTelemetry(simplify, autoapply);
+  const safeSourceUrl = sanitizeUrlOriginPath(sourceUrl);
+  const safeTargetUrl = sanitizeUrlOriginPath(targetUrl);
+
+  return mutate(ledgerPath, ledger => {
+    if (!Array.isArray(ledger.redirect_lineage)) ledger.redirect_lineage = [];
+    const list = ledger.redirect_lineage;
+    const entry = {
+      id: randomUUID(),
+      source_site: String(sourceSite).trim().toLowerCase(),
+      source_key: sourceKey ? String(sourceKey).trim() : null,
+      source_url: safeSourceUrl,
+      target_site: String(targetSite || 'company_portal').trim().toLowerCase(),
+      target_key: targetKey ? String(targetKey).trim() : null,
+      target_url: safeTargetUrl,
+      portal_type: String(portalType || 'company_portal'),
+      title: String(expectedTitle || '').trim().slice(0, 160),
+      company: String(company || '').trim().slice(0, 120),
+      status: String(status || 'routed'),
+      attempt_id: attemptId ?? null,
+      ...(telemetry ? { simplify_summary: telemetry } : {}),
+      recorded_at: now,
+    };
+
+    const existingIdx = list.findIndex(item =>
+      item &&
+      item.source_key &&
+      entry.source_key &&
+      item.source_key === entry.source_key &&
+      item.target_url === entry.target_url,
+    );
+    if (existingIdx !== -1) {
+      const merged = {
+        ...list[existingIdx],
+        ...entry,
+        id: list[existingIdx].id,
+        created_at: list[existingIdx].created_at ?? list[existingIdx].recorded_at ?? now,
+        updated_at: now,
+      };
+      list.splice(existingIdx, 1);
+      list.push(merged);
+      if (telemetry) accumulateSimplifyMetricsInLedger(ledger, entry.target_site, telemetry, now);
+      return structuredClone(merged);
+    }
+
+    entry.created_at = now;
+    entry.updated_at = now;
+    list.push(entry);
+    if (list.length > MAX_REDIRECT_LINEAGE_ENTRIES) {
+      ledger.redirect_lineage = list.slice(-MAX_REDIRECT_LINEAGE_ENTRIES);
+    }
+    if (telemetry) accumulateSimplifyMetricsInLedger(ledger, entry.target_site, telemetry, now);
+    return structuredClone(entry);
+  });
+}
+
+/**
+ * Record unknown form questions encountered during a run so the user can answer & crystallize them in 1 step.
+ */
+export function recordPendingUnknownQuestions(ledgerPath, questions = [], {
+  site = 'all',
+  jobKey = null,
+  jobTitle = '',
+  now = new Date().toISOString(),
+} = {}) {
+  if (!Array.isArray(questions) || questions.length === 0) return [];
+  const normalizedSite = ALLOWED_QA_SITES.has(String(site || 'all').toLowerCase())
+    ? String(site || 'all').toLowerCase()
+    : 'all';
+
+  return mutate(ledgerPath, ledger => {
+    if (!Array.isArray(ledger.pending_unknown_questions)) ledger.pending_unknown_questions = [];
+    const list = ledger.pending_unknown_questions;
+    const saved = [];
+    for (const raw of questions) {
+      const qText = typeof raw === 'string' ? raw.trim() : String(raw?.question ?? raw?.questionText ?? raw?.label ?? '').trim();
+      if (!qText) continue;
+      const normKey = normalizeQuestionKey(qText);
+      const qSite = ALLOWED_QA_SITES.has(String(raw?.site || normalizedSite).toLowerCase())
+        ? String(raw?.site || normalizedSite).toLowerCase()
+        : normalizedSite;
+      const controlType = ALLOWED_QA_CONTROL_TYPES.has(String(raw?.controlType || raw?.control_type || 'text').toLowerCase())
+        ? String(raw?.controlType || raw?.control_type || 'text').toLowerCase()
+        : 'text';
+      const options = Array.isArray(raw?.options)
+        ? raw.options.map(o => String(o ?? '').trim()).filter(Boolean).slice(0, 20)
+        : [];
+      const existing = list.find(item => item && item.normalized_question === normKey && item.site === qSite);
+      if (existing) {
+        existing.seen_count = (Number(existing.seen_count) || 1) + 1;
+        existing.last_seen_at = now;
+        if (options.length > 0 && (!existing.options || existing.options.length === 0)) {
+          existing.options = options;
+        }
+        if (jobKey) existing.job_key = jobKey;
+        if (jobTitle) existing.job_title = String(jobTitle).slice(0, 140);
+        saved.push({ ...existing });
+      } else {
+        const entry = {
+          id: randomUUID(),
+          question: qText.slice(0, 240),
+          normalized_question: normKey,
+          site: qSite,
+          control_type: controlType,
+          options,
+          job_key: jobKey ?? null,
+          job_title: String(jobTitle || '').slice(0, 140),
+          seen_count: 1,
+          first_seen_at: now,
+          last_seen_at: now,
+        };
+        list.push(entry);
+        saved.push({ ...entry });
+      }
+    }
+    if (list.length > MAX_PENDING_UNKNOWN_QUESTIONS) {
+      ledger.pending_unknown_questions = list.slice(-MAX_PENDING_UNKNOWN_QUESTIONS);
+    }
+    return saved;
+  });
+}
+
+/**
+ * Atomically upsert multiple saved form answers in one lock acquisition and clear matching pending unknown questions.
+ */
+export function upsertSavedFormAnswersBatch(ledgerPath, entries = [], { now = new Date().toISOString() } = {}) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw Error('At least one Q&A entry is required');
+  }
+  const normalizedBatch = entries.map((raw) => {
+    const trimmedQuestion = typeof raw?.question === 'string' ? raw.question.trim() : '';
+    if (!trimmedQuestion) throw Error('Question is required for every batch Q&A entry');
+    const normalizedValues = normalizeSavedAnswerValues(raw?.answer, raw?.values);
+    if (normalizedValues.length === 0) throw Error(`Answer or values required for "${trimmedQuestion}"`);
+    const site = String(raw?.site ?? 'all').trim().toLowerCase();
+    if (!ALLOWED_QA_SITES.has(site)) throw Error(`Unsupported site: ${site}`);
+    const rawControl = String(raw?.controlType ?? raw?.control_type ?? 'any').trim().toLowerCase();
+    const controlType = rawControl === 'textarea' ? 'text' : (ALLOWED_QA_CONTROL_TYPES.has(rawControl) ? rawControl : 'any');
+    const source = typeof raw?.source === 'string' && raw.source.trim() ? raw.source.trim() : 'batch_learn';
+    return {
+      trimmedQuestion,
+      normalized_question: normalizeQuestionKey(trimmedQuestion),
+      normalizedValues,
+      site,
+      controlType,
+      source,
+    };
+  });
+
+  return mutate(ledgerPath, ledger => {
+    if (!Array.isArray(ledger.saved_form_answers)) ledger.saved_form_answers = [];
+    const list = ledger.saved_form_answers;
+    const upserted = [];
+    const resolvedNorms = new Set();
+
+    for (const item of normalizedBatch) {
+      resolvedNorms.add(item.normalized_question);
+      const existing = list.find(e =>
+        e &&
+        e.site === item.site &&
+        (item.normalized_question
+          ? e.normalized_question === item.normalized_question
+          : String(e.question ?? '').trim().toLowerCase() === item.trimmedQuestion.toLowerCase()),
+      );
+      if (existing) {
+        Object.assign(existing, {
+          question: item.trimmedQuestion,
+          normalized_question: item.normalized_question,
+          answer: item.normalizedValues.join(', '),
+          values: item.normalizedValues,
+          site: item.site,
+          control_type: item.controlType,
+          source: item.source,
+          updated_at: now,
+        });
+        upserted.push({ ...existing, values: [...existing.values] });
+      } else {
+        const created = {
+          id: randomUUID(),
+          question: item.trimmedQuestion,
+          normalized_question: item.normalized_question,
+          answer: item.normalizedValues.join(', '),
+          values: item.normalizedValues,
+          site: item.site,
+          control_type: item.controlType,
+          source: item.source,
+          use_count: 0,
+          created_at: now,
+          updated_at: now,
+          last_used_at: null,
+        };
+        list.push(created);
+        upserted.push({ ...created, values: [...created.values] });
+      }
+    }
+
+    let clearedPending = 0;
+    if (Array.isArray(ledger.pending_unknown_questions)) {
+      const before = ledger.pending_unknown_questions.length;
+      ledger.pending_unknown_questions = ledger.pending_unknown_questions.filter(
+        q => !q || !resolvedNorms.has(q.normalized_question),
+      );
+      clearedPending = before - ledger.pending_unknown_questions.length;
+    }
+
+    return { saved: upserted, count: upserted.length, cleared_pending: clearedPending };
   });
 }

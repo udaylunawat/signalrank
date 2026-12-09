@@ -593,10 +593,68 @@
       padding: 20px;
     }
 
+    .simplify-bar-track {
+      width: 100%;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      overflow: hidden;
+      display: flex;
+    }
+    .simplify-bar-seg-s {
+      background: linear-gradient(90deg, #4f46e5, #6366f1);
+      height: 100%;
+      transition: width 0.25s ease;
+    }
+    .simplify-bar-seg-a {
+      background: linear-gradient(90deg, #059669, #10b981);
+      height: 100%;
+      transition: width 0.25s ease;
+    }
+    .coverage-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .coverage-group {
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+    }
+    .coverage-group-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--text-subtle);
+      margin-bottom: 8px;
+    }
+    .coverage-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .quick-add-row {
+      display: grid;
+      grid-template-columns: 2fr 1.2fr auto;
+      gap: 10px;
+      align-items: end;
+    }
+    .unknown-q-item {
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--warning);
+      border-radius: var(--radius-sm);
+      padding: 12px;
+      margin-bottom: 10px;
+      background: var(--surface);
+    }
+
     @media (max-width: 980px) {
       .app-shell { grid-template-columns: 1fr; }
       .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
-      .kpi-grid, .portal-grid, .two-col, .form-grid, .form-grid-3 { grid-template-columns: 1fr; }
+      .kpi-grid, .portal-grid, .coverage-grid, .quick-add-row, .two-col, .form-grid, .form-grid-3 { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -681,11 +739,123 @@
             <button class="btn btn-sm" id="btnDryRun" type="button">Dry-Run Preflight</button>
             <button class="btn btn-primary btn-sm" id="btnRunBatch" type="button">Run Authorized Batch</button>
             <button class="btn btn-sm" id="btnDiscoverHiringCafe" type="button">Discover HiringCafe</button>
+            <button class="btn btn-sm" id="btnDiscoverNaukriExt" type="button">Discover Naukri + External</button>
+            <button class="btn btn-sm" id="btnReconcileAll" type="button">Reconcile All</button>
             <button class="btn btn-danger btn-sm" id="btnPauseAll" type="button">Pause All Portals</button>
           </div>
         </div>
 
+        <div class="card" id="simplifyControlCard" style="margin-bottom:18px;">
+          <div class="card-title" style="flex-wrap:wrap; gap:8px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span>Simplify Copilot First → AutoApply Residual</span>
+              <span class="pill pill-primary" id="simplifyStatusPill">Simplify-First: Ready</span>
+              <span class="pill pill-muted" id="externalHopsPill">0 external hops</span>
+            </div>
+            <button class="btn btn-sm" id="btnCheckSimplify" type="button">Check Simplify Status</button>
+          </div>
+          <div class="simplify-bar-track" id="simplifyFillBar" aria-label="Simplify vs AutoApply fill ratio">
+            <div class="simplify-bar-seg-s" id="simplifyBarS" style="width:0%;"></div>
+            <div class="simplify-bar-seg-a" id="simplifyBarA" style="width:0%;"></div>
+          </div>
+          <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-top:8px; font-size:12px; color:var(--text-muted);">
+            <span id="simplifyFillSummary">Simplify filled: 0 · AutoApply filled: 0 · Runs: 0</span>
+            <span id="simplifyModeHint">Tier-2 ATS &amp; Company Portals stay strictly draft-only; Workday account creation opt-in only.</span>
+          </div>
+        </div>
+
+        <div class="card" id="quickAddCard" style="margin-bottom:18px;">
+          <div class="card-title" style="flex-wrap:wrap; gap:8px;">
+            <span>Quick Queue Any Job URL (All Sites &amp; Job Types)</span>
+            <span class="pill pill-muted" id="detectedSiteBadge">Auto-detect site &amp; tier</span>
+          </div>
+          <form id="quickAddUrlForm" class="quick-add-row">
+            <div class="field">
+              <label for="quickJobUrlInput">Job URL (Naukri, Hirist, Cutshort, Instahyre, Greenhouse, Lever, Ashby, Workday, Tier-2 ATS, or Company Portal)</label>
+              <input type="text" id="quickJobUrlInput" placeholder="https://www.naukri.com/job-listings-... or https://boards.greenhouse.io/..." required />
+            </div>
+            <div class="field">
+              <label for="quickJobTitleInput">Role Title (optional in dry-run)</label>
+              <input type="text" id="quickJobTitleInput" placeholder="e.g. Staff QA Engineer" />
+            </div>
+            <div style="display:flex; gap:8px;">
+              <button class="btn btn-primary btn-sm" id="btnQuickQueue" type="submit">Add to Queue</button>
+              <button class="btn btn-sm" id="btnQuickQueuePreflight" type="button">Queue &amp; Preflight</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card" id="unknownQuestionsCard" style="display:none; margin-bottom:18px; border-left:4px solid var(--warning);">
+          <div class="card-title" style="flex-wrap:wrap; gap:8px;">
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span>Unknown Questions — Answer &amp; Crystallize in 1 Step</span>
+              <span class="pill pill-warning" id="unknownQuestionsCountPill">0 pending</span>
+            </div>
+            <button class="btn btn-primary btn-sm" id="btnSaveAllUnknownQuestions" type="button">Save All Answers</button>
+          </div>
+          <div id="unknownQuestionsList"></div>
+        </div>
+
         <div class="portal-grid" id="portalGrid"></div>
+
+        <div class="card" id="siteCoverageCard" style="margin-bottom:20px;">
+          <div class="card-title">
+            <span>All Supported Sites &amp; Job Types</span>
+            <span class="pill pill-muted" id="siteCoverageCountPill">17 sites supported</span>
+          </div>
+          <div class="coverage-grid" id="siteCoverageGrid"></div>
+        </div>
+
+        <div class="card" id="jobQueueCard" style="display:none; margin-bottom:20px;">
+          <div class="card-title" style="flex-wrap:wrap; gap:8px;">
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span>Decoupled Job Queue (jobs.jsonl)</span>
+              <span class="pill pill-primary" id="jobQueueCountPill">0 queued</span>
+            </div>
+            <select id="jobQueueStatusFilter" aria-label="Job queue status filter" style="width:auto; padding:4px 8px; font-size:12px;">
+              <option value="all">All</option>
+              <option value="queued">Queued</option>
+              <option value="preflight_ready">Preflight Ready</option>
+              <option value="assisted_queue">Assisted Draft</option>
+              <option value="submitted">Submitted</option>
+              <option value="failed">Failed</option>
+            </select>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Role &amp; Key</th>
+                  <th>Site / Route</th>
+                  <th>Simplify / AA</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="jobQueueTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="redirectLineageCard" style="display:none; margin-bottom:20px;">
+          <div class="card-title">
+            <span>Naukri &amp; Portal → External Company Portal Hops</span>
+            <span class="pill pill-primary" id="redirectLineageCountPill">0 hops</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Source → Destination</th>
+                  <th>Role &amp; Company</th>
+                  <th>Simplify vs AutoApply</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="redirectLineageTableBody"></tbody>
+            </table>
+          </div>
+        </div>
 
         <div class="card drift-card" id="selectorDriftCard" style="display:none;">
           <div class="card-title">
@@ -1104,9 +1274,18 @@
                 <option value="hirist">hirist</option>
                 <option value="instahyre">instahyre</option>
                 <option value="hiringcafe">hiringcafe</option>
+                <option value="openingsfirst">openingsfirst</option>
                 <option value="greenhouse">greenhouse</option>
                 <option value="lever">lever</option>
                 <option value="ashby">ashby</option>
+                <option value="workday">workday</option>
+                <option value="icims">icims</option>
+                <option value="taleo">taleo</option>
+                <option value="successfactors">successfactors</option>
+                <option value="smartrecruiters">smartrecruiters</option>
+                <option value="bamboohr">bamboohr</option>
+                <option value="workable">workable</option>
+                <option value="company_portal">company_portal</option>
               </select>
             </div>
             <div class="field full" style="display:flex; flex-direction:row; justify-content:flex-end;">
@@ -1125,9 +1304,18 @@
               <option value="hirist">hirist</option>
               <option value="instahyre">instahyre</option>
               <option value="hiringcafe">hiringcafe</option>
+              <option value="openingsfirst">openingsfirst</option>
               <option value="greenhouse">greenhouse</option>
               <option value="lever">lever</option>
               <option value="ashby">ashby</option>
+              <option value="workday">workday</option>
+              <option value="icims">icims</option>
+              <option value="taleo">taleo</option>
+              <option value="successfactors">successfactors</option>
+              <option value="smartrecruiters">smartrecruiters</option>
+              <option value="bamboohr">bamboohr</option>
+              <option value="workable">workable</option>
+              <option value="company_portal">company_portal</option>
             </select>
           </div>
           <div class="table-wrap">
@@ -1395,6 +1583,287 @@
         // Quick Controls pending count
         const pendingControls = Array.isArray(d.pending_controls) ? d.pending_controls : [];
         el('pendingControlsPill').textContent = `${pendingControls.length} queued`;
+
+        // Simplify Copilot First -> AutoApply Residual telemetry
+        const sm = d.simplify_metrics || {};
+        const ss = d.simplify_status || {};
+        const lineage = Array.isArray(d.redirect_lineage) ? d.redirect_lineage : [];
+        const sFilled = Number(sm.simplify_filled_fields) || 0;
+        const aFilled = Number(sm.autoapply_filled_fields) || 0;
+        const totalFilled = sFilled + aFilled;
+        const sPct = totalFilled > 0 ? Math.round((sFilled / totalFilled) * 100) : 0;
+        const aPct = totalFilled > 0 ? (100 - sPct) : 0;
+        el('simplifyBarS').style.width = `${sPct}%`;
+        el('simplifyBarA').style.width = `${aPct}%`;
+        el('simplifyFillSummary').textContent =
+          `Simplify filled: ${sFilled} (${sPct}%) · AutoApply filled: ${aFilled} (${aPct}%) · Runs: ${Number(sm.runs) || 0}`;
+        const statusPillEl = el('simplifyStatusPill');
+        if (ss.activeInCdp || ss.installed) {
+          statusPillEl.className = 'pill pill-success';
+          statusPillEl.textContent = 'Simplify Copilot: Active (First)';
+        } else if (ss.cdpReachable) {
+          statusPillEl.className = 'pill pill-warning';
+          statusPillEl.textContent = 'Chrome CDP Connected · Simplify Not Detected';
+        } else {
+          statusPillEl.className = 'pill pill-primary';
+          statusPillEl.textContent = 'Simplify-First Enabled (AutoApply Fallback Ready)';
+        }
+        el('externalHopsPill').textContent = `${lineage.length} external hop${lineage.length === 1 ? '' : 's'}`;
+
+        // Pending Unknown Questions (Inline Answer & Crystallize)
+        const unknownQs = Array.isArray(d.pending_unknown_questions) ? d.pending_unknown_questions : [];
+        const unknownCard = el('unknownQuestionsCard');
+        const unknownList = el('unknownQuestionsList');
+        unknownList.replaceChildren();
+        if (unknownQs.length > 0) {
+          unknownCard.style.display = 'block';
+          el('unknownQuestionsCountPill').textContent = `${unknownQs.length} pending`;
+          for (const uq of unknownQs.slice(0, 12)) {
+            const box = document.createElement('div');
+            box.className = 'unknown-q-item';
+            box.dataset.question = uq.question || '';
+            box.dataset.site = uq.site || 'all';
+            box.dataset.controlType = uq.control_type || 'text';
+
+            const headRow = document.createElement('div');
+            headRow.style.display = 'flex';
+            headRow.style.justifyContent = 'space-between';
+            headRow.style.alignItems = 'center';
+            headRow.style.gap = '8px';
+            headRow.style.marginBottom = '6px';
+            const qLabel = document.createElement('strong');
+            qLabel.textContent = uq.question || '';
+            const qSite = document.createElement('span');
+            qSite.className = 'pill pill-muted';
+            qSite.textContent = `${uq.site || 'all'} · ${uq.control_type || 'text'}`;
+            headRow.append(qLabel, qSite);
+            box.appendChild(headRow);
+
+            const ansInput = document.createElement('input');
+            ansInput.type = 'text';
+            ansInput.className = 'unknown-q-answer-input';
+            ansInput.placeholder = 'Enter truthful answer to crystallize for future runs...';
+            ansInput.style.marginBottom = '8px';
+
+            if (Array.isArray(uq.options) && uq.options.length > 0) {
+              const chips = document.createElement('div');
+              chips.className = 'option-chips';
+              for (const opt of uq.options) {
+                const chip = document.createElement('button');
+                chip.type = 'button';
+                chip.className = 'chip-btn';
+                chip.textContent = opt;
+                chip.addEventListener('click', () => {
+                  chips.querySelectorAll('.chip-btn').forEach(c => c.classList.remove('selected'));
+                  chip.classList.add('selected');
+                  ansInput.value = opt;
+                });
+                chips.appendChild(chip);
+              }
+              box.appendChild(chips);
+            }
+
+            const rowFoot = document.createElement('div');
+            rowFoot.style.display = 'flex';
+            rowFoot.style.gap = '8px';
+            const saveOneBtn = document.createElement('button');
+            saveOneBtn.type = 'button';
+            saveOneBtn.className = 'btn btn-primary btn-sm';
+            saveOneBtn.textContent = 'Answer & Crystallize';
+            saveOneBtn.addEventListener('click', async () => {
+              const val = ansInput.value.trim();
+              if (!val) {
+                showToast('Enter an answer first');
+                return;
+              }
+              try {
+                await api('/api/saved-answers', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    question: uq.question,
+                    answer: val,
+                    values: [val],
+                    site: uq.site || 'all',
+                    controlType: uq.control_type || 'text',
+                    source: 'dashboard_inline_learn',
+                  }),
+                });
+                showToast('Answer crystallized into Q&A Bank');
+                await loadState();
+              } catch (err) {
+                showToast(err.message);
+              }
+            });
+            rowFoot.append(ansInput, saveOneBtn);
+            box.appendChild(rowFoot);
+            unknownList.appendChild(box);
+          }
+        } else {
+          unknownCard.style.display = 'none';
+        }
+
+        // All Sites & Job Types Coverage Matrix
+        const cov = d.site_coverage || {};
+        const covGrid = el('siteCoverageGrid');
+        if (covGrid) {
+          covGrid.replaceChildren();
+          const groups = [
+            { title: 'Indian Portals', items: cov.indian_portals || [], pillCls: 'pill-primary' },
+            { title: 'Aggregators', items: cov.aggregators || [], pillCls: 'pill-muted' },
+            { title: 'Tier-1 ATS (Simplify First)', items: cov.tier1_ats || [], pillCls: 'pill-success' },
+            { title: 'Tier-2 & Company Portals (Draft Only)', items: cov.tier2_assisted || [], pillCls: 'pill-warning' },
+          ];
+          const totalSupported = Array.isArray(cov.supported_sites) ? cov.supported_sites.length : 17;
+          el('siteCoverageCountPill').textContent = `${totalSupported} sites supported`;
+          for (const g of groups) {
+            const box = document.createElement('div');
+            box.className = 'coverage-group';
+            const t = document.createElement('div');
+            t.className = 'coverage-group-title';
+            t.textContent = g.title;
+            const pills = document.createElement('div');
+            pills.className = 'coverage-pills';
+            for (const item of g.items) {
+              const p = document.createElement('span');
+              const activity = (item.queued || 0) + (item.attempts || 0) + (item.assisted || 0) + (item.redirect_hops || 0);
+              p.className = `pill ${activity > 0 ? g.pillCls : 'pill-muted'}`;
+              p.textContent = activity > 0 ? `${item.site} (${activity})` : item.site;
+              pills.appendChild(p);
+            }
+            box.append(t, pills);
+            covGrid.appendChild(box);
+          }
+        }
+
+        // Decoupled Job Queue (jobs.jsonl)
+        const jqItems = Array.isArray(d.jobs_queue) ? d.jobs_queue : [];
+        const jqCard = el('jobQueueCard');
+        const jqBody = el('jobQueueTableBody');
+        if (jqCard && jqBody) {
+          jqBody.replaceChildren();
+          const jqFilter = el('jobQueueStatusFilter')?.value || 'all';
+          const queuedOnly = jqItems.filter(i => i && i.status === 'queued').length;
+          el('jobQueueCountPill').textContent = `${queuedOnly} queued · ${jqItems.length} total`;
+          if (jqItems.length > 0) {
+            jqCard.style.display = 'block';
+            const shown = jqItems.filter(i => i && (jqFilter === 'all' || i.status === jqFilter));
+            for (const item of [...shown].reverse().slice(0, 20)) {
+              const tr = document.createElement('tr');
+              const tdRole = document.createElement('td');
+              const tDiv = document.createElement('div');
+              tDiv.style.fontWeight = '600';
+              tDiv.textContent = item.title || item.url || item.key;
+              const kDiv = document.createElement('div');
+              kDiv.className = 'mono';
+              kDiv.style.color = 'var(--text-subtle)';
+              kDiv.textContent = item.key || '';
+              tdRole.append(tDiv, kDiv);
+
+              const tdSite = document.createElement('td');
+              const routePill = document.createElement('span');
+              routePill.className = 'pill pill-primary';
+              routePill.textContent = item.redirected_to_site
+                ? `${item.site} → ${item.redirected_to_site}`
+                : (item.site || 'unknown');
+              tdSite.appendChild(routePill);
+
+              const tdFill = document.createElement('td');
+              tdFill.className = 'mono';
+              tdFill.textContent = (item.simplify_filled != null || item.autoapply_filled != null)
+                ? `S:${item.simplify_filled ?? 0} / AA:${item.autoapply_filled ?? 0}`
+                : '—';
+
+              const tdSt = document.createElement('td');
+              const stPill = document.createElement('span');
+              stPill.className = `pill ${item.status === 'submitted' ? 'pill-success' : item.status === 'failed' ? 'pill-danger' : 'pill-muted'}`;
+              stPill.textContent = item.status || 'queued';
+              tdSt.appendChild(stPill);
+
+              const tdAct = document.createElement('td');
+              const grp = document.createElement('div');
+              grp.className = 'action-btn-group';
+              if (item.status !== 'queued') {
+                const retryBtn = document.createElement('button');
+                retryBtn.type = 'button';
+                retryBtn.className = 'btn btn-sm';
+                retryBtn.textContent = 'Re-Queue';
+                retryBtn.addEventListener('click', async () => {
+                  await api(`/api/queue/${encodeURIComponent(item.key)}/status`, {
+                    method: 'POST',
+                    body: JSON.stringify({ status: 'queued' }),
+                  });
+                  showToast(`Re-queued ${item.key}`);
+                  await loadState();
+                });
+                grp.appendChild(retryBtn);
+              }
+              if (item.status !== 'dismissed') {
+                const disBtn = document.createElement('button');
+                disBtn.type = 'button';
+                disBtn.className = 'btn btn-sm';
+                disBtn.textContent = 'Dismiss';
+                disBtn.addEventListener('click', async () => {
+                  await api(`/api/queue/${encodeURIComponent(item.key)}/status`, {
+                    method: 'POST',
+                    body: JSON.stringify({ status: 'dismissed' }),
+                  });
+                  showToast(`Dismissed ${item.key}`);
+                  await loadState();
+                });
+                grp.appendChild(disBtn);
+              }
+              tdAct.appendChild(grp);
+              tr.append(tdRole, tdSite, tdFill, tdSt, tdAct);
+              jqBody.appendChild(tr);
+            }
+          } else {
+            jqCard.style.display = 'none';
+          }
+        }
+
+        // Naukri -> External Company Portal Hops & Lineage
+        const linCard = el('redirectLineageCard');
+        const linBody = el('redirectLineageTableBody');
+        if (linCard && linBody) {
+          linBody.replaceChildren();
+          if (lineage.length > 0) {
+            linCard.style.display = 'block';
+            el('redirectLineageCountPill').textContent = `${lineage.length} hop${lineage.length === 1 ? '' : 's'}`;
+            for (const hop of [...lineage].reverse().slice(0, 20)) {
+              const tr = document.createElement('tr');
+              const tdHop = document.createElement('td');
+              const hopPill = document.createElement('span');
+              hopPill.className = 'pill pill-primary';
+              hopPill.textContent = `${hop.source_site || 'portal'} → ${hop.target_site || 'company_portal'}`;
+              const keySub = document.createElement('div');
+              keySub.className = 'mono';
+              keySub.style.color = 'var(--text-subtle)';
+              keySub.textContent = hop.source_key || hop.target_url || '';
+              tdHop.append(hopPill, keySub);
+
+              const tdRole = document.createElement('td');
+              tdRole.textContent = [hop.title, hop.company].filter(Boolean).join(' · ') || 'External Posting';
+
+              const tdSimp = document.createElement('td');
+              tdSimp.className = 'mono';
+              const hs = hop.simplify_summary;
+              tdSimp.textContent = hs
+                ? `Simplify: ${hs.simplify_filled ?? 0} · AA: ${hs.autoapply_filled ?? 0}`
+                : '—';
+
+              const tdStatus = document.createElement('td');
+              const stPill = document.createElement('span');
+              stPill.className = `pill ${hop.status === 'submitted' ? 'pill-success' : hop.status === 'assisted_queue' ? 'pill-warning' : 'pill-muted'}`;
+              stPill.textContent = hop.status || 'routed';
+              tdStatus.appendChild(stPill);
+
+              tr.append(tdHop, tdRole, tdSimp, tdStatus);
+              linBody.appendChild(tr);
+            }
+          } else {
+            linCard.style.display = 'none';
+          }
+        }
 
         // Portals
         const portalGrid = el('portalGrid');
@@ -2150,7 +2619,13 @@
             tdA.appendChild(aIn);
 
             const sSel = document.createElement('select');
-            for (const optVal of ['all', 'naukri', 'cutshort', 'hirist', 'instahyre', 'hiringcafe', 'greenhouse', 'lever', 'ashby']) {
+            for (const optVal of [
+              'all', 'naukri', 'cutshort', 'hirist', 'instahyre',
+              'hiringcafe', 'openingsfirst',
+              'greenhouse', 'lever', 'ashby', 'workday',
+              'icims', 'taleo', 'successfactors', 'smartrecruiters', 'bamboohr', 'workable',
+              'company_portal',
+            ]) {
               const opt = document.createElement('option');
               opt.value = optVal;
               opt.textContent = optVal;
@@ -2519,6 +2994,109 @@
       el('btnDiscoverHiringCafe').addEventListener('click', () => {
         sendControl('discover_hiringcafe', {}, 'HiringCafe discovery queued').catch((err) => showToast(err.message));
       });
+      el('btnDiscoverNaukriExt')?.addEventListener('click', () => {
+        sendControl('discover_naukri_external', { includeExternalRedirects: true }, 'Naukri + External Portal discovery queued')
+          .catch((err) => showToast(err.message));
+      });
+      el('btnReconcileAll')?.addEventListener('click', () => {
+        sendControl('reconcile_all', {}, 'Reconcile all unconfirmed attempts queued')
+          .catch((err) => showToast(err.message));
+      });
+      el('btnCheckSimplify')?.addEventListener('click', async () => {
+        try {
+          const res = await api('/api/simplify-status?probe=1');
+          if (state.data) {
+            state.data.simplify_status = res.simplify_copilot;
+            state.data.simplify_metrics = res.simplify_metrics;
+            renderOverview();
+          }
+          showToast(res.simplify_copilot?.activeInCdp
+            ? 'Simplify Copilot active in Chrome'
+            : (res.simplify_copilot?.cdpReachable ? 'Chrome CDP reachable (Simplify not detected)' : 'Chrome CDP not running — AutoApply fallback ready'));
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      let classifyDebounce = null;
+      el('quickJobUrlInput')?.addEventListener('input', () => {
+        clearTimeout(classifyDebounce);
+        const val = el('quickJobUrlInput').value.trim();
+        const badge = el('detectedSiteBadge');
+        if (!val || !/^https?:\/\//i.test(val)) {
+          badge.className = 'pill pill-muted';
+          badge.textContent = 'Auto-detect site & tier';
+          return;
+        }
+        classifyDebounce = setTimeout(async () => {
+          try {
+            const res = await api(`/api/classify-url?url=${encodeURIComponent(val)}`);
+            const c = res.classification;
+            badge.className = `pill ${c.tier === 1 ? 'pill-success' : 'pill-warning'}`;
+            badge.textContent = `${c.site} · ${c.autoSubmitAllowed ? 'Tier-1 Auto/Draft' : 'Draft-Only Assisted'}`;
+          } catch {
+            badge.className = 'pill pill-danger';
+            badge.textContent = 'Invalid URL';
+          }
+        }, 180);
+      });
+
+      async function handleQuickQueue(triggerPreflight = false) {
+        const url = el('quickJobUrlInput')?.value?.trim();
+        const title = el('quickJobTitleInput')?.value?.trim() || '';
+        if (!url) {
+          showToast('Paste a job URL first');
+          return;
+        }
+        const res = await api('/api/queue/add', {
+          method: 'POST',
+          body: JSON.stringify({ url, title, source: 'dashboard_quick_add' }),
+        });
+        el('quickJobUrlInput').value = '';
+        el('quickJobTitleInput').value = '';
+        el('detectedSiteBadge').className = 'pill pill-muted';
+        el('detectedSiteBadge').textContent = 'Auto-detect site & tier';
+        if (triggerPreflight) {
+          await sendControl('preflight_queue', { url, site: res.classification?.site }, `Queued (${res.classification?.site}) & preflight requested`);
+        } else {
+          showToast(res.added?.length ? `Queued on ${res.classification?.site}` : `Skipped (${res.skipped?.[0]?.reason || 'already present'})`);
+          await loadState();
+        }
+      }
+
+      el('quickAddUrlForm')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        handleQuickQueue(false).catch((err) => showToast(err.message));
+      });
+      el('btnQuickQueuePreflight')?.addEventListener('click', () => {
+        handleQuickQueue(true).catch((err) => showToast(err.message));
+      });
+      el('jobQueueStatusFilter')?.addEventListener('change', () => renderOverview());
+      el('btnSaveAllUnknownQuestions')?.addEventListener('click', async () => {
+        try {
+          const boxes = [...document.querySelectorAll('#unknownQuestionsList .unknown-q-item')];
+          const answers = boxes
+            .map((box) => ({
+              question: box.dataset.question,
+              site: box.dataset.site || 'all',
+              controlType: box.dataset.controlType || 'text',
+              answer: box.querySelector('.unknown-q-answer-input')?.value?.trim() || '',
+            }))
+            .filter((item) => item.question && item.answer);
+          if (answers.length === 0) {
+            showToast('Enter at least one answer to save');
+            return;
+          }
+          const res = await api('/api/saved-answers/batch', {
+            method: 'POST',
+            body: JSON.stringify({ answers }),
+          });
+          showToast(`Crystallized ${res.count} answer(s) into Q&A Bank`);
+          await loadState();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
       el('assistedAtsStatusFilter').addEventListener('change', () => {
         renderOverview();
       });
@@ -2747,6 +3325,7 @@
         });
         es.addEventListener('handover_resolved', onEvent);
         es.addEventListener('control_queued', onEvent);
+        es.addEventListener('simplify_updated', onEvent);
         es.addEventListener('rate_updated', (ev) => {
           try {
             const payload = JSON.parse(ev.data || '{}');

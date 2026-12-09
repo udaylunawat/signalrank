@@ -4,11 +4,13 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
+  ATS_ALLOWED_HOSTS,
   DEFAULT_ALLOWED_HOSTS,
   DEFAULT_CDP_URL,
   createBenchmarkFilename,
   createHandoverRequester,
   createStageCapture,
+  isHostAllowedInSet,
   parsePilotArgs,
   redactErrorText,
   redactForStdout,
@@ -425,4 +427,61 @@ test('parsePilotArgs tracks paceProfileExplicit and resolveEffectivePaceProfile 
     }),
     'balanced'
   );
+});
+
+test('parsePilotArgs handles Simplify-first defaults, --no-simplify, external redirects, and opt-in Workday account creation', () => {
+  const defaults = parsePilotArgs(['--pilot-dir', 'private/p1', '--attach-existing'], {});
+  assert.equal(defaults.simplifyFirst, true);
+  assert.equal(defaults.allowExternalRedirect, false);
+  assert.equal(defaults.allowAccountCreation, false);
+  assert.ok(DEFAULT_ALLOWED_HOSTS.includes('hirist.tech'));
+  assert.ok(DEFAULT_ALLOWED_HOSTS.includes('www.hirist.tech'));
+
+  const atsDefaults = parsePilotArgs(['--pilot-dir', 'private/p1', '--attach-existing', '--enable-ats'], {});
+  assert.equal(atsDefaults.simplifyFirst, true);
+  assert.equal(atsDefaults.allowExternalRedirect, true);
+  assert.equal(atsDefaults.allowAccountCreation, false);
+  assert.ok(ATS_ALLOWED_HOSTS.includes('*.myworkdayjobs.com'));
+  assert.ok(ATS_ALLOWED_HOSTS.includes('openingsfirst.com'));
+
+  const overrides = parsePilotArgs([
+    '--pilot-dir', 'private/p1',
+    '--attach-existing',
+    '--enable-ats',
+    '--no-simplify',
+    '--no-external-redirect',
+    '--allow-account-creation',
+  ], {});
+  assert.equal(overrides.simplifyFirst, false);
+  assert.equal(overrides.allowExternalRedirect, false);
+  assert.equal(overrides.allowAccountCreation, true);
+
+  const envNoSimplify = parsePilotArgs(['--pilot-dir', 'private/p1', '--attach-existing'], {
+    AUTOAPPLY_SIMPLIFY_FIRST: 'false',
+    AUTOAPPLY_ALLOW_EXTERNAL_REDIRECT: 'true',
+  });
+  assert.equal(envNoSimplify.simplifyFirst, false);
+  assert.equal(envNoSimplify.allowExternalRedirect, true);
+});
+
+test('isHostAllowedInSet supports exact and wildcard ATS hosts safely without matching lookalike domains', () => {
+  const allowed = new Set(['www.hirist.tech', '*.myworkdayjobs.com', '*.icims.com', '*.greenhouse.io']);
+  assert.equal(isHostAllowedInSet('www.hirist.tech', allowed), true);
+  assert.equal(isHostAllowedInSet('acme.wd5.myworkdayjobs.com', allowed), true);
+  assert.equal(isHostAllowedInSet('careers-acme.icims.com', allowed), true);
+  assert.equal(isHostAllowedInSet('job-boards.greenhouse.io', allowed), true);
+  assert.equal(isHostAllowedInSet('myworkdayjobs.com.evil.test', allowed), false);
+  assert.equal(isHostAllowedInSet('noticims.com', allowed), false);
+  assert.equal(isHostAllowedInSet('evil.test', new Set(['*'])), false);
+});
+
+test('validatePilotCommand gates Tier-2 ATS, OpeningsFirst, and company_portal behind --enable-ats', () => {
+  const isAllowedPortal = () => true;
+  for (const site of ['openingsfirst', 'icims', 'taleo', 'successfactors', 'smartrecruiters', 'bamboohr', 'workable', 'company_portal']) {
+    assert.throws(
+      () => validatePilotCommand({ op: 'run', site }, { enableAts: false, isAllowedPortal }),
+      /ATS \/ HiringCafe operations require --enable-ats/
+    );
+    assert.doesNotThrow(() => validatePilotCommand({ op: 'run', site }, { enableAts: true, isAllowedPortal }));
+  }
 });

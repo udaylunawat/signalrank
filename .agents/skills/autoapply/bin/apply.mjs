@@ -4,14 +4,20 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSyn
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  ALL_SUPPORTED_SITES,
+  TIER2_ATS_SITES,
   advancePilotBatch,
+  canonicalExternalKey,
   canonicalJob,
+  classifySiteAndUrl,
   markAttemptUnconfirmed,
   recordReconciliation,
   upsertSavedFormAnswer,
+  upsertSavedFormAnswersBatch,
 } from '../../../../autoapply/pilot_guard.mjs';
-import { discoverPortalJobs } from '../../../../autoapply/autonomous_pilot.mjs';
+import { discoverPortalJobs, executeUnifiedTarget } from '../../../../autoapply/autonomous_pilot.mjs';
 import { openSession } from '../../../../autoapply/session_browser.mjs';
+import { chromium } from '../../../../autoapply/browser_runtime.mjs';
 import { openApprovedCdpBridge } from '../../../../autoapply/cdp_bridge.mjs';
 import { PilotBenchmark } from '../../../../autoapply/pilot_benchmark.mjs';
 import { readLedgerStatus } from '../../../../scripts/pilot_ledger.mjs';
@@ -20,13 +26,17 @@ import {
   ATS_SITES,
   DEFAULT_ALLOWED_HOSTS,
   DEFAULT_CDP_URL,
+  createHandoverRequester,
   redactForStdout,
+  validateDashboardUrl,
 } from '../../../../scripts/playwright_pilot.mjs';
 import {
   appendQueueItems,
   inferSiteFromUrl,
   pickNextJobs,
   readQueue,
+  recordQueueRedirectHop,
+  summarizeQueue,
   updateQueueItemStatus,
 } from '../scripts/queue.mjs';
 import { captureSanitizedFixtureFromPage } from '../scripts/snapshot_dom.mjs';
@@ -35,17 +45,20 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(__dirname, '../../../..');
 export const SKILL_ROOT = resolve(__dirname, '..');
 
-const USAGE = `AutoApply Skill CLI (decoupled, deterministic, Harness²-evolving)
+const USAGE = `AutoApply Skill CLI (decoupled, deterministic, Simplify-first, Harness²-evolving)
 
 Usage:
   apply.mjs init --pilot-dir <dir> [--resume <pdf>] [--candidate "<name>"] [--email "<email>"]
   apply.mjs doctor --pilot-dir <dir> [--cdp-url <ws-url>]
+  apply.mjs go --pilot-dir <dir> [--url <url> [--title "<title>"] | --limit <n>] [--site <site>] [--execute --batch <id>] [--resume <pdf>] [--simplify-first | --no-simplify] [--allow-external-redirect | --native-only] [--allow-account-creation] [--attach-existing | --profile-dir <dir>] [--dashboard-url <http://127.0.0.1:4317>]
   apply.mjs queue add --pilot-dir <dir> --url <url> [--title "<title>"] [--site <site>] [--score <n>] [--source <src>]
   apply.mjs queue import --pilot-dir <dir> --file <jobs.jsonl|jobs.json>
   apply.mjs queue list --pilot-dir <dir> [--site <site>] [--status <status>]
-  apply.mjs discover --pilot-dir <dir> --site <site> [--query "<q>"] [--location "<loc>"] [--limit <n>] [--attach-existing | --profile-dir <dir>] [--enable-ats]
-  apply.mjs run --pilot-dir <dir> [--url <url> --title "<title>" | --limit <n>] [--site <site>] [--execute --batch <id>] [--resume <pdf>] [--attach-existing | --profile-dir <dir>] [--enable-ats] [--capture-on-failure]
+  apply.mjs discover --pilot-dir <dir> --site <site> [--query "<q>"] [--location "<loc>"] [--limit <n>] [--include-external-redirects] [--attach-existing | --profile-dir <dir>] [--enable-ats]
+  apply.mjs run --pilot-dir <dir> [--url <url> [--title "<title>"] | --limit <n>] [--site <site>] [--execute --batch <id>] [--resume <pdf>] [--simplify-first | --no-simplify] [--allow-external-redirect | --native-only] [--allow-account-creation] [--attach-existing | --profile-dir <dir>] [--enable-ats] [--capture-on-failure] [--dashboard-url <url>]
   apply.mjs learn answer --pilot-dir <dir> --site <site|all> --question "<q>" --answer "<a1|a2>" [--control <type>]
+  apply.mjs learn batch --pilot-dir <dir> (--file <answers.json> | --answers '<json>')
+  apply.mjs learn pending --pilot-dir <dir>
   apply.mjs learn drift --pilot-dir <dir>
   apply.mjs snapshot --url <http://127.0.0.1:...|url> --site <site> --control <name> --out <fixture-dir> [--attach-existing]
   apply.mjs reconcile status --pilot-dir <dir>
@@ -203,25 +216,73 @@ async function checkCdpReachable(cdpUrl) {
   }
 }
 
-export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFAULT_CDP_URL }) {
+export async function probeSimplifyReadiness({ cdpUrl = DEFAULT_CDP_URL, timeoutMs = 1200 } = {}) {
+  for (const modPath of ['../../../../autoapply/simplify_copilot.mjs', '../../../../autoapply/cdp_bridge.mjs']) {
+    try {
+      const mod = await import(modPath);
+      if (typeof mod?.probeSimplifyExtension === 'function') {
+        return await mod.probeSimplifyExtension({ cdpUrl, timeoutMs });
+      }
+    } catch {
+      // Module may not exist yet or probe may be unavailable in offline environments.
+    }
+  }
+  const cdp = await checkCdpReachable(cdpUrl);
+  return {
+    installed: false,
+    activeInCdp: false,
+    extensionId: null,
+    cdpReachable: Boolean(cdp.reachable),
+    product: cdp.browser ?? null,
+    targetTypes: {},
+    localProfileDetected: false,
+  };
+}
+
+export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFAULT_CDP_URL, probeSimplify = probeSimplifyReadiness }) {
   const lockPath = `${ledgerPath}.lock`;
   const ledgerExists = existsSync(ledgerPath);
   let ledgerSummary = null;
   let selectorDrift = [];
   let savedAnswerCount = 0;
+  let redirectLineageCount = 0;
+  let pendingUnknownQuestions = [];
+  let simplifyMetrics = null;
+  let resumeReady = false;
   if (ledgerExists) {
     ledgerSummary = readLedgerStatus(ledgerPath);
     const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
     selectorDrift = Array.isArray(ledger.selector_drift) ? ledger.selector_drift : [];
     savedAnswerCount = Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers.length : 0;
+    redirectLineageCount = Array.isArray(ledger.redirect_lineage) ? ledger.redirect_lineage.length : 0;
+    pendingUnknownQuestions = Array.isArray(ledger.pending_unknown_questions) ? ledger.pending_unknown_questions : [];
+    simplifyMetrics = ledger.simplify_metrics && typeof ledger.simplify_metrics === 'object' ? ledger.simplify_metrics : null;
+    const defaultResume = ledger.default_resume_path || join(pilotDir, 'resumes', 'resume.pdf');
+    resumeReady = Boolean(defaultResume && existsSync(defaultResume));
   }
-  const queueItems = readQueue(queuePath);
-  const queuedCount = queueItems.filter(i => i.status === 'queued').length;
+  const queueSummary = summarizeQueue(queuePath);
   const capturedDir = join(pilotDir, 'captured-fixtures');
   const pendingFixtures = existsSync(capturedDir)
     ? readdirSync(capturedDir).filter(name => !name.startsWith('.'))
     : [];
   const cdp = await checkCdpReachable(cdpUrl);
+  const simplifyCopilot = await probeSimplify({ cdpUrl, timeoutMs: 1200 }).catch(() => ({
+    installed: false,
+    activeInCdp: false,
+    cdpReachable: Boolean(cdp.reachable),
+  }));
+
+  const recommendations = [];
+  if (!ledgerExists) recommendations.push('Run `apply.mjs init --pilot-dir <dir> --resume <pdf>` to initialize your workspace.');
+  if (ledgerExists && !resumeReady) recommendations.push('Provide a reviewed PDF via `--resume <pdf>` or `apply.mjs init --resume <pdf>`.');
+  if (existsSync(lockPath)) recommendations.push('Ledger lock is active; wait for the running executor or inspect before retrying.');
+  if (!cdp.reachable) recommendations.push('Start Chrome with `--remote-debugging-port=9222` so `apply.mjs go` auto-attaches with your Simplify Copilot extension.');
+  else if (!simplifyCopilot?.installed && !simplifyCopilot?.activeInCdp) {
+    recommendations.push('Install or enable the Simplify Copilot Chrome extension for fastest Simplify-first autofill (AutoApply will still fill 100% cleanly as fallback).');
+  }
+  if (pendingUnknownQuestions.length > 0) {
+    recommendations.push(`Answer ${pendingUnknownQuestions.length} pending unknown question(s) via \`apply.mjs learn pending\` / \`apply.mjs learn batch\` or the Dashboard.`);
+  }
 
   return {
     status: 'ok',
@@ -229,60 +290,89 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
     pilot_dir: pilotDir,
     ledger_exists: ledgerExists,
     ledger_locked: existsSync(lockPath),
+    resume_ready: resumeReady,
     ledger_summary: ledgerSummary,
     saved_form_answers_count: savedAnswerCount,
+    pending_unknown_questions_count: pendingUnknownQuestions.length,
+    pending_unknown_questions: pendingUnknownQuestions.slice(0, 10),
+    redirect_lineage_count: redirectLineageCount,
+    simplify_metrics: simplifyMetrics,
     selector_drift_count: selectorDrift.length,
     selector_drift_top: selectorDrift.slice(-5),
-    queue_total: queueItems.length,
-    queue_queued: queuedCount,
+    queue_total: queueSummary.total,
+    queue_queued: queueSummary.queued,
+    queue_summary: queueSummary,
     pending_captured_fixtures: pendingFixtures,
+    supported_sites: ALL_SUPPORTED_SITES,
     cdp,
+    simplify_copilot: simplifyCopilot,
+    ready_for_go: Boolean(ledgerExists && !existsSync(lockPath) && resumeReady),
+    recommendations,
   };
 }
 
-async function openBrowserContext(flags, { enableAts = false } = {}) {
-  const attachExisting = Boolean(flags['attach-existing']);
+async function openBrowserContext(flags, { enableAts = false, autoAttach = false, extraHosts = [] } = {}) {
   const cdpUrl = String(flags['cdp-url'] ?? process.env.AUTOAPPLY_CDP_URL ?? DEFAULT_CDP_URL).trim();
+  const profileDir = String(flags['profile-dir'] ?? process.env.AUTOAPPLY_PROFILE_DIR ?? '').trim();
+  let attachExisting = Boolean(flags['attach-existing']);
+
+  if (!attachExisting && autoAttach && !profileDir) {
+    const probe = await checkCdpReachable(cdpUrl);
+    if (probe.reachable) {
+      attachExisting = true;
+    }
+  }
+
   const baseHosts = enableAts
     ? [...DEFAULT_ALLOWED_HOSTS, ...ATS_ALLOWED_HOSTS]
     : [...DEFAULT_ALLOWED_HOSTS];
   const allowedHosts = flags['allowed-hosts']
     ? String(flags['allowed-hosts']).split(',').map(s => s.trim()).filter(Boolean)
-    : baseHosts;
+    : [...new Set([...baseHosts, ...extraHosts.filter(Boolean)])];
 
   if (attachExisting) {
-    const bridge = await openApprovedCdpBridge({ cdpUrl, allowedHosts });
-    return {
-      context: bridge.context,
-      close: () => bridge.close(),
-      mode: 'cdp_attach',
-    };
+    const bridge = await openApprovedCdpBridge(cdpUrl, {
+      timeoutMs: 180000,
+      allowedHosts,
+    });
+    try {
+      const browser = await chromium.connectOverCDP(bridge.wsEndpoint, {
+        timeout: 60000,
+        noDefaults: true,
+      });
+      bridge.markHandshakeComplete();
+      const context = browser.contexts()[0];
+      if (!context) throw new Error('Existing Chrome context unavailable');
+      return {
+        context,
+        bridge,
+        simplifyExtension: bridge.simplifyExtension ?? null,
+        close: async () => {
+          await browser.close().catch(() => null);
+          await bridge.close();
+        },
+        mode: 'cdp_attach',
+      };
+    } catch (error) {
+      await bridge.close().catch(() => null);
+      throw error;
+    }
   }
-  const profileDir = String(flags['profile-dir'] ?? process.env.AUTOAPPLY_PROFILE_DIR ?? '').trim();
+
   if (!profileDir) {
-    throw new Error('Pass --attach-existing or --profile-dir <path> to run browser automation.');
+    throw new Error(
+      'No Chrome CDP session detected at 127.0.0.1:9222 and no --profile-dir provided. '
+      + 'Either launch Chrome with --remote-debugging-port=9222 (recommended for Simplify Copilot) or pass --profile-dir <path>.',
+    );
   }
-  const context = await openSession({ profileDir: resolve(profileDir), headless: false });
+  const session = await openSession({ profileDir: resolve(profileDir), headless: false });
   return {
-    context,
-    close: () => context.close(),
+    context: session.context,
+    bridge: null,
+    simplifyExtension: null,
+    close: () => session.close(),
     mode: 'isolated_profile',
   };
-}
-
-async function loadAdapter(site) {
-  const map = {
-    hirist: '../../../../autoapply/pilot_adapters/hirist.mjs',
-    naukri: '../../../../autoapply/pilot_adapters/naukri.mjs',
-    cutshort: '../../../../autoapply/pilot_adapters/cutshort.mjs',
-    instahyre: '../../../../autoapply/pilot_adapters/instahyre.mjs',
-    greenhouse: '../../../../autoapply/pilot_adapters/greenhouse.mjs',
-    lever: '../../../../autoapply/pilot_adapters/lever.mjs',
-    ashby: '../../../../autoapply/pilot_adapters/ashby.mjs',
-    workday: '../../../../autoapply/pilot_adapters/workday.mjs',
-  };
-  if (!map[site]) throw new Error(`Unsupported adapter site: ${site}`);
-  return import(map[site]);
 }
 
 function parseLimitsArg(raw) {
@@ -300,9 +390,13 @@ function parseLimitsArg(raw) {
   return limits;
 }
 
-export async function runCli(argv = process.argv.slice(2), env = process.env) {
+export async function runCli(argv = process.argv.slice(2), env = process.env, deps = {}) {
   const { positionals, flags } = parseArgv(argv);
   const [cmd, sub] = positionals;
+  const openContextFn = deps.openBrowserContext ?? openBrowserContext;
+  const executeTargetFn = deps.executeUnifiedTarget ?? executeUnifiedTarget;
+  const discoverFn = deps.discoverPortalJobs ?? discoverPortalJobs;
+  const probeSimplifyFn = deps.probeSimplify ?? probeSimplifyReadiness;
 
   if (!cmd || flags.help) {
     process.stdout.write(`${USAGE}\n`);
@@ -327,6 +421,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     const result = await runDoctor({
       ...paths,
       cdpUrl: String(flags['cdp-url'] ?? env.AUTOAPPLY_CDP_URL ?? DEFAULT_CDP_URL),
+      probeSimplify: probeSimplifyFn,
     });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return 0;
@@ -374,14 +469,15 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     const { ledgerPath, queuePath } = resolvePilotPaths(flags, env);
     const site = String(flags.site ?? '').trim().toLowerCase();
     if (!site) throw new Error('discover requires --site <hirist|naukri|cutshort|instahyre|hiringcafe>');
-    const enableAts = Boolean(flags['enable-ats']);
+    const enableAts = Boolean(flags['enable-ats'] || site === 'hiringcafe');
     if (ATS_SITES.has(site) && !enableAts) {
       throw new Error(`Site "${site}" requires --enable-ats`);
     }
     const limit = Number.parseInt(String(flags.limit ?? '5'), 10);
-    const session = await openBrowserContext(flags, { enableAts });
+    const includeExternalRedirects = Boolean(flags['include-external-redirects'] || flags['allow-external-redirect']);
+    const session = await openContextFn(flags, { enableAts, autoAttach: true });
     try {
-      const jobs = await discoverPortalJobs({
+      const report = await discoverFn({
         context: session.context,
         site,
         query: typeof flags.query === 'string' ? flags.query : undefined,
@@ -389,7 +485,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
         searchUrl: typeof flags['search-url'] === 'string' ? flags['search-url'] : undefined,
         ledgerPath,
         limit,
+        nativeOnly: !includeExternalRedirects,
       });
+      const jobs = Array.isArray(report?.jobs) ? report.jobs : (Array.isArray(report) ? report : []);
       const ledger = existsSync(ledgerPath) ? JSON.parse(readFileSync(ledgerPath, 'utf8')) : null;
       const queued = appendQueueItems(queuePath, jobs.map(j => ({
         url: j.jobUrl || j.url,
@@ -398,33 +496,61 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
         company: j.company || '',
         score: j.score ?? 0,
         source: `discover:${site}`,
+        external_redirect: Boolean(j.external_redirect),
       })), { ledger });
-      process.stdout.write(`${JSON.stringify({ discovered: jobs.length, queued }, null, 2)}\n`);
+      process.stdout.write(`${JSON.stringify({
+        site,
+        discovered: jobs.length,
+        include_external_redirects: includeExternalRedirects,
+        queued,
+      }, null, 2)}\n`);
       return 0;
     } finally {
       await session.close().catch(() => {});
     }
   }
 
-  if (cmd === 'run') {
+  if (cmd === 'run' || cmd === 'go') {
+    const isGo = cmd === 'go';
     const { pilotDir, ledgerPath, queuePath } = resolvePilotPaths(flags, env);
     const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
     const execute = Boolean(flags.execute);
     const batchId = typeof flags.batch === 'string' ? flags.batch.trim() : ledger?.playwright_batch?.id;
-    const enableAts = Boolean(flags['enable-ats']);
+    const simplifyFirst = flags['no-simplify'] ? false : true;
+    const allowExternalRedirect = flags['native-only'] ? false : true;
+    const allowAccountCreation = Boolean(flags['allow-account-creation']);
     const captureOnFailure = Boolean(flags['capture-on-failure']);
+    const dashboardUrl = flags['dashboard-url']
+      ? validateDashboardUrl(flags['dashboard-url'])
+      : (env.AUTOAPPLY_DASHBOARD_URL ? validateDashboardUrl(env.AUTOAPPLY_DASHBOARD_URL) : null);
+
     if (execute && !flags.batch) {
       throw new Error('Live execution (--execute) requires explicit --batch <batchId> matching pilot-ledger.json');
     }
     const { resumePath, resumeSha256 } = resolveResumeSpec(pilotDir, flags, ledger);
 
     let targets;
+    const extraHosts = [];
     if (typeof flags.url === 'string') {
-      const site = typeof flags.site === 'string' ? flags.site.toLowerCase() : inferSiteFromUrl(flags.url);
-      const canonical = canonicalJob(site, flags.url);
+      const rawUrl = flags.url.trim();
+      const classified = classifySiteAndUrl(rawUrl, { allowLoopback: Boolean(flags['allow-loopback']) });
+      const site = typeof flags.site === 'string' ? flags.site.toLowerCase() : classified.site;
+      let canonical;
+      if (site === 'company_portal' || site === 'custom' || TIER2_ATS_SITES.has(site)) {
+        canonical = canonicalExternalKey(site, rawUrl, { allowLoopback: Boolean(flags['allow-loopback']) });
+      } else {
+        try {
+          canonical = canonicalJob(site, rawUrl);
+        } catch (err) {
+          if (typeof flags.site === 'string' && !isGo) throw err;
+          canonical = canonicalExternalKey(site, rawUrl, { allowLoopback: Boolean(flags['allow-loopback']) });
+        }
+      }
+      if (classified.host) extraHosts.push(classified.host);
       targets = [{
         key: canonical.key,
         site,
+        portal_type: classified.portalType,
         url: canonical.url,
         title: String(flags.title ?? '').trim(),
         fromQueue: false,
@@ -435,52 +561,128 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
         site: typeof flags.site === 'string' ? flags.site : null,
         limit,
         ledger,
-      }).map(item => ({ ...item, fromQueue: true }));
+      }).map(item => {
+        try { extraHosts.push(new URL(item.url).hostname.toLowerCase()); } catch {}
+        return { ...item, fromQueue: true };
+      });
     }
 
     if (targets.length === 0) {
-      process.stdout.write(`${JSON.stringify({ status: 'idle', reason: 'no_eligible_jobs', results: [] }, null, 2)}\n`);
+      process.stdout.write(`${JSON.stringify({
+        status: 'idle',
+        reason: 'no_eligible_jobs',
+        hint: 'Add jobs via `apply.mjs queue add --url <url>` or `apply.mjs discover --site naukri --include-external-redirects`.',
+        results: [],
+      }, null, 2)}\n`);
       return 0;
     }
+
+    const hasAtsOrExternalTarget = targets.some(t => ATS_SITES.has(t.site) || t.site === 'company_portal');
+    const enableAts = Boolean(flags['enable-ats'] || isGo || allowExternalRedirect || (!execute && hasAtsOrExternalTarget));
 
     for (const target of targets) {
       if (ATS_SITES.has(target.site) && !enableAts) {
         throw new Error(`Target site "${target.site}" requires --enable-ats`);
       }
-      if (!target.title) {
+      if (!target.title && (execute || !isGo)) {
         throw new Error(`Target ${target.url} requires an exact title (--title or queue title) before running.`);
       }
     }
 
-    const session = await openBrowserContext(flags, { enableAts });
+    const session = await openContextFn(flags, {
+      enableAts,
+      autoAttach: isGo || !flags['profile-dir'],
+      extraHosts,
+    });
     const results = [];
+    const unknownQuestionsCollected = [];
+    let externalPortalHops = 0;
+    let totalSimplifyFilled = 0;
+    let totalAutoapplyFilled = 0;
     const noopCapture = async (page, stage) => ({ stage, url: page.url() });
+    const requestHandover = dashboardUrl
+      ? createHandoverRequester(Number(flags['handover-timeout-ms'] ?? 120000), { dashboardUrl })
+      : undefined;
+
     try {
       for (const target of targets) {
-        const adapter = await loadAdapter(target.site);
         const benchmark = new PilotBenchmark();
+        let expectedTitle = target.title;
+        if (!expectedTitle && isGo && !execute) {
+          // Effortless safe dry-run: inspect H1 title when omitted on `apply.mjs go --url ...`
+          const probePage = await session.context.newPage();
+          try {
+            await probePage.goto(target.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+            const h1 = await probePage.locator('h1').first().innerText({ timeout: 5000 }).catch(() => '');
+            expectedTitle = String(h1 || '').replace(/\s+/g, ' ').trim() || target.key;
+          } finally {
+            await probePage.close().catch(() => null);
+          }
+        }
         try {
-          const out = await adapter.run({
+          const out = await executeTargetFn({
             context: session.context,
             ledgerPath,
             capture: noopCapture,
             benchmark,
+            cdpBridge: session.bridge ?? null,
+            requestHandover,
+            onQueueHop: target.fromQueue
+              ? (hop) => {
+                try {
+                  recordQueueRedirectHop(queuePath, target.key, {
+                    targetUrl: hop.targetUrl,
+                    targetSite: hop.targetSite,
+                    targetKey: hop.targetKey,
+                    portalType: hop.portalType,
+                    status: execute
+                      ? (hop.status === 'submitted' ? 'submitted' : (hop.status || 'assisted_queue'))
+                      : (hop.status === 'assisted_queue' ? 'assisted_queue' : 'preflight_ready'),
+                    simplifyFilled: hop.simplifyFilled,
+                    autoapplyFilled: hop.autoapplyFilled,
+                  });
+                } catch {}
+              }
+              : null,
             command: {
               site: target.site,
               execute,
               batchId,
               jobUrl: target.url,
-              expectedTitle: target.title,
+              expectedTitle,
+              sourceKey: target.source_key ?? target.key,
               resumePath,
               resumeSha256,
+              simplifyFirst,
+              allowExternalRedirect,
+              allowAccountCreation,
+              atsMode: typeof flags['ats-mode'] === 'string' ? flags['ats-mode'] : 'draft',
+              allowLoopback: Boolean(flags['allow-loopback']),
             },
           });
+
+          if (out?.chained_external_portal) externalPortalHops += 1;
+          if (out?.simplify?.filledCount) totalSimplifyFilled += Number(out.simplify.filledCount) || 0;
+          if (out?.autoapply?.filledCount) totalAutoapplyFilled += Number(out.autoapply.filledCount) || 0;
+          if (Array.isArray(out?.autoapply?.unknownQuestions) && out.autoapply.unknownQuestions.length > 0) {
+            unknownQuestionsCollected.push(...out.autoapply.unknownQuestions.map(q => ({
+              site: out.target_site || target.site,
+              ...(typeof q === 'string' ? { question: q } : q),
+            })));
+          }
+
           results.push(redactForStdout({ key: target.key, site: target.site, ok: true, result: out }));
-          if (target.fromQueue) {
+          if (target.fromQueue && !out?.chained_external_portal) {
             const nextStatus = execute
               ? (out?.status === 'submitted' ? 'submitted' : (out?.status || 'completed'))
-              : 'preflight_ready';
-            updateQueueItemStatus(queuePath, target.key, nextStatus, { note: out?.status ?? 'ok' });
+              : (out?.status === 'assisted_queue' ? 'assisted_queue' : 'preflight_ready');
+            updateQueueItemStatus(queuePath, target.key, nextStatus, {
+              note: out?.status ?? 'ok',
+              extra: {
+                ...(out?.simplify?.filledCount != null ? { simplify_filled: Number(out.simplify.filledCount) || 0 } : {}),
+                ...(out?.autoapply?.filledCount != null ? { autoapply_filled: Number(out.autoapply.filledCount) || 0 } : {}),
+              },
+            });
           }
         } catch (err) {
           let capturedFixtureDir = null;
@@ -515,7 +717,25 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       await session.close().catch(() => {});
     }
 
-    process.stdout.write(`${JSON.stringify({ execute, batchId: execute ? batchId : null, results }, null, 2)}\n`);
+    const summaryPayload = {
+      command: cmd,
+      mode: session.mode,
+      execute,
+      batchId: execute ? batchId : null,
+      simplify_first: simplifyFirst,
+      allow_external_redirect: allowExternalRedirect,
+      external_portal_hops: externalPortalHops,
+      simplify_summary: {
+        simplify_filled_fields: totalSimplifyFilled,
+        autoapply_filled_fields: totalAutoapplyFilled,
+      },
+      unknown_questions: unknownQuestionsCollected,
+      ...(unknownQuestionsCollected.length > 0 ? {
+        next_step_hint: `Answer unknown questions once via \`apply.mjs learn pending --pilot-dir ${pilotDir}\` + \`apply.mjs learn batch --pilot-dir ${pilotDir} --file answers.json\`, then re-run.`,
+      } : {}),
+      results,
+    };
+    process.stdout.write(`${JSON.stringify(summaryPayload, null, 2)}\n`);
     return results.every(r => r.ok) ? 0 : 1;
   }
 
@@ -542,6 +762,40 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       process.stdout.write(`${JSON.stringify({ status: 'learned', entry: saved }, null, 2)}\n`);
       return 0;
     }
+    if (sub === 'batch') {
+      const file = typeof flags.file === 'string' ? flags.file.trim() : '';
+      const rawJson = typeof flags.answers === 'string' ? flags.answers.trim() : '';
+      if (!file && !rawJson) {
+        throw new Error('learn batch requires --file <answers.json> or --answers \'<json-array>\'');
+      }
+      const parsed = JSON.parse(file ? readFileSync(resolve(file), 'utf8') : rawJson);
+      const entries = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.answers) ? parsed.answers : null);
+      if (!Array.isArray(entries) || entries.length === 0) {
+        throw new Error('learn batch expects a non-empty JSON array of { question, answer|values, site?, controlType? }');
+      }
+      const result = upsertSavedFormAnswersBatch(ledgerPath, entries.map(e => ({
+        ...e,
+        source: e?.source || 'skill_cli_learn_batch',
+      })));
+      process.stdout.write(`${JSON.stringify({ status: 'batch_learned', ...result }, null, 2)}\n`);
+      return 0;
+    }
+    if (sub === 'pending') {
+      const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+      const pending = Array.isArray(ledger.pending_unknown_questions) ? ledger.pending_unknown_questions : [];
+      process.stdout.write(`${JSON.stringify({
+        pending_count: pending.length,
+        items: pending,
+        template: pending.map(q => ({
+          site: q.site || 'all',
+          question: q.question,
+          controlType: q.control_type || 'text',
+          answer: '',
+          ...(Array.isArray(q.options) && q.options.length ? { options: q.options } : {}),
+        })),
+      }, null, 2)}\n`);
+      return 0;
+    }
     if (sub === 'drift') {
       const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
       const drift = Array.isArray(ledger.selector_drift) ? ledger.selector_drift : [];
@@ -554,7 +808,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       }, null, 2)}\n`);
       return 0;
     }
-    throw new Error(`Unknown learn subcommand: ${sub ?? '(missing)'}. Expected answer or drift.`);
+    throw new Error(`Unknown learn subcommand: ${sub ?? '(missing)'}. Expected answer, batch, pending, or drift.`);
   }
 
   if (cmd === 'snapshot') {
@@ -620,8 +874,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       if (!attemptId || !evidencePath) {
         throw new Error('reconcile mark-unconfirmed requires --attempt-id and --evidence-path');
       }
-      const attempt = markAttemptUnconfirmed(ledgerPath, {
-        attemptId,
+      const attempt = markAttemptUnconfirmed(ledgerPath, attemptId, {
         evidencePath: resolve(evidencePath),
         note: typeof flags.note === 'string' ? flags.note : undefined,
       });

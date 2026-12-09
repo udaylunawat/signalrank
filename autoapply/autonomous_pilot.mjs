@@ -1,6 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { classifyObservedPage } from './naukri.mjs';
-import { canonicalJob, isAttemptKeyBlocked } from './pilot_guard.mjs';
+import {
+  TIER1_ATS_SITES,
+  TIER2_ATS_SITES,
+  canonicalJob,
+  classifySiteAndUrl,
+  isAttemptKeyBlocked,
+  recordPendingUnknownQuestions,
+  recordRedirectLineage,
+  recordSimplifyMetrics,
+  upsertAssistedAtsQueueItems,
+} from './pilot_guard.mjs';
 import { PilotBenchmark } from './pilot_benchmark.mjs';
 import { attachSafeTrackerTrimming, normalize } from './pilot_adapters/_shared.mjs';
 import { buildHiringCafeSearchUrl, discoverHiringCafeJobs } from './pilot_adapters/hiringcafe.mjs';
@@ -40,6 +50,471 @@ const adapters = {
   ashby: () => import(`./pilot_adapters/ashby.mjs?t=${Date.now()}`),
   workday: () => import(`./pilot_adapters/workday.mjs?t=${Date.now()}`),
 };
+
+async function loadExternalPortalRunner(adapterLoaders = null) {
+  if (typeof adapterLoaders?.externalPortal === 'function') {
+    return adapterLoaders.externalPortal;
+  }
+  if (typeof adapterLoaders?.company_portal === 'function') {
+    const mod = await adapterLoaders.company_portal();
+    return typeof mod === 'function' ? mod : (mod?.runExternalPortalAutofill ?? mod?.run ?? null);
+  }
+  try {
+    const mod = await import(`./pilot_adapters/_ats_engine.mjs?t=${Date.now()}`);
+    if (typeof mod?.runExternalPortalAutofill === 'function') {
+      return mod.runExternalPortalAutofill;
+    }
+  } catch {
+    // Graceful fallback if _ats_engine does not yet export runExternalPortalAutofill.
+  }
+  return null;
+}
+
+async function resolveAdapterModule(site, adapterLoaders = null) {
+  if (adapterLoaders && typeof adapterLoaders[site] === 'function') {
+    return adapterLoaders[site]();
+  }
+  if (typeof adapters[site] === 'function') {
+    return adapters[site]();
+  }
+  return null;
+}
+
+function stripNonSerializableHandles(value) {
+  if (!value || typeof value !== 'object') return value;
+  const out = { ...value };
+  delete out.targetPage;
+  delete out.page;
+  delete out.context;
+  delete out.cdpBridge;
+  return out;
+}
+
+function isTier2OrGenericSite(site) {
+  const s = String(site || '').trim().toLowerCase();
+  return s === 'company_portal' || s === 'custom' || TIER2_ATS_SITES.has(s);
+}
+
+function sanitizeUrlForTelemetry(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl ?? '').trim());
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return '';
+  }
+}
+
+function registerAllowedHostOnBridge(cdpBridge, rawUrl, { allowLoopback = false } = {}) {
+  if (!cdpBridge || typeof cdpBridge.addAllowedHost !== 'function') return;
+  try {
+    const parsed = new URL(String(rawUrl ?? '').trim());
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host);
+    if (parsed.protocol === 'https:' || (allowLoopback && isLoopback)) {
+      cdpBridge.addAllowedHost(host);
+    }
+  } catch {
+    // Ignore invalid URLs.
+  }
+}
+
+/**
+ * Execute a single application target through the unified AutoApply orchestration pipeline:
+ * - Auto-detects site & job type when omitted
+ * - Enables Simplify-first by default (override via `simplifyFirst: false`)
+ * - Chains Naukri/portal external company-portal redirects seamlessly to Tier-1 ATS or Tier-2/generic draft handler
+ * - Strictly enforces draft-only on Tier-2 ATS & generic company portals, and opt-in Workday account creation
+ * - Records full PII-free redirect lineage, Simplify vs AutoApply metrics, and unknown questions in pilot-ledger.json
+ */
+export async function executeUnifiedTarget({
+  context,
+  page = null,
+  ledgerPath,
+  capture,
+  benchmark = new PilotBenchmark(),
+  command = {},
+  requestHandover,
+  rateGovernor = null,
+  cdpBridge = null,
+  adapterLoaders = null,
+  onQueueHop = null,
+} = {}) {
+  const allowLoopback = Boolean(command.allowLoopback);
+  const rawUrl = String(command.jobUrl ?? command.url ?? '').trim();
+  const inferred = rawUrl
+    ? classifySiteAndUrl(rawUrl, { allowLoopback })
+    : null;
+  const requestedSite = String(command.site ?? '').trim().toLowerCase();
+  const site = requestedSite && requestedSite !== 'auto'
+    ? requestedSite
+    : (inferred?.site || '');
+  if (!site) throw Error('Target site or valid jobUrl is required');
+
+  const simplifyFirst = command.simplifyFirst !== false;
+  const allowAccountCreation = Boolean(command.allowAccountCreation);
+  const execute = Boolean(command.execute);
+  const tier2OrGeneric = isTier2OrGenericSite(site);
+
+  if (rawUrl) {
+    registerAllowedHostOnBridge(cdpBridge, rawUrl, { allowLoopback });
+  }
+
+  // Direct Tier-2 ATS or generic company portal -> strictly draft/assisted-only, never autonomous submit
+  if (tier2OrGeneric) {
+    const runner = await loadExternalPortalRunner(adapterLoaders);
+    const effectiveCommand = {
+      ...command,
+      site,
+      ats: command.ats || site,
+      portalType: command.portalType || inferred?.portalType || (TIER2_ATS_SITES.has(site) ? 'tier2_ats' : 'company_portal'),
+      jobUrl: rawUrl,
+      execute: false,
+      atsMode: 'draft',
+      simplifyFirst,
+      allowAccountCreation: false,
+    };
+
+    let outcome;
+    if (runner) {
+      outcome = await runner({
+        context,
+        page,
+        ledgerPath,
+        capture,
+        benchmark,
+        command: effectiveCommand,
+        requestHandover,
+        rateGovernor,
+      });
+    } else {
+      outcome = {
+        status: 'assisted_queue',
+        site,
+        portal_type: effectiveCommand.portalType,
+        autonomous_submit_allowed: false,
+        submitted: false,
+        reason: 'external_portal_draft_queued',
+      };
+    }
+
+    const cleanOutcome = stripNonSerializableHandles(outcome);
+    if (ledgerPath && rawUrl) {
+      try {
+        upsertAssistedAtsQueueItems(ledgerPath, [{
+          key: inferred?.canonicalKey || `${site}:${sanitizeUrlForTelemetry(rawUrl)}`,
+          source: command.source || 'direct',
+          source_site: command.sourceSite || null,
+          source_key: command.sourceKey || null,
+          source_url: command.sourceUrl || null,
+          portal_type: effectiveCommand.portalType,
+          ats: site,
+          title: command.expectedTitle || '',
+          company: command.company || '',
+          location: command.location || '',
+          apply_url: rawUrl,
+          reason: cleanOutcome?.reason || 'tier2_or_company_portal_draft_only',
+          simplify_summary: cleanOutcome?.simplify
+            ? {
+              detected: Boolean(cleanOutcome.simplify.detected),
+              filledCount: Number(cleanOutcome.simplify.filledCount) || 0,
+              autoapplyFilledCount: Number(cleanOutcome.autoapply?.filledCount) || 0,
+              status: cleanOutcome.simplify.status || 'unknown',
+            }
+            : undefined,
+        }]);
+      } catch {
+        // Non-fatal telemetry/queue persistence failure.
+      }
+      try {
+        recordSimplifyMetrics(ledgerPath, {
+          site,
+          simplify: cleanOutcome?.simplify,
+          autoapply: cleanOutcome?.autoapply,
+        });
+      } catch {}
+      if (Array.isArray(cleanOutcome?.autoapply?.unknownQuestions) && cleanOutcome.autoapply.unknownQuestions.length > 0) {
+        try {
+          recordPendingUnknownQuestions(ledgerPath, cleanOutcome.autoapply.unknownQuestions, {
+            site,
+            jobKey: inferred?.canonicalKey ?? null,
+            jobTitle: command.expectedTitle || '',
+          });
+        } catch {}
+      }
+    }
+
+    return {
+      ...cleanOutcome,
+      site,
+      portal_type: effectiveCommand.portalType,
+      autonomous_submit_allowed: false,
+      submitted: false,
+    };
+  }
+
+  // Standard Indian portal or Tier-1 ATS adapter
+  const adapter = await resolveAdapterModule(site, adapterLoaders);
+  if (!adapter || typeof adapter.run !== 'function') {
+    throw Error(`Unsupported adapter site: ${site}`);
+  }
+
+  const adapterCommand = {
+    ...command,
+    site,
+    execute,
+    simplifyFirst,
+    allowAccountCreation,
+    ...(TIER1_ATS_SITES.has(site) && command.atsMode === undefined ? { atsMode: 'draft' } : {}),
+  };
+
+  const initialOutcome = await adapter.run({
+    context,
+    page,
+    ledgerPath,
+    capture,
+    benchmark,
+    command: adapterCommand,
+    requestHandover,
+    rateGovernor,
+  });
+
+  // Handle seamless portal -> external company portal chaining!
+  if (initialOutcome?.status === 'external_company_portal' && initialOutcome.targetUrl) {
+    const sourceSite = initialOutcome.sourceSite || site;
+    const sourceKey = initialOutcome.sourceKey || initialOutcome.job?.key || command.sourceKey || inferred?.canonicalKey || null;
+    const sourceUrl = initialOutcome.sourceUrl || rawUrl;
+    const targetUrl = String(initialOutcome.targetUrl).trim();
+    const expectedTitle = initialOutcome.expectedTitle || command.expectedTitle || '';
+    const company = initialOutcome.company || command.company || '';
+    const location = initialOutcome.location || command.location || '';
+    const popupOpened = Boolean(initialOutcome.popupOpened);
+    const targetPage = initialOutcome.targetPage ?? null;
+
+    const dest = initialOutcome.destination && initialOutcome.destination.ats
+      ? initialOutcome.destination
+      : classifySiteAndUrl(targetUrl, { allowLoopback });
+    const destSite = String(initialOutcome.atsSite || dest.ats || dest.site || 'company_portal').toLowerCase();
+    const destPortalType = String(
+      initialOutcome.portalType || dest.portalType || dest.category || (TIER1_ATS_SITES.has(destSite) ? 'tier1_ats' : (TIER2_ATS_SITES.has(destSite) ? 'tier2_ats' : 'company_portal')),
+    );
+    const destCanonicalKey = dest.canonicalKey || null;
+    const destUrl = dest.canonicalUrl || dest.applyUrl || targetUrl;
+    const isTier1Eligible = TIER1_ATS_SITES.has(destSite) && dest.tier === 1 && dest.autoSubmitAllowed !== false;
+
+    registerAllowedHostOnBridge(cdpBridge, destUrl, { allowLoopback });
+
+    let downstreamOutcome = null;
+    try {
+      // Check ledger dedupe by sourceKey or destCanonicalKey before downstream execution
+      let ledger = null;
+      try {
+        if (ledgerPath) ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+      } catch {}
+      if (execute && ledger && ((sourceKey && isAttemptKeyBlocked(ledger, sourceKey)) || (destCanonicalKey && isAttemptKeyBlocked(ledger, destCanonicalKey)))) {
+        throw Error(`External target already attempted or blocked in ledger (${sourceKey || destCanonicalKey})`);
+      }
+
+      const downstreamPage = targetPage ?? page;
+      const useCurrentPage = Boolean(targetPage);
+
+      if (isTier1Eligible) {
+        const tier1Adapter = await resolveAdapterModule(destSite, adapterLoaders);
+        if (!tier1Adapter || typeof tier1Adapter.run !== 'function') {
+          throw Error(`Missing Tier-1 ATS adapter for ${destSite}`);
+        }
+        const tier1BatchLimit = ledger?.playwright_batch?.limits?.[destSite];
+        const tier1ExecuteAuthorized = Boolean(
+          execute &&
+          command.batchId &&
+          ledger?.playwright_batch?.id === command.batchId &&
+          Number.isInteger(tier1BatchLimit) &&
+          tier1BatchLimit > 0 &&
+          !ledger?.playwright_batch?.deferred?.includes(destSite),
+        );
+        const tier1Command = {
+          ...command,
+          op: 'run',
+          site: destSite,
+          jobUrl: destUrl,
+          expectedTitle,
+          sourceKey: sourceKey ?? undefined,
+          execute: tier1ExecuteAuthorized,
+          atsMode: command.atsMode ?? 'draft',
+          simplifyFirst,
+          allowAccountCreation,
+          useCurrentPage,
+        };
+        downstreamOutcome = await tier1Adapter.run({
+          context,
+          page: downstreamPage,
+          ledgerPath,
+          capture,
+          benchmark,
+          command: tier1Command,
+          requestHandover,
+          rateGovernor,
+        });
+      } else {
+        const externalRunner = await loadExternalPortalRunner(adapterLoaders);
+        const extCommand = {
+          ...command,
+          op: 'run',
+          site: destSite,
+          ats: destSite,
+          portalType: destPortalType,
+          jobUrl: destUrl,
+          expectedTitle,
+          sourceSite,
+          sourceKey: sourceKey ?? undefined,
+          sourceUrl,
+          execute: false,
+          atsMode: 'draft',
+          simplifyFirst,
+          allowAccountCreation: false,
+          useCurrentPage,
+        };
+        if (externalRunner) {
+          downstreamOutcome = await externalRunner({
+            context,
+            page: downstreamPage,
+            ledgerPath,
+            capture,
+            benchmark,
+            command: extCommand,
+            requestHandover,
+            rateGovernor,
+          });
+        } else {
+          downstreamOutcome = {
+            status: 'assisted_queue',
+            site: destSite,
+            portal_type: destPortalType,
+            autonomous_submit_allowed: false,
+            submitted: false,
+            reason: dest.reason || 'tier2_or_company_portal_draft_only',
+          };
+        }
+
+        // Always persist Tier-2 / generic external redirects into assisted_ats_queue with full Naukri lineage
+        if (ledgerPath) {
+          try {
+            upsertAssistedAtsQueueItems(ledgerPath, [{
+              key: destCanonicalKey || `${destSite}:${sanitizeUrlForTelemetry(destUrl)}`,
+              source: sourceSite,
+              source_site: sourceSite,
+              source_key: sourceKey,
+              source_url: sanitizeUrlForTelemetry(sourceUrl),
+              portal_type: destPortalType,
+              ats: destSite,
+              title: expectedTitle,
+              company,
+              location,
+              apply_url: destUrl,
+              reason: dest.reason || `redirected_from_${sourceSite}`,
+              simplify_summary: downstreamOutcome?.simplify
+                ? {
+                  detected: Boolean(downstreamOutcome.simplify.detected),
+                  filledCount: Number(downstreamOutcome.simplify.filledCount) || 0,
+                  autoapplyFilledCount: Number(downstreamOutcome.autoapply?.filledCount) || 0,
+                  status: downstreamOutcome.simplify.status || 'unknown',
+                }
+                : undefined,
+            }]);
+          } catch {}
+        }
+      }
+    } finally {
+      if (popupOpened && targetPage && targetPage !== page && !command.keepExternalTabOpen) {
+        await targetPage.close().catch(() => null);
+      }
+    }
+
+    const cleanDownstream = stripNonSerializableHandles(downstreamOutcome || {});
+    const finalStatus = cleanDownstream.status || 'assisted_queue';
+
+    if (ledgerPath) {
+      try {
+        recordRedirectLineage(ledgerPath, {
+          sourceSite,
+          sourceKey,
+          sourceUrl,
+          targetSite: destSite,
+          targetKey: destCanonicalKey,
+          targetUrl: destUrl,
+          portalType: destPortalType,
+          expectedTitle,
+          company,
+          status: finalStatus,
+          attemptId: cleanDownstream.attemptId ?? null,
+          simplify: cleanDownstream.simplify ?? null,
+          autoapply: cleanDownstream.autoapply ?? null,
+        });
+      } catch {}
+      if (Array.isArray(cleanDownstream.autoapply?.unknownQuestions) && cleanDownstream.autoapply.unknownQuestions.length > 0) {
+        try {
+          recordPendingUnknownQuestions(ledgerPath, cleanDownstream.autoapply.unknownQuestions, {
+            site: destSite,
+            jobKey: destCanonicalKey || sourceKey,
+            jobTitle: expectedTitle,
+          });
+        } catch {}
+      }
+    }
+
+    if (typeof onQueueHop === 'function' && sourceKey) {
+      try {
+        onQueueHop({
+          sourceKey,
+          targetUrl: sanitizeUrlForTelemetry(destUrl),
+          targetSite: destSite,
+          targetKey: destCanonicalKey,
+          portalType: destPortalType,
+          status: finalStatus,
+          simplifyFilled: cleanDownstream.simplify?.filledCount ?? null,
+          autoapplyFilled: cleanDownstream.autoapply?.filledCount ?? null,
+        });
+      } catch {}
+    }
+
+    return {
+      ...cleanDownstream,
+      status: finalStatus,
+      chained_external_portal: true,
+      source_site: sourceSite,
+      source_key: sourceKey,
+      source_url: sanitizeUrlForTelemetry(sourceUrl),
+      target_site: destSite,
+      target_key: destCanonicalKey,
+      target_url: sanitizeUrlForTelemetry(destUrl),
+      portal_type: destPortalType,
+      popup_opened: popupOpened,
+      autonomous_submit_allowed: isTier1Eligible,
+    };
+  }
+
+  const cleanInitial = stripNonSerializableHandles(initialOutcome || {});
+  if (ledgerPath) {
+    if (cleanInitial.simplify || cleanInitial.autoapply) {
+      try {
+        recordSimplifyMetrics(ledgerPath, {
+          site,
+          simplify: cleanInitial.simplify ?? null,
+          autoapply: cleanInitial.autoapply ?? null,
+        });
+      } catch {}
+    }
+    if (Array.isArray(cleanInitial.autoapply?.unknownQuestions) && cleanInitial.autoapply.unknownQuestions.length > 0) {
+      try {
+        recordPendingUnknownQuestions(ledgerPath, cleanInitial.autoapply.unknownQuestions, {
+          site,
+          jobKey: inferred?.canonicalKey ?? command.sourceKey ?? null,
+          jobTitle: command.expectedTitle || '',
+        });
+      } catch {}
+    }
+  }
+  return cleanInitial;
+}
 
 function slugify(value) {
   return String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
@@ -390,6 +865,7 @@ export async function discoverPortalJobs({
           ...(candidate.company ? { company: candidate.company } : {}),
           ...(candidate.salary_lpa != null ? { salary_lpa: candidate.salary_lpa } : {}),
           ...(candidate.max_salary_lpa != null ? { max_salary_lpa: candidate.max_salary_lpa } : {}),
+          ...(candidate.externalRedirect ? { external_redirect: true, portal_type: 'external_redirect' } : {}),
           discovery_mode: 'zero_reload',
         });
         continue;
@@ -400,7 +876,8 @@ export async function discoverPortalJobs({
         await page.locator('h1').first().waitFor({ state: 'visible', timeout: 10000 });
         const expectedTitle = normalize(await page.locator('h1').first().innerText());
         if (!expectedTitle) continue;
-        if (site === 'naukri' && nativeOnly) {
+        let isExternalRedirect = Boolean(candidate.externalRedirect);
+        if (site === 'naukri') {
           const snapshot = await page.evaluate(() => {
             const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
             const vis = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
@@ -411,7 +888,9 @@ export async function discoverPortalJobs({
             };
           });
           const cls = classifyObservedPage(snapshot);
-          if (cls.status !== 'native_apply_entry') continue;
+          if (nativeOnly && cls.status !== 'native_apply_entry') continue;
+          if (!nativeOnly && !['native_apply_entry', 'employer_redirect_entry'].includes(cls.status)) continue;
+          if (cls.status === 'employer_redirect_entry') isExternalRedirect = true;
         }
         resolved.push({
           site: candidate.site,
@@ -422,6 +901,7 @@ export async function discoverPortalJobs({
           ...(candidate.company ? { company: candidate.company } : {}),
           ...(candidate.salary_lpa != null ? { salary_lpa: candidate.salary_lpa } : {}),
           ...(candidate.max_salary_lpa != null ? { max_salary_lpa: candidate.max_salary_lpa } : {}),
+          ...(isExternalRedirect ? { external_redirect: true, portal_type: 'external_redirect' } : {}),
           discovery_mode: 'page_inspected',
         });
       } catch {
@@ -452,8 +932,15 @@ export async function runAutonomousBatch({
   command = {},
   requestHandover,
   rateGovernor: providedRateGovernor = null,
+  cdpBridge = null,
+  adapterLoaders = null,
 }) {
   const execute = Boolean(command.execute);
+  const simplifyFirst = command.simplifyFirst !== false;
+  const allowExternalRedirect = command.allowExternalRedirect !== undefined
+    ? Boolean(command.allowExternalRedirect)
+    : Boolean(command.enableAts || command.enableExternalPortals);
+  const allowAccountCreation = Boolean(command.allowAccountCreation);
   const limit = command.limit ?? 3;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw Error('Batch limit must be between 1 and 100');
@@ -478,9 +965,20 @@ export async function runAutonomousBatch({
   const siteBudgets = new Map();
 
   if (hasExplicitTargets) {
-    for (const target of rawTargets.slice(0, limit)) {
-      if (!targetsBySite.has(target.site)) targetsBySite.set(target.site, []);
-      targetsBySite.get(target.site).push(target);
+    for (const rawTarget of rawTargets.slice(0, limit)) {
+      const targetUrl = String(rawTarget.jobUrl ?? rawTarget.url ?? '').trim();
+      let resolvedSite = String(rawTarget.site ?? '').trim().toLowerCase();
+      if ((!resolvedSite || resolvedSite === 'auto') && targetUrl) {
+        resolvedSite = classifySiteAndUrl(targetUrl, { allowLoopback: Boolean(command.allowLoopback) }).site;
+      }
+      const normalizedTarget = {
+        ...rawTarget,
+        site: resolvedSite,
+        jobUrl: targetUrl || rawTarget.jobUrl,
+        expectedTitle: rawTarget.expectedTitle ?? rawTarget.title ?? '',
+      };
+      if (!targetsBySite.has(resolvedSite)) targetsBySite.set(resolvedSite, []);
+      targetsBySite.get(resolvedSite).push(normalizedTarget);
     }
   } else {
     const defaultPerSite = command.perSiteLimit ?? Math.max(1, Math.ceil(limit / sites.length));
@@ -506,7 +1004,17 @@ export async function runAutonomousBatch({
   let blockedCount = 0;
   let draftAbortedCount = 0;
   let unconfirmedCount = 0;
+  let assistedQueueCount = 0;
+  let externalPortalHops = 0;
   let discoveredCount = 0;
+  const simplifyTotals = {
+    enabled: simplifyFirst,
+    detected_runs: 0,
+    triggered_runs: 0,
+    simplify_filled_fields: 0,
+    autoapply_filled_fields: 0,
+    residual_fields: 0,
+  };
 
   // If HiringCafe is requested without explicit targets, discover its Tier-1 ATS jobs upfront
   // and fan them out into per-ATS lanes (greenhouse / lever / ashby) so each ATS gets its own rate limiter.
@@ -623,6 +1131,7 @@ export async function runAutonomousBatch({
           searchUrl: command.searchUrls?.[site],
           ledgerPath,
           limit: siteLimit,
+          nativeOnly: command.nativeOnly !== undefined ? Boolean(command.nativeOnly) : !allowExternalRedirect,
           verifyCardTitles: command.verifyCardTitles,
           fastDiscovery: command.fastDiscovery,
         }), { category: 'setup' });
@@ -679,6 +1188,12 @@ export async function runAutonomousBatch({
           ...(command.fillPostApplyQuestionnaire !== undefined ? { fillPostApplyQuestionnaire: command.fillPostApplyQuestionnaire } : {}),
           ...(command.handoverPostApply !== undefined ? { handoverPostApply: command.handoverPostApply } : {}),
           ...(command.atsMode !== undefined ? { atsMode: command.atsMode } : {}),
+          simplifyFirst,
+          allowExternalRedirect,
+          allowAccountCreation,
+          ...(command.simplifyTimeoutMs !== undefined ? { simplifyTimeoutMs: command.simplifyTimeoutMs } : {}),
+          ...(command.simplifySettleMs !== undefined ? { simplifySettleMs: command.simplifySettleMs } : {}),
+          ...(command.allowLoopback !== undefined ? { allowLoopback: command.allowLoopback } : {}),
           ...(command.openRouterKey !== undefined ? { openRouterKey: command.openRouterKey } : {}),
           ...(command.openRouterFetcher !== undefined ? { openRouterFetcher: command.openRouterFetcher } : {}),
           ...(command.openRouterModelId !== undefined ? { openRouterModelId: command.openRouterModelId } : {}),
@@ -686,10 +1201,9 @@ export async function runAutonomousBatch({
 
         const t0 = performance.now();
         try {
-          const adapter = await adapters[item.site]();
           const outcome = await laneBenchmark.measure(
             `job.${item.site}`,
-            () => adapter.run({
+            () => executeUnifiedTarget({
               context,
               page: lanePage,
               ledgerPath,
@@ -698,15 +1212,28 @@ export async function runAutonomousBatch({
               command: jobCommand,
               requestHandover,
               rateGovernor,
+              cdpBridge,
+              adapterLoaders: adapterLoaders ?? command.adapterLoaders ?? null,
             }),
             { category: 'execution' },
           );
           const elapsed_ms = performance.now() - t0;
           if (outcome.status === 'submitted') submittedCount += 1;
-          else if (outcome.status === 'ready') readyCount += 1;
+          else if (outcome.status === 'ready' || outcome.status === 'draft_ready_for_review') readyCount += 1;
+          else if (outcome.status === 'assisted_queue') assistedQueueCount += 1;
           else if (outcome.status === 'draft_aborted') draftAbortedCount += 1;
           else if (outcome.status === 'unconfirmed') unconfirmedCount += 1;
           else if (outcome.status === 'blocked') blockedCount += 1;
+          if (outcome.chained_external_portal) externalPortalHops += 1;
+          if (outcome.simplify) {
+            if (outcome.simplify.detected) simplifyTotals.detected_runs += 1;
+            if (outcome.simplify.triggered) simplifyTotals.triggered_runs += 1;
+            simplifyTotals.simplify_filled_fields += Number(outcome.simplify.filledCount) || 0;
+          }
+          if (outcome.autoapply) {
+            simplifyTotals.autoapply_filled_fields += Number(outcome.autoapply.filledCount) || 0;
+            simplifyTotals.residual_fields += Number(outcome.autoapply.residualCount) || 0;
+          }
           laneResults.push({
             site: item.site,
             job_url: item.jobUrl,
@@ -714,6 +1241,14 @@ export async function runAutonomousBatch({
             status: outcome.status,
             attempt_id: outcome.attemptId ?? null,
             evidence_path: outcome.evidencePath ?? null,
+            ...(outcome.chained_external_portal ? {
+              chained_external_portal: true,
+              target_site: outcome.target_site,
+              target_url: outcome.target_url,
+              portal_type: outcome.portal_type,
+            } : {}),
+            ...(outcome.simplify ? { simplify: outcome.simplify } : {}),
+            ...(outcome.autoapply ? { autoapply: outcome.autoapply } : {}),
             elapsed_ms,
             stage_report: jobBenchmark.report(),
           });
@@ -748,7 +1283,8 @@ export async function runAutonomousBatch({
 
     results.push(...laneResults);
     const laneSubmitted = laneResults.filter(r => r.status === 'submitted').length;
-    const laneReady = laneResults.filter(r => r.status === 'ready').length;
+    const laneReady = laneResults.filter(r => r.status === 'ready' || r.status === 'draft_ready_for_review').length;
+    const laneAssisted = laneResults.filter(r => r.status === 'assisted_queue').length;
     const laneDraftAborted = laneResults.filter(r => r.status === 'draft_aborted').length;
     const laneUnconfirmed = laneResults.filter(r => r.status === 'unconfirmed').length;
     const laneBlocked = laneResults.filter(r => r.status === 'blocked').length;
@@ -764,6 +1300,7 @@ export async function runAutonomousBatch({
         submitted: laneSubmitted,
         draft_aborted: laneDraftAborted,
         unconfirmed: laneUnconfirmed,
+        assisted_queue: laneAssisted,
         blocked: laneBlocked + 1,
       };
       return;
@@ -778,15 +1315,18 @@ export async function runAutonomousBatch({
             ? 'unconfirmed'
             : laneReady > 0
               ? 'ready'
-              : laneDraftAborted > 0
-                ? 'draft_aborted'
-                : 'blocked',
+              : laneAssisted > 0
+                ? 'assisted_queue'
+                : laneDraftAborted > 0
+                  ? 'draft_aborted'
+                  : 'blocked',
       paused: lanePaused,
       pause_reason: lanePauseReason,
       processed: laneResults.length,
       submitted: laneSubmitted,
       draft_aborted: laneDraftAborted,
       unconfirmed: laneUnconfirmed,
+      assisted_queue: laneAssisted,
       blocked: laneBlocked,
     };
   }
@@ -823,19 +1363,26 @@ export async function runAutonomousBatch({
         ? 'batch_unconfirmed'
         : draftAbortedCount > 0
           ? 'batch_draft_aborted'
-          : 'batch_blocked';
+          : assistedQueueCount > 0
+            ? 'batch_assisted_queued'
+            : 'batch_blocked';
 
   return {
     status: batchStatus,
     execute,
+    simplify_first: simplifyFirst,
+    allow_external_redirect: allowExternalRedirect,
     parallel_portals: effectiveParallel,
     jobs_discovered: hasExplicitTargets ? targetsBySite.size && [...targetsBySite.values()].reduce((s, a) => s + a.length, 0) : discoveredCount,
     jobs_processed: results.length,
     jobs_submitted: submittedCount,
     jobs_ready: readyCount,
+    jobs_assisted_queued: assistedQueueCount,
     jobs_draft_aborted: draftAbortedCount,
     jobs_unconfirmed: unconfirmedCount,
     jobs_blocked: blockedCount,
+    external_portal_hops: externalPortalHops,
+    simplify_summary: simplifyTotals,
     portal_statuses: portalStatuses,
     rate_telemetry: typeof rateGovernor.snapshot === 'function' ? rateGovernor.snapshot() : {},
     discovery: discoveryReports,

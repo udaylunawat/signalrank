@@ -8,14 +8,17 @@ import { join } from 'node:path';
 import { chromium } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
 
-let sharedBrowser;
-before(async () => {
-  sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
-});
+let sharedBrowser = null;
+async function getSharedBrowser() {
+  if (!sharedBrowser) {
+    sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
+  }
+  return sharedBrowser;
+}
 after(async () => {
   if (sharedBrowser) await sharedBrowser.close();
 });
-import { buildDiscoveryFeedUrl, discoverPortalJobs, runAutonomousBatch } from '../autoapply/autonomous_pilot.mjs';
+import { buildDiscoveryFeedUrl, discoverPortalJobs, executeUnifiedTarget, runAutonomousBatch } from '../autoapply/autonomous_pilot.mjs';
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
 
@@ -79,7 +82,7 @@ test('discoverPortalJobs deduplicates links, filters prior ledger jobs, and reso
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await sharedBrowser.newContext();
+  const ctx = await (await getSharedBrowser()).newContext();
   t.after(() => ctx.close());
   await routePortal(ctx);
 
@@ -119,7 +122,7 @@ test('discoverPortalJobs on naukri skips employer_redirect_entry and picks nativ
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await sharedBrowser.newContext();
+  const ctx = await (await getSharedBrowser()).newContext();
   t.after(() => ctx.close());
   await routePortal(ctx);
 
@@ -251,7 +254,7 @@ test('runAutonomousBatch discovers and submits 3 jobs across hirist, cutshort, a
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await sharedBrowser.newContext();
+  const ctx = await (await getSharedBrowser()).newContext();
   t.after(() => ctx.close());
   await routePortal(ctx);
 
@@ -409,7 +412,7 @@ test('discoverPortalJobs zero-reload mode skips per-job page.goto and applies jo
     return { status: 404, body: 'Should not have navigated to job URL' };
   });
 
-  const ctx = await sharedBrowser.newContext();
+  const ctx = await (await getSharedBrowser()).newContext();
   t.after(() => ctx.close());
   await routePortal(ctx);
 
@@ -526,7 +529,7 @@ test('runAutonomousBatch runs 3 portals in parallel so 1 portal handover does no
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await sharedBrowser.newContext();
+  const ctx = await (await getSharedBrowser()).newContext();
   t.after(() => ctx.close());
   await routePortal(ctx);
 
@@ -632,7 +635,7 @@ test('runAutonomousBatch surfaces lane discovery/setup failure in portal_statuse
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await sharedBrowser.newContext();
+  const ctx = await (await getSharedBrowser()).newContext();
   t.after(() => ctx.close());
   await routePortal(ctx);
 
@@ -709,7 +712,7 @@ test('runAutonomousBatch accounts for draft_aborted and unconfirmed outcomes in 
     return { status: 404, body: 'Not found' };
   });
 
-  const ctx = await sharedBrowser.newContext();
+  const ctx = await (await getSharedBrowser()).newContext();
   t.after(() => ctx.close());
   await routePortal(ctx);
 
@@ -743,4 +746,259 @@ test('runAutonomousBatch accounts for draft_aborted and unconfirmed outcomes in 
   assert.equal(result.status, 'batch_draft_aborted');
   assert.equal(result.portal_statuses.greenhouse.status, 'draft_aborted');
   assert.equal(result.portal_statuses.greenhouse.draft_aborted, 1);
+});
+
+test('executeUnifiedTarget chains Naukri -> Greenhouse (Tier-1 ATS) with Simplify-first, popup reuse, host registration, and lineage', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-naukri-chain-gh-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    sites: {},
+    playwright_batch: {
+      id: 'batch-chain-1',
+      limits: { naukri: 2, greenhouse: 2 },
+    },
+  }, null, 2));
+
+  let popupClosed = false;
+  const fakePopupPage = {
+    url: () => 'https://boards.greenhouse.io/acme/jobs/777123',
+    close: async () => { popupClosed = true; },
+  };
+  const addedHosts = [];
+  const fakeCdpBridge = { addAllowedHost: (h) => addedHosts.push(h) };
+  let capturedGhCommand = null;
+  let capturedGhPage = null;
+  const queueHops = [];
+
+  const outcome = await executeUnifiedTarget({
+    context: {},
+    page: { url: () => 'https://www.naukri.com/job-listings-staff-qa-123456789012' },
+    ledgerPath,
+    capture: noopCapture,
+    cdpBridge: fakeCdpBridge,
+    onQueueHop: (hop) => queueHops.push(hop),
+    command: {
+      site: 'naukri',
+      jobUrl: 'https://www.naukri.com/job-listings-staff-qa-123456789012',
+      expectedTitle: 'Staff QA Engineer',
+      execute: false,
+      allowExternalRedirect: true,
+    },
+    adapterLoaders: {
+      naukri: async () => ({
+        run: async ({ command }) => {
+          assert.equal(command.allowExternalRedirect, true);
+          assert.equal(command.simplifyFirst, true);
+          return {
+            status: 'external_company_portal',
+            sourceSite: 'naukri',
+            sourceKey: 'naukri:123456789012',
+            sourceUrl: 'https://www.naukri.com/job-listings-staff-qa-123456789012',
+            targetUrl: 'https://boards.greenhouse.io/acme/jobs/777123',
+            expectedTitle: 'Staff QA Engineer',
+            company: 'Acme Synthetic',
+            atsSite: 'greenhouse',
+            portalType: 'tier1_ats',
+            destination: {
+              ats: 'greenhouse',
+              portalType: 'tier1_ats',
+              tier: 1,
+              canonicalKey: 'greenhouse:acme:777123',
+              canonicalUrl: 'https://boards.greenhouse.io/acme/jobs/777123',
+              autoSubmitAllowed: true,
+            },
+            popupOpened: true,
+            targetPage: fakePopupPage,
+          };
+        },
+      }),
+      greenhouse: async () => ({
+        run: async ({ page, command }) => {
+          capturedGhPage = page;
+          capturedGhCommand = command;
+          return {
+            status: 'ready',
+            simplify: {
+              enabled: true,
+              detected: true,
+              triggered: true,
+              status: 'partial',
+              filledCount: 5,
+              remainingCount: 2,
+              elapsedMs: 420,
+            },
+            autoapply: {
+              filledCount: 2,
+              residualCount: 2,
+              unknownQuestions: [],
+            },
+          };
+        },
+      }),
+    },
+  });
+
+  assert.equal(outcome.status, 'ready');
+  assert.equal(outcome.chained_external_portal, true);
+  assert.equal(outcome.source_site, 'naukri');
+  assert.equal(outcome.source_key, 'naukri:123456789012');
+  assert.equal(outcome.target_site, 'greenhouse');
+  assert.equal(outcome.target_key, 'greenhouse:acme:777123');
+  assert.equal('targetPage' in outcome, false, 'Must strip non-serializable Page handle');
+  assert.equal(capturedGhPage, fakePopupPage);
+  assert.equal(capturedGhCommand.useCurrentPage, true);
+  assert.equal(capturedGhCommand.simplifyFirst, true);
+  assert.equal(capturedGhCommand.sourceKey, 'naukri:123456789012');
+  assert.equal(capturedGhCommand.atsMode, 'draft');
+  assert.equal(popupClosed, true, 'Must close popup tab after chained execution');
+  assert.ok(addedHosts.includes('boards.greenhouse.io'));
+  assert.equal(queueHops.length, 1);
+  assert.equal(queueHops[0].targetSite, 'greenhouse');
+  assert.equal(queueHops[0].simplifyFilled, 5);
+  assert.equal(queueHops[0].autoapplyFilled, 2);
+
+  const ledgerAfter = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(ledgerAfter.redirect_lineage.length, 1);
+  assert.equal(ledgerAfter.redirect_lineage[0].source_key, 'naukri:123456789012');
+  assert.equal(ledgerAfter.redirect_lineage[0].target_site, 'greenhouse');
+  assert.equal(ledgerAfter.simplify_metrics.simplify_filled_fields, 5);
+  assert.equal(ledgerAfter.simplify_metrics.autoapply_filled_fields, 2);
+});
+
+test('executeUnifiedTarget enforces strict draft-only on Naukri -> Tier-2 iCIMS & generic company portals and records unknown questions', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-naukri-chain-tier2-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    sites: {},
+    playwright_batch: { id: 'batch-live', limits: { naukri: 2 } },
+  }, null, 2));
+
+  let capturedExtCmd = null;
+  const outcome = await executeUnifiedTarget({
+    context: {},
+    page: {},
+    ledgerPath,
+    capture: noopCapture,
+    command: {
+      site: 'naukri',
+      jobUrl: 'https://www.naukri.com/job-listings-platform-eng-987654321098',
+      expectedTitle: 'Platform Engineer',
+      execute: true,
+      batchId: 'batch-live',
+      allowExternalRedirect: true,
+    },
+    adapterLoaders: {
+      naukri: async () => ({
+        run: async () => ({
+          status: 'external_company_portal',
+          sourceSite: 'naukri',
+          sourceKey: 'naukri:987654321098',
+          sourceUrl: 'https://www.naukri.com/job-listings-platform-eng-987654321098',
+          targetUrl: 'https://careers-beta.icims.com/jobs/1234/job',
+          expectedTitle: 'Platform Engineer',
+          company: 'Beta Synthetic',
+          atsSite: 'icims',
+          portalType: 'tier2_ats',
+          destination: {
+            ats: 'icims',
+            portalType: 'tier2_ats',
+            tier: 2,
+            canonicalKey: 'icims:careers-beta.icims.com:abc123',
+            applyUrl: 'https://careers-beta.icims.com/jobs/1234/job',
+            autoSubmitAllowed: false,
+            reason: 'tier2_account_wall_ats',
+          },
+          popupOpened: false,
+          targetPage: null,
+        }),
+      }),
+      externalPortal: async ({ command }) => {
+        capturedExtCmd = command;
+        return {
+          status: 'draft_ready_for_review',
+          autonomous_submit_allowed: false,
+          submitted: false,
+          simplify: { enabled: true, detected: true, triggered: true, status: 'partial', filledCount: 4, elapsedMs: 310 },
+          autoapply: {
+            filledCount: 3,
+            residualCount: 1,
+            unknownQuestions: [{ question: 'What is your preferred work shift?', controlType: 'radio', options: ['Day', 'Flexible'] }],
+          },
+        };
+      },
+    },
+  });
+
+  assert.equal(capturedExtCmd.execute, false, 'Tier-2 ATS must NEVER receive execute: true');
+  assert.equal(capturedExtCmd.atsMode, 'draft');
+  assert.equal(capturedExtCmd.allowAccountCreation, false);
+  assert.equal(outcome.status, 'draft_ready_for_review');
+  assert.equal(outcome.autonomous_submit_allowed, false);
+  assert.equal(outcome.target_site, 'icims');
+
+  const ledgerAfter = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(ledgerAfter.assisted_ats_queue.length, 1);
+  assert.equal(ledgerAfter.assisted_ats_queue[0].source_key, 'naukri:987654321098');
+  assert.equal(ledgerAfter.assisted_ats_queue[0].ats, 'icims');
+  assert.equal(ledgerAfter.pending_unknown_questions.length, 1);
+  assert.equal(ledgerAfter.pending_unknown_questions[0].question, 'What is your preferred work shift?');
+});
+
+test('runAutonomousBatch aggregates Simplify vs AutoApply metrics, auto-detects target sites, and respects simplifyFirst: false', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-simplify-batch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    sites: {},
+  }, null, 2));
+
+  let seenSimplifyFlag = null;
+  const fakeContext = {
+    newPage: async () => ({
+      setDefaultTimeout: () => {},
+      close: async () => {},
+    }),
+  };
+
+  const result = await runAutonomousBatch({
+    context: fakeContext,
+    ledgerPath,
+    capture: noopCapture,
+    command: {
+      execute: false,
+      simplifyFirst: false,
+      limit: 2,
+      targets: [
+        {
+          jobUrl: 'https://careers.acme-synthetic.test/jobs/staff-sdet',
+          title: 'Staff SDET',
+        },
+      ],
+    },
+    adapterLoaders: {
+      externalPortal: async ({ command }) => {
+        seenSimplifyFlag = command.simplifyFirst;
+        return {
+          status: 'draft_ready_for_review',
+          simplify: { enabled: false, detected: false, triggered: false, status: 'disabled', filledCount: 0 },
+          autoapply: { filledCount: 6, residualCount: 0, unknownQuestions: [] },
+        };
+      },
+    },
+  });
+
+  assert.equal(seenSimplifyFlag, false);
+  assert.equal(result.simplify_first, false);
+  assert.equal(result.jobs_ready, 1);
+  assert.equal(result.simplify_summary.simplify_filled_fields, 0);
+  assert.equal(result.simplify_summary.autoapply_filled_fields, 6);
+  assert.equal(result.portal_statuses.company_portal.status, 'ready');
 });

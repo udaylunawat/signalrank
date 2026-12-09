@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { chromium } from '../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
 import { assertLoopbackHost, createHandoverStore, startDashboardServer } from '../autoapply/dashboard_server.mjs';
+import { parseDashboardArgs } from '../scripts/dashboard_server.mjs';
 import { createHandoverRequester, parsePilotArgs, validateDashboardUrl } from '../scripts/playwright_pilot.mjs';
 
 function createSyntheticPilotDir() {
@@ -190,6 +191,28 @@ test('assertLoopbackHost and validateDashboardUrl reject non-loopback hosts', as
     'http://127.0.0.1:4317',
   ], {});
   assert.equal(parsed.dashboardUrl, 'http://127.0.0.1:4317');
+
+  const dashParsed = parseDashboardArgs([
+    '--pilot-dir', 'private/synth',
+    '--port', '4318',
+    '--cdp-url', 'ws://127.0.0.1:9222/devtools/browser',
+  ], {});
+  assert.equal(dashParsed.port, 4318);
+  assert.equal(dashParsed.cdpUrl, 'ws://127.0.0.1:9222/devtools/browser');
+
+  // Verify dashboard_ui.html inline script parses cleanly and contains required control center IDs
+  const html = readFileSync(resolve('autoapply/dashboard_ui.html'), 'utf8');
+  const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
+  assert.ok(scriptMatch && scriptMatch[1].length > 1000, 'Expected inline dashboard script');
+  assert.doesNotThrow(() => new Function(scriptMatch[1]), 'Dashboard UI inline JS must have valid syntax');
+  for (const id of [
+    'simplifyControlCard', 'simplifyStatusPill', 'simplifyFillSummary', 'externalHopsPill',
+    'quickAddUrlForm', 'quickJobUrlInput', 'detectedSiteBadge',
+    'unknownQuestionsCard', 'btnSaveAllUnknownQuestions',
+    'siteCoverageCard', 'jobQueueCard', 'redirectLineageCard',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `Expected dashboard UI element #${id}`);
+  }
 });
 
 test('dashboard API handles /api/state, /api/preferences, /api/saved-answers CRUD, and handovers', async () => {
@@ -953,6 +976,69 @@ test('P1-34: handover store rejects duplicate tokens with 409, supports DELETE c
     assert.equal(await store.wait('tok-0', 50), null);
     const latest = await store.wait('tok-204', 50);
     assert.equal(latest.resolved, true);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dashboard API: /api/saved-answers/batch skips sensitive EEO questions, /api/simplify-telemetry persists metrics, and /api/queue tracks status', async () => {
+  const { dir, ledgerPath } = createSyntheticPilotDir();
+  const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
+  try {
+    // Batch Q&A skips sensitive/EEO questions while saving normal ones
+    const batchRes = await fetch(`${srv.url}/api/saved-answers/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        answers: [
+          { question: 'What is your gender?', answer: 'Decline', site: 'greenhouse' },
+          { question: 'Are you comfortable with on-call rotation?', answer: 'Yes', site: 'workday' },
+        ],
+      }),
+    });
+    assert.equal(batchRes.status, 200);
+    const batchData = await batchRes.json();
+    assert.equal(batchData.count, 1);
+    assert.equal(batchData.saved[0].question, 'Are you comfortable with on-call rotation?');
+
+    // Simplify telemetry updates status & persists metrics
+    const telRes = await fetch(`${srv.url}/api/simplify-telemetry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        site: 'workday',
+        persist: true,
+        simplify: { detected: true, triggered: true, filledCount: 7, status: 'partial', elapsedMs: 390 },
+        autoapply: { filledCount: 3, residualCount: 3 },
+      }),
+    });
+    assert.equal(telRes.status, 200);
+    const st = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.equal(st.simplify_status.activeInCdp, true);
+    assert.equal(st.simplify_metrics.simplify_filled_fields, 7);
+    assert.equal(st.simplify_metrics.autoapply_filled_fields, 3);
+
+    // Queue add + status update
+    const qAdd = await fetch(`${srv.url}/api/queue/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://acme.bamboohr.com/careers/12', title: 'QA Lead' }),
+    });
+    assert.equal(qAdd.status, 201);
+    const qAddBody = await qAdd.json();
+    const itemKey = qAddBody.added[0].key;
+    assert.equal(qAddBody.classification.site, 'bamboohr');
+    assert.equal(qAddBody.classification.autoSubmitAllowed, false);
+
+    const qUpd = await fetch(`${srv.url}/api/queue/${encodeURIComponent(itemKey)}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'dismissed', note: 'test_done' }),
+    });
+    assert.equal(qUpd.status, 200);
+    const qList = await (await fetch(`${srv.url}/api/queue`)).json();
+    assert.equal(qList.items[0].status, 'dismissed');
   } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
