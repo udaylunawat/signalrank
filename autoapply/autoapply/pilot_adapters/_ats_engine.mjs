@@ -577,7 +577,7 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
 
 async function openComboboxAndReadOptions(page, locator) {
   await locator.click({ force: true });
-  await page.waitForTimeout(120);
+  await page.locator('[role="option"], .select__option, [class*="select__option"]').first().waitFor({ state: 'visible', timeout: 600 }).catch(() => null);
   const options = await page.evaluate(() => {
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const isVisible = el => {
@@ -624,7 +624,7 @@ async function fillSingleAtsField(page, field, value) {
     const optLoc = page.locator('[role="option"], .select__option, [class*="select__option"]').filter({ hasText: exactRe }).first();
     if (!await optLoc.isVisible().catch(() => false)) {
       await locator.first().click({ force: true });
-      await page.waitForTimeout(100);
+      await page.locator('[role="option"], .select__option, [class*="select__option"]').first().waitFor({ state: 'visible', timeout: 600 }).catch(() => null);
     }
     if (await optLoc.isVisible().catch(() => false)) {
       await optLoc.click();
@@ -682,48 +682,58 @@ async function detectExtensionOverlay(page) {
   )).catch(() => false);
 }
 
-async function readBackFieldMatches(page, field, expectedValue) {
-  const locator = page.locator(`[data-autoapply-field="${field.fieldId}"]`);
-  const valStr = normalize(expectedValue);
-
-  if (field.type === 'text' || field.type === 'textarea') {
-    const readback = normalize(await locator.first().inputValue());
-    return readback === valStr;
-  }
-  if (field.type === 'select') {
-    const selected = normalize(await locator.first().locator('option:checked').innerText());
-    return selected.toLowerCase() === valStr.toLowerCase();
-  }
-  if (field.type === 'radio') {
-    const allRadios = await locator.all();
-    for (const radio of allRadios) {
-      const optLabel = normalize(await radio.getAttribute('data-autoapply-option'));
-      if (optLabel.toLowerCase() === valStr.toLowerCase()) {
-        return radio.isChecked();
+async function batchReadBackMatches(page, records) {
+  if (records.length === 0) return [];
+  const payload = records.map(({ field, expectedValue }) => ({
+    fieldId: field.fieldId,
+    type: field.type,
+    expectedValue: normalize(expectedValue),
+  }));
+  return page.evaluate(items => {
+    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+    return items.map(item => {
+      const els = [...document.querySelectorAll(`[data-autoapply-field="${CSS.escape(item.fieldId)}"]`)];
+      if (els.length === 0) return false;
+      if (item.type === 'text' || item.type === 'textarea') {
+        return norm(els[0].value) === item.expectedValue;
       }
-    }
-    return false;
-  }
-  if (field.type === 'checkbox') {
-    const shouldCheck = /^(?:yes|true|agree|accept|checked|1)$/i.test(valStr);
-    return (await locator.first().isChecked()) === shouldCheck;
-  }
-  return true;
+      if (item.type === 'select') {
+        const opt = els[0].selectedOptions?.[0] || els[0].querySelector('option:checked');
+        return norm(opt?.textContent || '').toLowerCase() === item.expectedValue.toLowerCase();
+      }
+      if (item.type === 'radio') {
+        const target = item.expectedValue.toLowerCase();
+        const match = els.find(r => norm(r.getAttribute('data-autoapply-option')).toLowerCase() === target);
+        return match ? Boolean(match.checked) : false;
+      }
+      if (item.type === 'checkbox') {
+        const shouldCheck = /^(?:yes|true|agree|accept|checked|1)$/i.test(item.expectedValue);
+        return Boolean(els[0].checked) === shouldCheck;
+      }
+      return true;
+    });
+  }, payload);
 }
 
 export async function verifyAndRepairFilledFields(page, filledRecords) {
-  for (const { field, expectedValue } of filledRecords) {
-    if (!READBACK_INTEGRITY_TYPES.has(field.type)) continue;
-    const ok = await readBackFieldMatches(page, field, expectedValue);
-    if (ok) continue;
+  const integrityRecords = filledRecords.filter(({ field }) => READBACK_INTEGRITY_TYPES.has(field?.type));
+  if (integrityRecords.length === 0) return;
 
-    // Extension or DOM-race overwrote the field mid-fill: re-apply once, let DOM settle briefly, and re-verify.
+  const initialMatches = await batchReadBackMatches(page, integrityRecords);
+  const failedRecords = integrityRecords.filter((_, idx) => !initialMatches[idx]);
+  if (failedRecords.length === 0) return;
+
+  // Extension or DOM-race overwrote field(s) mid-fill: re-apply once, let DOM settle via rAF, and re-verify in one batch.
+  for (const { field, expectedValue } of failedRecords) {
     await fillSingleAtsField(page, field, expectedValue);
-    await page.waitForTimeout(25);
-    const reverified = await readBackFieldMatches(page, field, expectedValue);
-    if (!reverified) {
-      throw Error(`ATS pre-submit readback integrity failed on "${field.label}" (possible extension DOM race)`);
-    }
+  }
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))).catch(() => null);
+
+  const reverifiedMatches = await batchReadBackMatches(page, failedRecords);
+  const firstStillFailingIdx = reverifiedMatches.findIndex(ok => !ok);
+  if (firstStillFailingIdx !== -1) {
+    const failedField = failedRecords[firstStillFailingIdx].field;
+    throw Error(`ATS pre-submit readback integrity failed on "${failedField.label}" (possible extension DOM race)`);
   }
 }
 
@@ -787,7 +797,7 @@ export async function runTier1AtsApplication({
 
     const startUrl = typeof hooks.prepareUrl === 'function' ? hooks.prepareUrl(command.jobUrl) : command.jobUrl;
     await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => null);
+    await page.locator('form, input, textarea, select, [role="combobox"], [data-automation-id], button').first().waitFor({ state: 'attached', timeout: 2500 }).catch(() => null);
 
     // 1. Refuse employer account-creation / Workday walls immediately (zero auto-registration!)
     const wall = await detectAccountCreationWall(page, { site, expectedHost: hooks.expectedHost });
@@ -879,7 +889,11 @@ export async function runTier1AtsApplication({
 
     // 5.5 Cooperative Simplify Copilot autofill (auto/prefer/off) before deterministic gap-filling
     const simplifyMode = command.simplifyMode ?? 'auto';
-    const simplifyResult = await runCooperativeSimplifyAutofill(page, { mode: simplifyMode });
+    const simplifyResult = await runCooperativeSimplifyAutofill(page, {
+      mode: simplifyMode,
+      ...(command.simplifyQuietWindowMs !== undefined ? { quietWindowMs: command.simplifyQuietWindowMs } : {}),
+      ...(command.simplifySettleTimeoutMs !== undefined ? { settleTimeoutMs: command.simplifySettleTimeoutMs } : {}),
+    });
 
     // 6. Extract visible form fields & resolve via 4 tiers
     const fields = await extractAtsFormFields(page, { formSelector: hooks.formSelector });
@@ -1121,7 +1135,7 @@ export async function runTier1AtsApplication({
     }
 
     // 8. Pre-draft / pre-submit extension overlay detection & readback integrity pass
-    let extensionOverlayDetected = await detectExtensionOverlay(page);
+    let extensionOverlayDetected = simplifyResult?.detected ? true : await detectExtensionOverlay(page);
     await verifyAndRepairFilledFields(page, filledRecords);
 
     // 9. Draft-before-submit review gate (fail-closed: requires explicit approval)
@@ -1213,9 +1227,13 @@ export async function runTier1AtsApplication({
       };
       page.on('response', onSubmitResponse);
       try {
+        const postResponsePromise = page.waitForResponse(
+          res => res.request().method() === 'POST',
+          { timeout: 300 },
+        ).catch(() => null);
         await submitBtn.click();
         await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
-        await page.waitForTimeout(350);
+        await postResponsePromise;
       } finally {
         page.off('response', onSubmitResponse);
       }
@@ -1387,7 +1405,24 @@ export async function defaultConfirmSubmission(page, { submitHttpStatus = null, 
         observed_url: snapshot.url,
       };
     }
-    await page.waitForTimeout(150);
+    const remainingMs = Math.max(1, deadline - Date.now());
+    await page.evaluate(ms => new Promise(resolve => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        observer?.disconnect();
+        clearTimeout(timer);
+        resolve();
+      };
+      const observer = typeof MutationObserver !== 'undefined' && document.body
+        ? new MutationObserver(() => done())
+        : null;
+      if (observer) {
+        observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true });
+      }
+      const timer = setTimeout(done, Math.min(25, ms));
+    }), remainingMs).catch(() => page.waitForTimeout(Math.min(25, remainingMs)));
     snapshot = await readSnapshot();
   }
 }

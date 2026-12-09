@@ -353,6 +353,7 @@ export async function discoverHiringCafeJobs({
   const observedJsonResponses = [];
   let apiCapturedResolve = null;
   const apiCapturedPromise = new Promise(resolve => { apiCapturedResolve = resolve; });
+  let apiPageResolve = null;
 
   const onResponse = async response => {
     try {
@@ -373,6 +374,8 @@ export async function discoverHiringCafeJobs({
       if (items.length > 0 && items.some(it => it && typeof it === 'object' && (it.apply_url || it.applyUrl || it.job_information || it.v5_processed_job_data))) {
         capturedApiItems.push(...items);
         apiCapturedResolve?.(true);
+        apiPageResolve?.(true);
+        apiPageResolve = null;
       }
     } catch {
       // Passive observer must never break navigation.
@@ -384,13 +387,16 @@ export async function discoverHiringCafeJobs({
     await page.goto(feedUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await Promise.race([
       apiCapturedPromise,
-      page.locator('[data-job-id], a[data-apply-url], a[href*="/job/"], a[href*="/viewjob/"], a:has-text("Apply Directly"), button:has-text("Apply Directly")').first()
+      page.locator('[data-job-id], a[data-apply-url], a[href*="/job/"], a[href*="/viewjob/"], a:has-text("Apply Directly"), button:has-text("Apply Directly"), input[type="password"], [class*="captcha" i], [id*="captcha" i]').first()
         .waitFor({ state: 'visible', timeout: 12000 })
         .catch(() => null),
     ]);
-    // Brief settle so any in-flight JSON parse callback completes.
+    // Brief event-driven settle so any in-flight JSON parse callback completes.
     if (capturedApiItems.length === 0) {
-      await page.waitForTimeout(300);
+      await Promise.race([
+        apiCapturedPromise,
+        new Promise(resolve => setTimeout(resolve, 150)),
+      ]);
     }
 
     let pagesScanned = 1;
@@ -398,6 +404,7 @@ export async function discoverHiringCafeJobs({
       for (let pageNum = 2; pageNum <= effectiveMaxPages; pageNum += 1) {
         if (capturedApiItems.length >= limit) break;
         const prevCount = capturedApiItems.length;
+        const pagePromise = new Promise(resolve => { apiPageResolve = resolve; });
         const loadMoreBtn = page.locator(
           'button:has-text("Load More"), button:has-text("Show more"), button:has-text("Next"), a:has-text("Next")',
         ).first();
@@ -407,7 +414,11 @@ export async function discoverHiringCafeJobs({
         } else {
           await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight)).catch(() => null);
         }
-        await page.waitForTimeout(900);
+        await Promise.race([
+          pagePromise,
+          new Promise(resolve => setTimeout(resolve, 1000)),
+        ]);
+        apiPageResolve = null;
         if (capturedApiItems.length <= prevCount) {
           break;
         }

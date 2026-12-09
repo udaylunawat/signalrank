@@ -238,6 +238,7 @@ test('Workday adapter: human sign-in handover, 6-step wizard, OpenRouter cache, 
       expectedTitle: 'Staff QA Automation Engineer',
       execute: true,
       atsMode: 'submit',
+      execute: true,
       batchId: env.batchId,
       resumePath: env.resumePath,
       resumeSha256: env.resumeSha256,
@@ -302,6 +303,7 @@ test('Workday adapter: draft mode aborts on Step 6 with ZERO POST and ZERO ledge
       expectedTitle: 'Staff QA Automation Engineer',
       execute: true,
       atsMode: 'draft',
+      execute: true,
       batchId: env.batchId,
       resumePath: env.resumePath,
       resumeSha256: env.resumeSha256,
@@ -432,6 +434,7 @@ test('Workday adapter distinguishes create_account and email_otp walls and suppo
       expectedTitle: 'Staff QA Automation Engineer',
       execute: true,
       atsMode: 'submit',
+      execute: true,
       simplifyMode: 'auto',
       batchId: env.batchId,
       resumePath: env.resumePath,
@@ -475,6 +478,7 @@ test('Workday adapter without requestHandover refuses sign-in wall and routes to
         expectedTitle: 'Staff QA Automation Engineer',
         execute: true,
         atsMode: 'submit',
+      execute: true,
         batchId: env.batchId,
         resumePath: env.resumePath,
         resumeSha256: env.resumeSha256,
@@ -533,6 +537,7 @@ test('P0-1 & P1-2: Workday draft mode fails closed on {} / null and invokes rate
       expectedTitle: 'Staff QA Automation Engineer',
       execute: true,
       atsMode: 'draft',
+      execute: true,
       batchId: env.batchId,
       resumePath: env.resumePath,
       resumeSha256: env.resumeSha256,
@@ -546,4 +551,192 @@ test('P0-1 & P1-2: Workday draft mode fails closed on {} / null and invokes rate
     },
   });
 
+});
+
+test('Workday + Shadow DOM Simplify Copilot: delayed clobber repair per step, isolated PDF, and draft vs submit mode', async t => {
+  const env = makeEnv(t);
+  let submittedPayload = null;
+
+  const attachRoute = await startLoopback(t, (_url, req, rawBody) => {
+    if (req.method === 'POST' && req.url.endsWith('/submit')) {
+      submittedPayload = JSON.parse(rawBody || '{}');
+      return { status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) };
+    }
+    return {
+      status: 200,
+      contentType: 'text/html',
+      body: `<!doctype html><html><body>
+      <main id="wd-root">
+        <h1>ML Engineer</h1>
+        <div id="step-1">
+          <label for="wd-email">Email Address</label>
+          <input id="wd-email" name="email" type="text" required />
+          <label for="wd-phone">Phone</label>
+          <input id="wd-phone" name="phone" type="text" required />
+          <input data-automation-id="file-upload-input-ref" type="file" />
+          <button data-automation-id="bottom-navigation-next-button" type="button">Next</button>
+        </div>
+        <div id="step-2" style="display:none">
+          <label for="wd-city">City</label>
+          <input id="wd-city" name="city" type="text" required />
+          <button data-automation-id="bottom-navigation-next-button" type="button">Submit</button>
+        </div>
+        <div data-automation-id="congratulationsPopup" style="display:none">Thank you for applying</div>
+      </main>
+      <div id="simplify-copilot-root"></div>
+      <script>
+        const host = document.getElementById('simplify-copilot-root');
+        const shadow = host.attachShadow({ mode: 'open' });
+        const btn = document.createElement('button');
+        btn.textContent = 'Autofill with Simplify';
+        btn.addEventListener('click', () => {
+          if (!window.__simplifyRanStep1) {
+            window.__simplifyRanStep1 = true;
+            document.getElementById('wd-email').value = 'ada@example.com';
+          }
+          const phoneInput = document.getElementById('wd-phone');
+          if (phoneInput && !window.__clobberListenerAttached) {
+            window.__clobberListenerAttached = true;
+            phoneInput.addEventListener('input', () => {
+              if (!window.__clobberedOnce && phoneInput.value === '+91-9000000002') {
+                window.__clobberedOnce = true;
+                document.getElementById('wd-email').value = 'CLOBBERED-BY-SIMPLIFY';
+              }
+            });
+          }
+        });
+        shadow.appendChild(btn);
+
+        document.querySelector('[data-automation-id="bottom-navigation-next-button"]').addEventListener('click', () => {
+          document.getElementById('step-1').style.display = 'none';
+          document.getElementById('step-2').style.display = 'block';
+        });
+        document.querySelector('#step-2 [data-automation-id="bottom-navigation-next-button"]').addEventListener('click', async () => {
+          await fetch('/submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              email: document.getElementById('wd-email').value,
+              phone: document.getElementById('wd-phone').value,
+              city: document.getElementById('wd-city').value,
+            }),
+          });
+          document.querySelector('[data-automation-id="congratulationsPopup"]').style.display = 'block';
+        });
+      </script>
+    </body></html>`,
+    };
+  });
+  const jobUrl = 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/ML-Engineer_101';
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  const page = await context.newPage();
+
+  const profile = {
+    first_name: 'Asha',
+    last_name: 'Test',
+    email: 'asha.test@example.invalid',
+    phone: '+91-9000000002',
+    city: 'San Francisco',
+  };
+  const draftRes = await runWorkday({
+    page,
+    ledgerPath: env.ledgerPath,
+    profile,
+    command: {
+      jobUrl,
+      expectedTitle: 'ML Engineer',
+      atsMode: 'draft',
+      execute: true,
+      simplifyMode: 'auto',
+      simplifyQuietWindowMs: 25,
+      simplifySettleTimeoutMs: 120,
+      batchId: env.batchId,
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+    requestHandover: async req => {
+      assert.equal(req.kind, 'review_before_submit');
+      return { action: 'abort' };
+    },
+  });
+  assert.equal(draftRes.status, 'draft_aborted');
+  assert.equal(draftRes.simplify_detected, true);
+  assert.equal(draftRes.simplify_assisted, true);
+  assert.equal(submittedPayload, null);
+
+  const submitRes = await runWorkday({
+    page,
+    ledgerPath: env.ledgerPath,
+    profile,
+    command: {
+      jobUrl,
+      expectedTitle: 'ML Engineer',
+      atsMode: 'submit',
+      execute: true,
+      simplifyMode: 'auto',
+      simplifyQuietWindowMs: 25,
+      simplifySettleTimeoutMs: 120,
+      batchId: env.batchId,
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(submitRes.status, 'submitted');
+  assert.equal(submitRes.simplify_detected, true);
+  assert.equal(submitRes.resume_upload.sha256, env.resumeSha256);
+  assert.equal(await page.evaluate(() => window.__clobberedOnce), true);
+  assert.equal(submittedPayload.email, 'asha.test@example.invalid');
+  assert.equal(submittedPayload.phone, '+91-9000000002');
+  assert.equal(submittedPayload.city, 'Bengaluru');
+});
+
+test('Non-Simplify Workday "Autofill with Resume" button is not confused with Simplify Copilot', async t => {
+  const env = makeEnv(t);
+  const attachRoute = await startLoopback(t, () => ({
+    status: 200,
+    contentType: 'text/html',
+    body: `<!doctype html><html><body>
+      <main>
+        <h1>ML Engineer</h1>
+        <button data-automation-id="autofillWithResume" type="button">Autofill with Resume</button>
+        <label for="wd-email">Email Address</label>
+        <input id="wd-email" name="email" type="text" required />
+        <input data-automation-id="file-upload-input-ref" type="file" />
+        <button data-automation-id="bottom-navigation-next-button" type="button">Submit</button>
+        <div data-automation-id="congratulationsPopup" style="display:none">Thank you for applying</div>
+      </main>
+      <script>
+        document.querySelector('[data-automation-id="bottom-navigation-next-button"]').addEventListener('click', () => {
+          document.querySelector('[data-automation-id="congratulationsPopup"]').style.display = 'block';
+        });
+      </script>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  const page = await context.newPage();
+
+  const res = await runWorkday({
+    page,
+    ledgerPath: env.ledgerPath,
+    profile: { first_name: 'Asha', last_name: 'Test', email: 'asha.test@example.invalid', phone: '+91-9000000002' },
+    command: {
+      jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/ML-Engineer_102',
+      expectedTitle: 'ML Engineer',
+      atsMode: 'submit',
+      execute: true,
+      simplifyMode: 'auto',
+      batchId: env.batchId,
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(res.status, 'submitted');
+  assert.equal(res.simplify_detected, false);
+  assert.equal(res.simplify_assisted, false);
 });

@@ -242,7 +242,7 @@ export async function run({
     const cookieBtn = page.locator('button[data-automation-id="legalNoticeAcceptButton"], button:has-text("Decline")').first();
     if (await cookieBtn.isVisible().catch(() => false)) {
       await cookieBtn.click().catch(() => null);
-      await page.waitForTimeout(250);
+      await cookieBtn.waitFor({ state: 'hidden', timeout: 500 }).catch(() => null);
     }
 
     await assertPageJobSuitability(page, {
@@ -339,7 +339,11 @@ export async function run({
         rateGovernor,
       });
 
-      const stepSimplify = await runCooperativeSimplifyAutofill(page, { mode: simplifyMode });
+      const stepSimplify = await runCooperativeSimplifyAutofill(page, {
+        mode: simplifyMode,
+        ...(command.simplifyQuietWindowMs !== undefined ? { quietWindowMs: command.simplifyQuietWindowMs } : {}),
+        ...(command.simplifySettleTimeoutMs !== undefined ? { settleTimeoutMs: command.simplifySettleTimeoutMs } : {}),
+      });
       simplifyDetected = simplifyDetected || stepSimplify.detected;
       simplifyAssisted = simplifyAssisted || stepSimplify.triggered;
       simplifyFilledCount += stepSimplify.filledFieldCount || 0;
@@ -363,7 +367,7 @@ export async function run({
             sha256: resume.sha256,
             shared_profile_asset: false,
           };
-          await page.waitForTimeout(250);
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))).catch(() => null);
         }
       }
 
@@ -631,9 +635,13 @@ export async function run({
           };
           page.on('response', onRes);
           try {
+            const postResponsePromise = page.waitForResponse(
+              res => res.request().method() === 'POST',
+              { timeout: 300 },
+            ).catch(() => null);
             await submitBtn.click();
             await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
-            await page.waitForTimeout(350);
+            await postResponsePromise;
           } finally {
             page.off('response', onRes);
           }
@@ -719,8 +727,13 @@ export async function run({
       }
 
       if (await nextBtn.isVisible().catch(() => false)) {
+        const prevSignature = await page.evaluate(() => `${location.href}::${(document.body?.innerText || '').slice(0, 300)}`).catch(() => '');
         await nextBtn.click();
-        await page.waitForTimeout(250);
+        await page.waitForFunction(
+          prev => `${location.href}::${(document.body?.innerText || '').slice(0, 300)}` !== prev,
+          prevSignature,
+          { timeout: 2500 },
+        ).catch(() => null);
         continue;
       }
 

@@ -289,6 +289,10 @@ export async function discoverOpeningsFirstJobs({
   page.setDefaultTimeout(15000);
 
   const capturedApiItems = [];
+  let apiCapturedResolve = null;
+  const apiCapturedPromise = new Promise(resolve => { apiCapturedResolve = resolve; });
+  let apiPageResolve = null;
+
   const onResponse = async response => {
     try {
       if (response.status() < 200 || response.status() >= 300) return;
@@ -298,6 +302,9 @@ export async function discoverOpeningsFirstJobs({
       const items = extractJobsFromJsonPayload(body);
       if (items.length > 0) {
         capturedApiItems.push(...items);
+        apiCapturedResolve?.(true);
+        apiPageResolve?.(true);
+        apiPageResolve = null;
       }
     } catch {
       // Passive observer only.
@@ -307,7 +314,18 @@ export async function discoverOpeningsFirstJobs({
   page.on('response', onResponse);
   try {
     await page.goto(feedUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await page.waitForTimeout(300);
+    await Promise.race([
+      apiCapturedPromise,
+      page.locator('[data-job-id], [data-testid="job-card"], article[class*="job" i], [class*="job-card" i], input[type="password"], [class*="captcha" i], [id*="captcha" i], h1, h2, form').first()
+        .waitFor({ state: 'visible', timeout: 12000 })
+        .catch(() => null),
+    ]);
+    if (capturedApiItems.length === 0) {
+      await Promise.race([
+        apiCapturedPromise,
+        new Promise(resolve => setTimeout(resolve, 100)),
+      ]);
+    }
 
     const gate = await detectOpeningsFirstGate(page);
     if (gate) {
@@ -341,6 +359,7 @@ export async function discoverOpeningsFirstJobs({
         if (capturedApiItems.length >= limit) break;
         const prevApiCount = capturedApiItems.length;
         const prevDomCount = prevApiCount === 0 ? await countDomCards() : 0;
+        const pagePromise = new Promise(resolve => { apiPageResolve = resolve; });
         const nextBtn = page.locator(
           'button:has-text("Load More"), button:has-text("Next"), a:has-text("Next")',
         ).first();
@@ -349,7 +368,18 @@ export async function discoverOpeningsFirstJobs({
         } else {
           await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight)).catch(() => null);
         }
-        await page.waitForTimeout(600);
+        await Promise.race([
+          pagePromise,
+          prevApiCount === 0
+            ? page.waitForFunction(
+                prev => document.querySelectorAll('[data-job-id], [data-testid="job-card"], article[class*="job" i], [class*="job-card" i]').length > prev,
+                prevDomCount,
+                { timeout: 1000 },
+              ).catch(() => null)
+            : new Promise(() => {}),
+          new Promise(resolve => setTimeout(resolve, 1000)),
+        ]);
+        apiPageResolve = null;
         const newApiCount = capturedApiItems.length;
         const newDomCount = newApiCount === 0 ? await countDomCards() : 0;
         if (newApiCount <= prevApiCount && newDomCount <= prevDomCount) break;

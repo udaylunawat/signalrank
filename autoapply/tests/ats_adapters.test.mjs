@@ -760,7 +760,7 @@ test('ATS engine detects Simplify extension overlay, repairs mid-fill field over
             fn.addEventListener('input', () => {
               if (!tamperedOnce && fn.value === 'Asha') {
                 tamperedOnce = true;
-                setTimeout(() => { fn.value = 'SIMPLIFY_OVERWRITE'; }, 20);
+                setTimeout(() => { fn.value = 'SIMPLIFY_OVERWRITE'; }, 10);
               }
             });
           </script>

@@ -1436,6 +1436,8 @@ export async function runAutonomousBatch({
           ...(command.handoverPostApply !== undefined ? { handoverPostApply: command.handoverPostApply } : {}),
           ...(command.atsMode !== undefined ? { atsMode: command.atsMode } : {}),
           ...(command.simplifyMode !== undefined ? { simplifyMode: command.simplifyMode } : {}),
+          ...(command.simplifyQuietWindowMs !== undefined ? { simplifyQuietWindowMs: command.simplifyQuietWindowMs } : {}),
+          ...(command.simplifySettleTimeoutMs !== undefined ? { simplifySettleTimeoutMs: command.simplifySettleTimeoutMs } : {}),
           ...(command.openRouterKey !== undefined ? { openRouterKey: command.openRouterKey } : {}),
           ...(command.openRouterFetcher !== undefined ? { openRouterFetcher: command.openRouterFetcher } : {}),
           ...(command.openRouterModelId !== undefined ? { openRouterModelId: command.openRouterModelId } : {}),
