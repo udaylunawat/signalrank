@@ -596,9 +596,9 @@ const ALLOWED_QA_SITES = new Set([
   'all', 'naukri', 'hirist', 'cutshort', 'instahyre',
   'hiringcafe', 'greenhouse', 'lever', 'ashby', 'workday',
 ]);
-const ALLOWED_QA_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'chip']);
+const ALLOWED_QA_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'select', 'combobox', 'toggle', 'chip']);
 const ALLOWED_OPENROUTER_PURPOSES = new Set(['facts', 'requirements', 'option_select']);
-const ALLOWED_OPENROUTER_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'select', 'chip']);
+const ALLOWED_OPENROUTER_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'select', 'combobox', 'toggle', 'chip']);
 const OPENROUTER_FACT_ID_RE = /^[_a-z][a-z0-9_]{0,63}$/i;
 const MAX_CACHE_ALIASES = 12;
 
