@@ -1315,6 +1315,10 @@ export async function runTier1AtsApplication({
       rateGovernor,
     });
     extensionOverlayDetected = extensionOverlayDetected || await detectExtensionOverlay(page);
+    if (extensionOverlayDetected && filledRecords.length > 0) {
+      // Allow any async extension mid-fill overwrite to surface before final pre-submit readback repair
+      await page.waitForTimeout(35);
+    }
     await verifyAndRepairFilledFields(page, filledRecords);
 
     const submitBtn = typeof hooks.submitLocator === 'function'
