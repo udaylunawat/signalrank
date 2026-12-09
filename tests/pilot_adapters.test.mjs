@@ -1,20 +1,13 @@
-import test, { after, before } from 'node:test';
+import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from '../autoapply/browser_runtime.mjs';
-import { browserOptions } from '../autoapply/browser_config.mjs';
+import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
 
 let sharedBrowser;
-before(async () => {
-  sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
-});
-after(async () => {
-  if (sharedBrowser) await sharedBrowser.close();
-});
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import {
   buildCollegeMatcher,
@@ -66,7 +59,7 @@ async function startLoopbackFixture(t, handler) {
     res.end(result.body ?? '');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  t.after(() => closeHttpServerFast(server));
   const port = server.address().port;
   return async (context, hosts) => {
     await context.route('**/*', async route => {
@@ -89,6 +82,14 @@ async function startLoopbackFixture(t, handler) {
 }
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
+
+describe('pilot adapters loopback suite', { concurrency: 6 }, () => {
+before(async () => {
+  sharedBrowser = await acquireTestBrowser();
+});
+after(async () => {
+  if (sharedBrowser) await sharedBrowser.close();
+});
 
 test('cutshort adapter supports preflight, pending onboarding guard, submit, and survey unconfirmed handling', async t => {
   // uses sharedBrowser
@@ -2253,4 +2254,5 @@ test('P1-16: cutshort post-apply questionnaire preserves DOM indices, accepts re
   assert.equal(report.submitted, false);
   const ledgerAfter = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
   assert.equal((ledgerAfter.saved_form_answers ?? []).length, 0);
+});
 });

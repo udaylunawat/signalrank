@@ -1,20 +1,13 @@
-import test, { after, before } from 'node:test';
+import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from '../autoapply/browser_runtime.mjs';
-import { browserOptions } from '../autoapply/browser_config.mjs';
+import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
 
 let sharedBrowser;
-before(async () => {
-  sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
-});
-after(async () => {
-  if (sharedBrowser) await sharedBrowser.close();
-});
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import { advancePilotBatch } from '../autoapply/pilot_guard.mjs';
 import { detectHumanGate } from '../autoapply/pilot_adapters/_shared.mjs';
@@ -68,7 +61,7 @@ async function startLoopbackFixture(t, handler) {
     res.end(result.body ?? '');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  t.after(() => closeHttpServerFast(server));
   const port = server.address().port;
   return async (context, hosts) => {
     await context.route('**/*', async route => {
@@ -91,6 +84,14 @@ async function startLoopbackFixture(t, handler) {
 }
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
+
+describe('human gates loopback suite', { concurrency: 4 }, () => {
+before(async () => {
+  sharedBrowser = await acquireTestBrowser();
+});
+after(async () => {
+  if (sharedBrowser) await sharedBrowser.close();
+});
 
 test('naukri login wall pauses via requestHandover, resumes, and submits the exact same job', async t => {
   // uses sharedBrowser
@@ -619,4 +620,5 @@ test('P1-20: detectHumanGate handles hidden/solved CAPTCHA, login/sign in to app
     <p>${jdFiller} You will test our security check pipeline and one-time password authentication flows.</p>
   `);
   assert.equal(await detectHumanGate(page, { site: 'hirist' }), null);
+});
 });

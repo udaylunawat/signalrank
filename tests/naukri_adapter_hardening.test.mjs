@@ -1,7 +1,6 @@
 import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from '../autoapply/browser_runtime.mjs';
-import { browserOptions } from '../autoapply/browser_config.mjs';
+import { acquireTestBrowser } from './_shared_browser.mjs';
 import {
   resolveOptionSelection,
   tryHandleChatbot,
@@ -111,7 +110,7 @@ test('P0-10: resolveOptionSelection blocks unlisted relocation city ("relocate t
 describe('naukri chatbot browser hardening', () => {
   let sharedBrowser;
   before(async () => {
-    sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
+    sharedBrowser = await acquireTestBrowser();
   });
   after(async () => {
     if (sharedBrowser) await sharedBrowser.close();

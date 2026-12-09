@@ -5,8 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from '../autoapply/browser_runtime.mjs';
-import { browserOptions } from '../autoapply/browser_config.mjs';
+import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import { classifyObservedPage } from '../autoapply/naukri.mjs';
 import {
@@ -62,7 +61,7 @@ async function startLoopbackRouter(t, handler) {
     res.end(result.body ?? '');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  t.after(() => closeHttpServerFast(server));
   const port = server.address().port;
   const attach = async (context, hosts) => {
     await context.route('**/*', async route => {
@@ -348,10 +347,10 @@ test('resolveExternalPortalRedirect handles static URL, popup tab, same-tab navi
   assert.equal(sameTabRes.targetPage, sameTabPage);
 });
 
-describe('loopback browser external portal handoffs', () => {
+describe('loopback browser external portal handoffs', { concurrency: 4 }, () => {
   let sharedBrowser;
   before(async () => {
-    sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
+    sharedBrowser = await acquireTestBrowser();
   });
   after(async () => {
     if (sharedBrowser) await sharedBrowser.close();

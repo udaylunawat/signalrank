@@ -1,12 +1,11 @@
-import test, { after, before } from 'node:test';
+import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from '../autoapply/browser_runtime.mjs';
-import { browserOptions } from '../autoapply/browser_config.mjs';
+import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
 import { run as runGreenhouse } from '../autoapply/pilot_adapters/greenhouse.mjs';
 import { run as runLever } from '../autoapply/pilot_adapters/lever.mjs';
 import { run as runAshby } from '../autoapply/pilot_adapters/ashby.mjs';
@@ -22,12 +21,6 @@ import {
 } from '../autoapply/pilot_adapters/_ats_engine.mjs';
 
 let sharedBrowser;
-before(async () => {
-  sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
-});
-after(async () => {
-  if (sharedBrowser) await sharedBrowser.close();
-});
 
 function makeResume(dir, name, content) {
   const path = join(dir, name);
@@ -87,7 +80,7 @@ async function startLoopback(t, handler) {
     res.end(out.body ?? '');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  t.after(() => closeHttpServerFast(server));
   const port = server.address().port;
   return async (context, hosts) => {
     await context.route('**/*', async route => {
@@ -117,6 +110,14 @@ async function startLoopback(t, handler) {
     });
   };
 }
+
+describe('ATS adapters loopback suite', { concurrency: 6 }, () => {
+before(async () => {
+  sharedBrowser = await acquireTestBrowser();
+});
+after(async () => {
+  if (sharedBrowser) await sharedBrowser.close();
+});
 
 test('Greenhouse adapter: React-Select, OpenRouter cache hit, reCAPTCHA pause/resume, EEO untouched, confirmation receipt', async t => {
   const env = makeEnv(t, { authorized: true });
@@ -1093,4 +1094,5 @@ test('P1-2, P1-8, P1-10, P1-11: rateGovernor acquire/telemetry, handover control
   assert.equal(consentHo.saveAnswer, false);
   const ledgerAfter = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
   assert.equal(ledgerAfter.saved_form_answers.length, 1, 'Essay and consent must NOT be auto-saved');
+});
 });

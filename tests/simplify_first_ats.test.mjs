@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from '../autoapply/browser_runtime.mjs';
+import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
 import {
   SIMPLIFY_EXTENSION_ID,
   browserOptions,
@@ -385,10 +385,10 @@ describe('Simplify Copilot & ATS pure-logic unit tests', () => {
   });
 });
 
-describe('Simplify-first Playwright 127.0.0.1 loopback integration tests', () => {
+describe('Simplify-first Playwright 127.0.0.1 loopback integration tests', { concurrency: 6 }, () => {
   let sharedBrowser;
   before(async () => {
-    sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
+    sharedBrowser = await acquireTestBrowser();
   });
   after(async () => {
     if (sharedBrowser) await sharedBrowser.close();
@@ -409,7 +409,7 @@ async function startLoopback(t, handler) {
     res.end(out.body ?? '');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  t.after(() => closeHttpServerFast(server));
   const port = server.address().port;
 
   return {

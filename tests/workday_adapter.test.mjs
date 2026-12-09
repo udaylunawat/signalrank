@@ -1,24 +1,17 @@
-import test, { after, before } from 'node:test';
+import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from '../autoapply/browser_runtime.mjs';
-import { browserOptions } from '../autoapply/browser_config.mjs';
+import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
 import { canonicalJob, upsertOpenRouterMapping } from '../autoapply/pilot_guard.mjs';
 import { computeFactKeysHash } from '../autoapply/openrouter_cache.mjs';
 import { buildAtsFacts } from '../autoapply/pilot_adapters/_ats_engine.mjs';
 import { run as runWorkday } from '../autoapply/pilot_adapters/workday.mjs';
 
 let sharedBrowser;
-before(async () => {
-  sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
-});
-after(async () => {
-  if (sharedBrowser) await sharedBrowser.close();
-});
 
 function makeEnv(t) {
   const dir = mkdtempSync(join(tmpdir(), 'workday-test-'));
@@ -70,7 +63,7 @@ async function startLoopback(t, handler) {
     res.end(out.body ?? '');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  t.after(() => closeHttpServerFast(server));
   const port = server.address().port;
   return async (context, hosts) => {
     await context.route('**/*', async route => {
@@ -199,6 +192,14 @@ test('canonicalJob supports Workday tenant subdomains cleanly', () => {
   const job = canonicalJob('workday', 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/Staff-QA_R101');
   assert.equal(job.key, 'workday:acme:Staff-QA_R101');
   assert.equal(job.url, 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/Staff-QA_R101');
+});
+
+describe('workday adapter loopback suite', { concurrency: 4 }, () => {
+before(async () => {
+  sharedBrowser = await acquireTestBrowser();
+});
+after(async () => {
+  if (sharedBrowser) await sharedBrowser.close();
 });
 
 test('Workday adapter: human sign-in handover, 6-step wizard, OpenRouter cache, EEO untouched, receipt', async t => {
@@ -417,4 +418,5 @@ test('P0-1 & P1-2: Workday draft mode fails closed on {} / null and invokes rate
   assert.equal(govCalls.attached, 1);
   assert.equal(govCalls.detached, 1);
   assert.equal(JSON.parse(readFileSync(env.ledgerPath, 'utf8')).playwright_attempts.length, 0);
+});
 });
