@@ -597,7 +597,7 @@ const ALLOWED_QA_SITES = new Set([
   'hiringcafe', 'greenhouse', 'lever', 'ashby', 'workday',
 ]);
 const ALLOWED_QA_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'chip']);
-const ALLOWED_OPENROUTER_PURPOSES = new Set(['facts', 'requirements']);
+const ALLOWED_OPENROUTER_PURPOSES = new Set(['facts', 'requirements', 'option_select']);
 const ALLOWED_OPENROUTER_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'select', 'chip']);
 const OPENROUTER_FACT_ID_RE = /^[_a-z][a-z0-9_]{0,63}$/i;
 const MAX_CACHE_ALIASES = 12;
@@ -1117,15 +1117,25 @@ export function recordSavedFormAnswerUse(ledgerPath, id, { alias = null, now = n
 export function upsertOpenRouterMapping(ledgerPath, {
   id,
   question,
+  question_sample,
   aliases,
   controlType,
+  control_type,
   options,
+  options_signature: optionsSignatureArg,
   factId,
+  fact_id,
   factKeysHash,
+  fact_keys_hash,
   site,
   purpose,
   modelId,
   pinned,
+  hit_count,
+  selected_option,
+  grounded_fact_keys,
+  grounded_fact_hash,
+  crystallized,
   negativeTtlMs = DEFAULT_NEGATIVE_CACHE_TTL_MS,
   now = new Date().toISOString(),
 } = {}) {
@@ -1142,8 +1152,9 @@ export function upsertOpenRouterMapping(ledgerPath, {
       if (!existing) throw Error(`Unknown OpenRouter mapping: ${id}`);
     }
 
-    const resolvedQuestion = question !== undefined
-      ? (typeof question === 'string' ? question.trim() : '')
+    const qInput = question !== undefined ? question : question_sample;
+    const resolvedQuestion = qInput !== undefined
+      ? (typeof qInput === 'string' ? qInput.trim() : '')
       : (existing ? existing.question_sample : '');
     if (!resolvedQuestion) throw Error('Question is required');
 
@@ -1157,20 +1168,25 @@ export function upsertOpenRouterMapping(ledgerPath, {
       throw Error(`Unsupported purpose: ${resolvedPurpose}`);
     }
 
-    const resolvedControlType = controlType !== undefined ? controlType : (existing ? existing.control_type : 'text');
+    const ctInput = controlType !== undefined ? controlType : control_type;
+    const resolvedControlType = ctInput !== undefined ? ctInput : (existing ? existing.control_type : 'text');
     if (typeof resolvedControlType !== 'string' || !ALLOWED_OPENROUTER_CONTROL_TYPES.has(resolvedControlType)) {
       throw Error(`Unsupported controlType: ${resolvedControlType}`);
     }
 
-    const resolvedFactId = factId !== undefined ? factId : (existing ? existing.fact_id : null);
+    const fidInput = factId !== undefined ? factId : fact_id;
+    const resolvedFactId = fidInput !== undefined ? fidInput : (existing ? existing.fact_id : null);
     if (resolvedFactId !== null && (typeof resolvedFactId !== 'string' || !OPENROUTER_FACT_ID_RE.test(resolvedFactId))) {
       throw Error(`Invalid factId: ${resolvedFactId}`);
     }
 
     const normalized_question = normalizeQuestionKey(resolvedQuestion);
-    const options_signature = options !== undefined
+    const resolvedOptionsSig = options !== undefined
       ? computeOptionsSignature(options)
-      : (existing ? (existing.options_signature ?? '') : '');
+      : (optionsSignatureArg !== undefined
+        ? String(optionsSignatureArg)
+        : (existing ? (existing.options_signature ?? '') : ''));
+    const options_signature = resolvedOptionsSig;
 
     if (!existing) {
       existing = list.find(item =>
@@ -1187,16 +1203,22 @@ export function upsertOpenRouterMapping(ledgerPath, {
       return structuredClone(existing);
     }
 
-    const resolvedFactKeysHash = resolvedFactId === null
-      ? (typeof factKeysHash === 'string' && factKeysHash
-        ? factKeysHash
+    const effectiveFactKeysHash = factKeysHash !== undefined ? factKeysHash : fact_keys_hash;
+    const isPositiveOptionSelect = resolvedPurpose === 'option_select'
+      && typeof selected_option === 'string'
+      && selected_option.trim().length > 0;
+    const isPositiveEntry = resolvedFactId !== null || isPositiveOptionSelect;
+
+    const resolvedFactKeysHash = !isPositiveEntry
+      ? (typeof effectiveFactKeysHash === 'string' && effectiveFactKeysHash
+        ? effectiveFactKeysHash
         : (existing && existing.fact_id === null && existing.fact_keys_hash
           ? existing.fact_keys_hash
           : computeFactKeysHash(ledger.candidate_facts || {})))
-      : (typeof factKeysHash === 'string' && factKeysHash ? factKeysHash : null);
+      : (typeof effectiveFactKeysHash === 'string' && effectiveFactKeysHash ? effectiveFactKeysHash : null);
 
-    const expires_at = resolvedFactId === null
-      ? (existing && existing.fact_id === null && existing.expires_at && factId === undefined
+    const expires_at = !isPositiveEntry
+      ? (existing && existing.fact_id === null && existing.expires_at && factId === undefined && fact_id === undefined
         ? existing.expires_at
         : new Date((Number.isFinite(nowMs) ? nowMs : Date.now()) + negativeTtlMs).toISOString())
       : null;
@@ -1218,6 +1240,10 @@ export function upsertOpenRouterMapping(ledgerPath, {
         updated_at: now,
         last_used_at: existing.last_used_at ?? null,
         expires_at,
+        ...(selected_option !== undefined ? { selected_option } : {}),
+        ...(Array.isArray(grounded_fact_keys) ? { grounded_fact_keys: [...grounded_fact_keys] } : {}),
+        ...(grounded_fact_hash !== undefined ? { grounded_fact_hash } : {}),
+        ...(crystallized !== undefined ? { crystallized: Boolean(crystallized) } : {}),
       });
       if (Array.isArray(aliases)) {
         for (const a of aliases) appendDistinctAlias(existing, a, resolvedQuestion);
@@ -1239,11 +1265,15 @@ export function upsertOpenRouterMapping(ledgerPath, {
       purpose: resolvedPurpose,
       model_id: modelId ?? null,
       pinned: Boolean(pinned),
-      hit_count: 0,
+      hit_count: Number.isFinite(hit_count) ? hit_count : 0,
       created_at: now,
       updated_at: now,
       last_used_at: null,
       expires_at,
+      ...(selected_option !== undefined ? { selected_option } : {}),
+      ...(Array.isArray(grounded_fact_keys) ? { grounded_fact_keys: [...grounded_fact_keys] } : {}),
+      ...(grounded_fact_hash !== undefined ? { grounded_fact_hash } : {}),
+      ...(crystallized !== undefined ? { crystallized: Boolean(crystallized) } : {}),
     };
     if (Array.isArray(aliases)) {
       for (const a of aliases) appendDistinctAlias(entry, a, resolvedQuestion);
@@ -1251,6 +1281,59 @@ export function upsertOpenRouterMapping(ledgerPath, {
     list.push(entry);
     enforceOpenRouterCacheLimit(ledger);
     return structuredClone(entry);
+  });
+}
+
+export function upsertCrystallizedRule(ledgerPath, rule = {}, { now = new Date().toISOString() } = {}) {
+  return mutate(ledgerPath, (ledger) => {
+    if (!Array.isArray(ledger.crystallized_rules)) ledger.crystallized_rules = [];
+    const list = ledger.crystallized_rules;
+    const normalized_question = rule.normalized_question || normalizeQuestionKey(rule.question_sample || rule.question || '');
+    const options_signature = rule.options_signature ?? '';
+    const site = rule.site || 'all';
+    const purpose = rule.purpose || 'option_select';
+    const control_type = rule.control_type || 'select';
+
+    let existing = rule.id ? list.find((item) => item && item.id === rule.id) : null;
+    if (!existing) {
+      existing = list.find((item) =>
+        item
+        && item.normalized_question === normalized_question
+        && (item.options_signature ?? '') === options_signature
+        && (item.site || 'all') === site
+        && (item.control_type || 'select') === control_type);
+    }
+
+    const sanitized = {
+      id: existing?.id || rule.id || randomUUID(),
+      question_sample: rule.question_sample || rule.question || existing?.question_sample || normalized_question,
+      normalized_question,
+      aliases: Array.isArray(rule.aliases) ? [...new Set(rule.aliases)] : (existing?.aliases || []),
+      control_type,
+      options_signature,
+      site,
+      purpose,
+      fact_id: rule.fact_id ?? existing?.fact_id ?? null,
+      selected_option: rule.selected_option ?? existing?.selected_option ?? null,
+      grounded_fact_keys: Array.isArray(rule.grounded_fact_keys) ? [...rule.grounded_fact_keys] : (existing?.grounded_fact_keys || []),
+      grounded_fact_hash: rule.grounded_fact_hash ?? existing?.grounded_fact_hash ?? '',
+      hit_count: Number.isFinite(rule.hit_count) ? rule.hit_count : (existing?.hit_count ?? 1),
+      conflict_count: Number.isFinite(rule.conflict_count) ? rule.conflict_count : (existing?.conflict_count ?? 0),
+      pinned: rule.pinned !== undefined ? Boolean(rule.pinned) : Boolean(existing?.pinned),
+      source: 'crystallized_openrouter',
+      updated_at: now,
+    };
+
+    if (existing) {
+      Object.assign(existing, sanitized);
+    } else {
+      list.push(sanitized);
+    }
+    if (list.length > 500) {
+      list.sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0));
+      ledger.crystallized_rules = list.slice(0, 500);
+    }
+    return structuredClone(sanitized);
   });
 }
 

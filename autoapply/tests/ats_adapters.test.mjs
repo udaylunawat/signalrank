@@ -1387,3 +1387,326 @@ test('Greenhouse async S3 resume upload (value cleared on change, filename rende
     await context.close();
   }
 });
+
+test('Lever leaveDraftOpen: true with inline .h-captcha fills form, uploads resume, sets inline_captcha_present: true, and full-page Cloudflare interstitial still blocks', async (t) => {
+  const env = makeEnv(t, { authorized: true });
+  const jobUrl = 'https://jobs.lever.co/acme/11111111-1111-4111-8111-111111111111';
+  const applyUrl = `${jobUrl}/apply`;
+  const routes = new Map([
+    [jobUrl, {
+      status: 200,
+      body: `<!doctype html><html><body><h1>Staff AI Engineer</h1><a href="${applyUrl}">Apply for this job</a></body></html>`,
+    }],
+    [applyUrl, {
+      status: 200,
+      body: `<!doctype html><html><body>
+        <h1>Staff AI Engineer</h1>
+        <form action="${applyUrl}" method="post">
+          <input type="file" name="resume" />
+          <label>Full Name <input type="text" name="name" id="name" required /></label>
+          <label>Email <input type="email" name="email" id="email" required /></label>
+          <label>Phone <input type="tel" name="phone" id="phone" required /></label>
+          <label>Location <input type="text" name="location" id="location" /></label>
+          <label>LinkedIn <input type="url" name="urls[LinkedIn]" id="linkedin" /></label>
+          <div class="h-captcha" data-sitekey="test-sitekey"></div>
+          <button type="submit">Submit application</button>
+        </form>
+      </body></html>`,
+    }],
+  ]);
+  const context = await sharedBrowser.newContext();
+  await context.route('**/*', (route) => {
+    const reqUrl = route.request().url().split('#')[0];
+    if (routes.has(reqUrl)) {
+      const hit = routes.get(reqUrl);
+      return route.fulfill({ status: hit.status, contentType: 'text/html', body: hit.body });
+    }
+    return route.abort();
+  });
+  try {
+    const res = await runLever({
+      context,
+      ledgerPath: env.ledgerPath,
+      command: {
+        jobUrl,
+        expectedTitle: 'Staff AI Engineer',
+        atsMode: 'draft',
+        leaveDraftOpen: true,
+        execute: true,
+        batchId: env.batchId,
+        resumePath: env.resume.path,
+        resumeSha256: env.resume.sha256,
+      },
+    });
+    assert.equal(res.status, 'draft_ready');
+    assert.equal(res.submitted, false);
+    assert.equal(res.tab_kept_open, true);
+    assert.equal(res.inline_captcha_present, true);
+    assert.ok(res.resume_upload?.sha256);
+    const page = context.pages()[0];
+    assert.equal(await page.locator('#name').inputValue(), 'Asha Test');
+    assert.equal(await page.locator('#email').inputValue(), 'asha.test@example.invalid');
+  } finally {
+    await context.close();
+  }
+
+  // Full-page Cloudflare interstitial (<2 form inputs) must still block!
+  const cfUrl = 'https://jobs.lever.co/acme/22222222-2222-4222-8222-222222222222/apply';
+  const contextCf = await sharedBrowser.newContext();
+  await contextCf.route('**/*', (route) => {
+    const reqUrl = route.request().url().split('#')[0];
+    if (reqUrl === cfUrl) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        body: `<!doctype html><html><body><h1>Just a moment...</h1><div class="cf-turnstile"></div></body></html>`,
+      });
+    }
+    return route.abort();
+  });
+  try {
+    await assert.rejects(
+      () => runLever({
+        context: contextCf,
+        ledgerPath: env.ledgerPath,
+        command: {
+          jobUrl: cfUrl,
+          expectedTitle: 'Staff AI Engineer',
+          atsMode: 'draft',
+          leaveDraftOpen: true,
+          execute: true,
+          batchId: env.batchId,
+          resumePath: env.resume.path,
+          resumeSha256: env.resume.sha256,
+        },
+      }),
+      /captcha verification or login is required|Account creation or Tier-2 ATS wall detected/i,
+    );
+  } finally {
+    await contextCf.close();
+  }
+});
+
+test('resolveAtsDeterministicField handles city yes/no, extended source phrasings, and current/expected compensation', async () => {
+  const facts = {
+    city: 'Pune',
+    current_ctc_lpa: 24,
+    expected_ctc_lpa: 40,
+  };
+  const puneRes = await resolveAtsDeterministicField(
+    { label: 'Are you currently located in Pune?', type: 'select', options: ['Yes', 'No'] },
+    facts,
+  );
+  assert.equal(puneRes?.value, 'Yes');
+
+  const londonRes = await resolveAtsDeterministicField(
+    { label: 'Are you currently located in London?', type: 'select', options: ['Yes', 'No'] },
+    facts,
+  );
+  assert.equal(londonRes, null);
+
+  const sourceRes = await resolveAtsDeterministicField(
+    { label: 'How did you learn about this position', type: 'text' },
+    facts,
+  );
+  assert.equal(sourceRes?.value, 'HiringCafe');
+
+  const currComp = await resolveAtsDeterministicField(
+    { label: 'Please provide your current/last compensation details', type: 'text' },
+    facts,
+  );
+  assert.equal(currComp?.value, '24 LPA');
+
+  const expComp = await resolveAtsDeterministicField(
+    { label: 'What are your compensation expectations', type: 'text' },
+    facts,
+  );
+  assert.equal(expComp?.value, '40 LPA');
+});
+
+test('Progressive Crystallization end-to-end across 3 Greenhouse runs (cold LLM -> warm cache -> offline crystallized rule)', async (t) => {
+  const env = makeEnv(t, { authorized: true });
+  let llmCalls = 0;
+  const mockFetcher = async (_url, opts) => {
+    llmCalls += 1;
+    const body = JSON.parse(opts?.body || '{}');
+    const userMsg = body.messages?.find((m) => m.role === 'user')?.content || '';
+    const parsedUser = (() => { try { return JSON.parse(userMsg); } catch { return {}; } })();
+    const targetFieldId = parsedUser?.fields?.[0]?.field_id || parsedUser?.fields?.[0]?.id || 'commute_q';
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              resolutions: [{
+                field_id: targetFieldId,
+                mode: 'option_select',
+                selected_option: 'Yes',
+                grounded_fact_keys: ['city'],
+                confidence: 0.95,
+              }],
+            }),
+          },
+        }],
+      }),
+    };
+  };
+
+  const makePageHtml = () => `<!doctype html><html><body>
+    <h1>Staff AI Engineer</h1>
+    <form action="https://job-boards.greenhouse.io/acme/jobs/777" method="post">
+      <input type="file" id="resume" name="resume" />
+      <label>Full Name <input type="text" id="full_name" name="full_name" required /></label>
+      <label>Email <input type="email" id="email" name="email" required /></label>
+      <label>Are you open to working in Bengaluru?
+        <select id="commute_q" name="commute_q" required>
+          <option value="">Select...</option>
+          <option value="Yes">Yes</option>
+          <option value="No">No</option>
+        </select>
+      </label>
+      <button type="submit">Submit application</button>
+    </form>
+  </body></html>`;
+
+  const runOnce = async (jobId, { apiKey, fetcher }) => {
+    const jobUrl = `https://job-boards.greenhouse.io/acme/jobs/${jobId}`;
+    const context = await sharedBrowser.newContext();
+    await context.route('**/*', (route) => {
+      const reqUrl = route.request().url().split('#')[0];
+      if (reqUrl === jobUrl) {
+        return route.fulfill({ status: 200, contentType: 'text/html', body: makePageHtml() });
+      }
+      return route.abort();
+    });
+    try {
+      return await runGreenhouse({
+        context,
+        ledgerPath: env.ledgerPath,
+        command: {
+          jobUrl,
+          expectedTitle: 'Staff AI Engineer',
+          atsMode: 'draft',
+          leaveDraftOpen: true,
+          execute: true,
+          batchId: env.batchId,
+          resumePath: env.resume.path,
+          resumeSha256: env.resume.sha256,
+          openRouterApiKey: apiKey,
+          openRouterFetcher: fetcher,
+        },
+      });
+    } finally {
+      await context.close();
+    }
+  };
+
+  // Run 1: Cold LLM call
+  const r1 = await runOnce('7771', { apiKey: 'test-or-key', fetcher: mockFetcher });
+  assert.equal(r1.status, 'draft_ready', `r1 stats=${JSON.stringify(r1.crystallization_stats)} unresolved=${JSON.stringify(r1.unresolved_required)}`);
+  assert.equal(llmCalls, 1);
+  assert.equal(r1.crystallization_stats?.llm_calls, 1);
+
+  // Run 2: Warm cache hit -> promotes to ledger.crystallized_rules
+  const r2 = await runOnce('7772', { apiKey: 'test-or-key', fetcher: mockFetcher });
+  assert.equal(r2.status, 'draft_ready', `r2 stats=${JSON.stringify(r2.crystallization_stats)} unresolved=${JSON.stringify(r2.unresolved_required)}`);
+  assert.equal(llmCalls, 1);
+  assert.equal(r2.crystallization_stats?.cache_hits, 1);
+  assert.equal(r2.crystallization_stats?.promoted_count, 1);
+  const diskLedger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  assert.equal(diskLedger.crystallized_rules?.length, 1);
+
+  // Run 3: Offline crystallized rule (apiKey: '')
+  const r3 = await runOnce('7773', { apiKey: '', fetcher: mockFetcher });
+  assert.equal(r3.status, 'draft_ready');
+  assert.equal(llmCalls, 1);
+  assert.equal(r3.crystallization_stats?.crystallized_hits, 1);
+});
+
+test('Lever leaveDraftOpen: true still blocks login wall with .h-captcha and Cloudflare interstitial with hidden inputs', async (t) => {
+  const env = makeEnv(t, { authorized: true });
+  const loginUrl = 'https://jobs.lever.co/acme/33333333-3333-4333-8333-333333333333/apply';
+  const ctxLogin = await sharedBrowser.newContext();
+  await ctxLogin.route('**/*', (route) => {
+    const reqUrl = route.request().url().split('#')[0];
+    if (reqUrl === loginUrl) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        body: `<!doctype html><html><body>
+          <form>
+            <input type="email" name="email" />
+            <input type="password" name="password" />
+            <div class="h-captcha"></div>
+            <button type="submit">Sign In</button>
+          </form>
+        </body></html>`,
+      });
+    }
+    return route.abort();
+  });
+  try {
+    await assert.rejects(
+      () => runLever({
+        context: ctxLogin,
+        ledgerPath: env.ledgerPath,
+        command: {
+          jobUrl: loginUrl,
+          expectedTitle: 'Staff AI Engineer',
+          atsMode: 'draft',
+          leaveDraftOpen: true,
+          execute: true,
+          batchId: env.batchId,
+          resumePath: env.resume.path,
+          resumeSha256: env.resume.sha256,
+        },
+      }),
+      /captcha verification or login is required|Account creation or Tier-2 ATS wall detected/i,
+    );
+  } finally {
+    await ctxLogin.close();
+  }
+
+  const hiddenCfUrl = 'https://jobs.lever.co/acme/44444444-4444-4444-8444-444444444444/apply';
+  const ctxHidden = await sharedBrowser.newContext();
+  await ctxHidden.route('**/*', (route) => {
+    const reqUrl = route.request().url().split('#')[0];
+    if (reqUrl === hiddenCfUrl) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        body: `<!doctype html><html><head><title>Just a moment...</title></head><body>
+          <div class="cf-turnstile"></div>
+          <form style="display:none">
+            <input type="text" name="name" />
+            <input type="email" name="email" />
+          </form>
+        </body></html>`,
+      });
+    }
+    return route.abort();
+  });
+  try {
+    await assert.rejects(
+      () => runLever({
+        context: ctxHidden,
+        ledgerPath: env.ledgerPath,
+        command: {
+          jobUrl: hiddenCfUrl,
+          expectedTitle: 'Staff AI Engineer',
+          atsMode: 'draft',
+          leaveDraftOpen: true,
+          execute: true,
+          batchId: env.batchId,
+          resumePath: env.resume.path,
+          resumeSha256: env.resume.sha256,
+        },
+      }),
+      /captcha verification or login is required|Account creation or Tier-2 ATS wall detected/i,
+    );
+  } finally {
+    await ctxHidden.close();
+  }
+});

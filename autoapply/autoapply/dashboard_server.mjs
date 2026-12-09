@@ -395,7 +395,9 @@ function buildOpenRouterCacheStats(entries) {
   let totalHitsSaved = 0;
   for (const entry of list) {
     if (!entry || typeof entry !== 'object') continue;
-    if (typeof entry.fact_id === 'string' && entry.fact_id.trim().length > 0) {
+    const hasFactId = typeof entry.fact_id === 'string' && entry.fact_id.trim().length > 0;
+    const hasSelectedOpt = typeof entry.selected_option === 'string' && entry.selected_option.trim().length > 0;
+    if (hasFactId || hasSelectedOpt) {
       positive += 1;
     } else {
       negative += 1;
@@ -453,6 +455,10 @@ function buildStatePayload({
     run_status: runStatus
       ? { ...runStatus, portals: runStatus.portals ? { ...runStatus.portals } : {} }
       : null,
+    crystallization: {
+      rules_count: Array.isArray(ledger?.crystallized_rules) ? ledger.crystallized_rules.length : 0,
+      mappings_count: Array.isArray(ledger?.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache.length : 0,
+    },
   };
 }
 
@@ -873,6 +879,10 @@ export async function startDashboardServer({
           ...summary,
           simplifyDetected,
           simplifyAssistedCount,
+          crystallization: {
+            rules_count: Array.isArray(ledger?.crystallized_rules) ? ledger.crystallized_rules.length : 0,
+            mappings_count: Array.isArray(ledger?.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache.length : 0,
+          },
         });
         return;
       }

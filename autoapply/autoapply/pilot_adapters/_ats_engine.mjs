@@ -7,12 +7,14 @@ import {
 } from '../form_answers.mjs';
 import { mapUnfamiliar } from '../generic_autofill.mjs';
 import { computeFactKeysHash } from '../openrouter_cache.mjs';
+import { resolveFieldsWithProgressiveCrystallization } from '../crystallizer.mjs';
 import {
   claimPilotAttempt,
   recordOpenRouterMappingHit,
   recordSavedFormAnswerUse,
   updatePilotAttempt,
   upsertAssistedAtsQueueItems,
+  upsertCrystallizedRule,
   upsertOpenRouterMapping,
   upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
@@ -23,6 +25,7 @@ import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
   normalize,
+  detectHumanGate,
   pauseForHumanGate,
   reviewedResume,
   validatePilotRun,
@@ -218,6 +221,19 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
       return { value: atsFacts.work_authorization, source: 'deterministic_ats:work_authorization' };
     }
   }
+  if (/\b(?:are\s+you\s+(?:currently\s+)?(?:located|based)\s+in|do\s+you\s+(?:currently\s+)?live\s+in)\b/i.test(label) &&
+      atsFacts.city) {
+    const cityToken = String(atsFacts.city).trim().toLowerCase();
+    const escapedCity = cityToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (cityToken && new RegExp(`\\b${escapedCity}\\b`, 'i').test(label)) {
+      if (isOptionControl) {
+        const opt = matchYesNoOption(field.options, 'Yes');
+        if (opt) return { value: opt, source: 'deterministic_ats:city_match' };
+      } else {
+        return { value: 'Yes', source: 'deterministic_ats:city_match' };
+      }
+    }
+  }
   if (/\b(?:location|current\s*city|city\s*of\s*residence|where\s*are\s*you\s*based)\b/i.test(label) &&
       !/relocat/i.test(label) && atsFacts.city) {
     if (isOptionControl) {
@@ -230,7 +246,7 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
       return { value: atsFacts.city, source: 'deterministic_ats:city' };
     }
   }
-  if ((/\b(?:how\s+did\s+you\s+hear|where\s+did\s+you\s+hear|referral\s*source|application\s*source|job\s*source)\b/i.test(label) || /^source\b/i.test(label)) &&
+  if ((/\b(?:how\s+did\s+you\s+(?:hear|learn|find\s+out)|where\s+did\s+you\s+hear|referral\s*source|application\s*source|job\s*source)\b/i.test(label) || /^source\b/i.test(label)) &&
       !/open\s*source|code|data|fund|income|name|email|referr(?:er|ed\s+by)/i.test(label)) {
     const preferredSources = ['HiringCafe', 'Job Board', 'Online Job Board', 'Website', 'Other'];
     if (isOptionControl) {
@@ -241,6 +257,23 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
     } else {
       return { value: 'HiringCafe', source: 'deterministic_ats:source' };
     }
+  }
+  if (!isOptionControl &&
+      /\b(?:current|last|present)\b.*\b(?:compensation|ctc|salary|pay)\b/i.test(label) &&
+      !/expected|expectation/i.test(label) &&
+      atsFacts.current_ctc_lpa != null && String(atsFacts.current_ctc_lpa).trim() !== '') {
+    const val = field.inputType === 'number'
+      ? String(atsFacts.current_ctc_lpa).trim()
+      : `${String(atsFacts.current_ctc_lpa).trim()} LPA`;
+    return { value: val, source: 'deterministic_ats:current_ctc_lpa' };
+  }
+  if (!isOptionControl &&
+      (/\b(?:expected|expectation|desired|target)\b.*\b(?:compensation|ctc|salary|pay)\b|\bcompensation\s+expectations?\b/i.test(label)) &&
+      atsFacts.expected_ctc_lpa != null && String(atsFacts.expected_ctc_lpa).trim() !== '') {
+    const val = field.inputType === 'number'
+      ? String(atsFacts.expected_ctc_lpa).trim()
+      : `${String(atsFacts.expected_ctc_lpa).trim()} LPA`;
+    return { value: val, source: 'deterministic_ats:expected_ctc_lpa' };
   }
   if (/\bcountry(?:\s*\/\s*region)?\b/i.test(label) &&
       !/\b(?:code|citizen|birth|visa|authori[sz]|passport|tax|sponsor|legal|permit|eligib|relocat|previous|former)/i.test(label)) {
@@ -920,13 +953,41 @@ export async function runTier1AtsApplication({
     }
 
     // 2. Human gate check (CAPTCHA / reCAPTCHA / hCaptcha / Cloudflare Turnstile)
-    const preGate = await pauseForHumanGate(page, {
-      site,
-      stage: 'pre_fill',
-      jobUrl: command.jobUrl,
-      requestHandover,
-      rateGovernor,
-    });
+    let inlineCaptchaPresent = false;
+    let preGate = { triggered: false };
+    const allowInlineCaptchaDraft = async () => {
+      if (!(leaveDraftOpen && atsMode === 'draft')) return false;
+      const gate = await detectHumanGate(page, { site });
+      if (!gate || gate.kind !== 'captcha') return false;
+      const hasOpenForm = await page.evaluate(() => {
+        if (/just a moment|attention required|checking your browser/i.test(document.title || '')) {
+          return false;
+        }
+        const isVisible = (el) => {
+          const style = window.getComputedStyle(el);
+          return el.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+        };
+        const visiblePasswords = Array.from(document.querySelectorAll('input[type="password"]')).some(isVisible);
+        if (visiblePasswords) return false;
+        const inputs = Array.from(
+          document.querySelectorAll('form input:not([type="hidden"]):not([type="password"]):not([type="submit"]):not([type="button"]), form textarea, form select'),
+        );
+        return inputs.filter(isVisible).length >= 2;
+      }).catch(() => false);
+      if (!hasOpenForm) return false;
+      inlineCaptchaPresent = true;
+      return true;
+    };
+
+    if (!(await allowInlineCaptchaDraft())) {
+      preGate = await pauseForHumanGate(page, {
+        site,
+        stage: 'pre_fill',
+        jobUrl: command.jobUrl,
+        requestHandover,
+        rateGovernor,
+      });
+    }
 
     // 3. Adapter-specific preparation (e.g. click Apply tab on Ashby/Greenhouse or navigate to /apply on Lever)
     if (typeof hooks.prepareForm === 'function') {
@@ -948,13 +1009,15 @@ export async function runTier1AtsApplication({
       throw Error(`Account creation or Tier-2 ATS wall detected (${postOpenWall.reason}); routed to assisted queue`);
     }
 
-    await pauseForHumanGate(page, {
-      site,
-      stage: 'form_ready',
-      jobUrl: command.jobUrl,
-      requestHandover,
-      rateGovernor,
-    });
+    if (!(await allowInlineCaptchaDraft())) {
+      await pauseForHumanGate(page, {
+        site,
+        stage: 'form_ready',
+        jobUrl: command.jobUrl,
+        requestHandover,
+        rateGovernor,
+      });
+    }
 
     // 4. Suitability gate (min salary / excluded company / title / contract / experience)
     await assertPageJobSuitability(page, {
@@ -1111,7 +1174,41 @@ export async function runTier1AtsApplication({
       unresolvedForOpenRouter.push(field);
     }
 
-    // Tier 3: Zero-PII OpenRouter Semantic Cache (works offline when cached, or calls OpenRouter if key provided)
+    // Tier 3A: Progressive OpenRouter Crystallization (crystallized rules -> warm cache -> grounded LLM)
+    const effectiveOpenRouterKey = command.openRouterApiKey ?? command.openRouterKey ?? process.env.OPENROUTER_API_KEY ?? '';
+    let crystallizationStats = null;
+    if (unresolvedForOpenRouter.length > 0) {
+      const crystRes = await resolveFieldsWithProgressiveCrystallization({
+        fields: unresolvedForOpenRouter.map((f) => ({ ...f, id: f.fieldId || f.id })),
+        atsFacts,
+        site,
+        jobContext: { title: command.expectedTitle },
+        crystallizedRules: Array.isArray(ledger.crystallized_rules) ? ledger.crystallized_rules : [],
+        openRouterMappings: Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [],
+        apiKey: effectiveOpenRouterKey,
+        ...(typeof command.openRouterFetcher === 'function' ? { fetcher: command.openRouterFetcher } : {}),
+        ...(command.openRouterEndpoint ? { endpoint: command.openRouterEndpoint } : {}),
+        onCacheHit: (hit, field) => recordOpenRouterMappingHit(ledgerPath, hit.id, { alias: field?.label }),
+        onCacheUpsert: (entry) => upsertOpenRouterMapping(ledgerPath, entry),
+        onRulePromote: (rule) => upsertCrystallizedRule(ledgerPath, rule),
+      });
+      crystallizationStats = crystRes.stats;
+      for (const [fieldId, res] of crystRes.resolved.entries()) {
+        const resolvedSource = res.source === 'openrouter_cache' && res.groundedFactKeys?.length === 1
+          ? `openrouter_cache:${res.groundedFactKeys[0]}`
+          : res.source;
+        pendingResolutions.set(fieldId, { value: res.value, source: resolvedSource });
+      }
+      if (crystRes.resolved.size > 0) {
+        unresolvedForOpenRouter.splice(
+          0,
+          unresolvedForOpenRouter.length,
+          ...unresolvedForOpenRouter.filter((f) => !crystRes.resolved.has(f.fieldId)),
+        );
+      }
+    }
+
+    // Tier 3B: Zero-PII OpenRouter Semantic Cache (works offline when cached, or calls OpenRouter if key provided)
     if (unresolvedForOpenRouter.length > 0 && Object.keys(openRouterRegistry).length > 0) {
       const cacheEntries = Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [];
       const mapped = await mapUnfamiliar(
@@ -1123,7 +1220,7 @@ export async function runTier1AtsApplication({
         })),
         openRouterRegistry,
         {
-          key: command.openRouterKey || process.env.OPENROUTER_API_KEY || '',
+          key: effectiveOpenRouterKey,
           fetcher: command.openRouterFetcher,
           modelId: command.openRouterModelId,
           cacheEntries,
@@ -1271,6 +1368,7 @@ export async function runTier1AtsApplication({
           ats_mode: 'draft',
           submitted: false,
           tab_kept_open: true,
+          inline_captcha_present: inlineCaptchaPresent,
           extension_overlay_detected: extensionOverlayDetected,
           simplify_detected: Boolean(simplifyResult?.detected || extensionOverlayDetected),
           simplify_assisted: Boolean(simplifyResult?.triggered),
@@ -1280,6 +1378,7 @@ export async function runTier1AtsApplication({
           unresolved_required: unresolvedRequired,
           skipped_optional: skippedOptional,
           resume_upload: resumeUpload,
+          crystallization_stats: crystallizationStats,
         };
       }
       if (typeof requestHandover !== 'function') {
@@ -1315,6 +1414,7 @@ export async function runTier1AtsApplication({
           filled_fields: filledSummary,
           skipped_optional: skippedOptional,
           resume_upload: resumeUpload,
+          crystallization_stats: crystallizationStats,
         };
       }
       // Upload isolated resume ONLY after explicit approval, then repair any auto-parser overwrite

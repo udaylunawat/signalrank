@@ -24,6 +24,42 @@ export function computeFactKeysHash(facts) {
   return createHash('sha256').update(keys.join('|')).digest('hex');
 }
 
+function serializeFactValueForHash(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map(v => normalizeSpaces(v).toLowerCase()).join(',');
+  }
+  if (raw && typeof raw === 'object') {
+    const entries = Object.keys(raw)
+      .sort()
+      .map(subKey => `${subKey}:${serializeFactValueForHash(raw[subKey])}`);
+    return `{${entries.join(',')}}`;
+  }
+  return normalizeSpaces(raw).toLowerCase();
+}
+
+function isNonEmptyFactValue(raw) {
+  if (raw === null || raw === undefined) return false;
+  if (Array.isArray(raw)) return raw.length > 0;
+  if (typeof raw === 'object') return Object.keys(raw).length > 0;
+  return normalizeSpaces(raw).length > 0;
+}
+
+/**
+ * Computes a deterministic SHA-256 hex digest of sorted `keys` with their
+ * normalized values in `facts` (`k=normalizedVal`).
+ */
+export function computeGroundedFactHash(facts, keys) {
+  const safeFacts = facts && typeof facts === 'object' && !Array.isArray(facts) ? facts : {};
+  const uniqueKeys = Array.isArray(keys)
+    ? [...new Set(keys.filter(k => typeof k === 'string' && k.trim().length > 0).map(k => k.trim()))].sort()
+    : [];
+  const pairs = uniqueKeys.map(k => {
+    const raw = Object.hasOwn(safeFacts, k) ? safeFacts[k] : '';
+    return `${k}=${serializeFactValueForHash(raw)}`;
+  });
+  return createHash('sha256').update(pairs.join('|')).digest('hex');
+}
+
 /**
  * Computes a deterministic SHA-256 hex digest of normalized, sorted option labels,
  * or `''` when options are empty or not an array.
@@ -118,6 +154,14 @@ export function lookupCachedFactMapping(cacheEntries, {
     const entryOptionsSig = typeof entry.options_signature === 'string' ? entry.options_signature : '';
     if (entryOptionsSig !== targetOptionsSig) return false;
 
+    if (purposeLower === 'option_select' && typeof entry.selected_option === 'string' && entry.selected_option.trim().length > 0) {
+      if (!Array.isArray(entry.grounded_fact_keys) || entry.grounded_fact_keys.length === 0) return false;
+      if (typeof entry.grounded_fact_hash !== 'string' || !entry.grounded_fact_hash) return false;
+      const allPresent = entry.grounded_fact_keys.every(k => typeof k === 'string' && Object.hasOwn(safeFacts, k) && isNonEmptyFactValue(safeFacts[k]));
+      if (!allPresent) return false;
+      return computeGroundedFactHash(safeFacts, entry.grounded_fact_keys) === entry.grounded_fact_hash;
+    }
+
     if (entry.fact_id !== null && entry.fact_id !== undefined) {
       return typeof entry.fact_id === 'string' && Object.hasOwn(safeFacts, entry.fact_id);
     }
@@ -147,8 +191,8 @@ export function lookupCachedFactMapping(cacheEntries, {
     const bSpec = String(b.site ?? 'all').toLowerCase() === siteLower && siteLower !== 'all' ? 1 : 0;
     if (aSpec !== bSpec) return bSpec - aSpec;
 
-    const aPos = a.fact_id !== null ? 1 : 0;
-    const bPos = b.fact_id !== null ? 1 : 0;
+    const aPos = (a.fact_id !== null && a.fact_id !== undefined) || (typeof a.selected_option === 'string' && a.selected_option.length > 0) ? 1 : 0;
+    const bPos = (b.fact_id !== null && b.fact_id !== undefined) || (typeof b.selected_option === 'string' && b.selected_option.length > 0) ? 1 : 0;
     if (aPos !== bPos) return bPos - aPos;
 
     const aHits = Number.isFinite(a.hit_count) ? a.hit_count : 0;
@@ -158,12 +202,17 @@ export function lookupCachedFactMapping(cacheEntries, {
     return String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? ''));
   });
 
+  const isNegativeEntry = entry => entry.fact_id === null && !(typeof entry.selected_option === 'string' && entry.selected_option.length > 0);
+
   const makeHit = (entry, matchType, score) => ({
     hit: true,
     id: entry.id,
-    factId: entry.fact_id,
+    factId: entry.fact_id ?? null,
+    selectedOption: entry.selected_option ?? null,
+    groundedFactKeys: Array.isArray(entry.grounded_fact_keys) ? entry.grounded_fact_keys : [],
+    crystallized: Boolean(entry.crystallized),
     matchType,
-    negative: entry.fact_id === null,
+    negative: isNegativeEntry(entry),
     score,
     entry,
   });
@@ -180,7 +229,7 @@ export function lookupCachedFactMapping(cacheEntries, {
   // Pass 2: Containment (positive entries only, norm.length >= 10, substring containment, no polarity conflict)
   if (normalizedTarget.length >= 10) {
     for (const entry of eligible) {
-      if (entry.fact_id === null) continue;
+      if (isNegativeEntry(entry)) continue;
       for (const candidate of entryCandidateQuestions(entry)) {
         if (!candidate.norm || candidate.norm.length < 10) continue;
         if (normalizedTarget.includes(candidate.norm) || candidate.norm.includes(normalizedTarget)) {
@@ -198,7 +247,7 @@ export function lookupCachedFactMapping(cacheEntries, {
     let bestHit = null;
     let bestScore = 0;
     for (const entry of eligible) {
-      if (entry.fact_id === null) continue;
+      if (isNegativeEntry(entry)) continue;
       for (const candidate of entryCandidateQuestions(entry)) {
         const candidateTokens = tokenizeForFuzzyMatch(candidate.polarityText);
         if (candidateTokens.size < 2) continue;

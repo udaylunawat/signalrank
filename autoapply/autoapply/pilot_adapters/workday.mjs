@@ -3,12 +3,14 @@ import { createCredentialVault, generateStrongAtsPassword } from '../credential_
 import { findSavedFormAnswer } from '../form_answers.mjs';
 import { mapUnfamiliar } from '../generic_autofill.mjs';
 import { computeFactKeysHash } from '../openrouter_cache.mjs';
+import { resolveFieldsWithProgressiveCrystallization } from '../crystallizer.mjs';
 import {
   claimPilotAttempt,
   recordOpenRouterMappingHit,
   recordSavedFormAnswerUse,
   updatePilotAttempt,
   upsertAssistedAtsQueueItems,
+  upsertCrystallizedRule,
   upsertOpenRouterMapping,
   upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
@@ -106,6 +108,15 @@ async function waitForWorkdayAuthTransition(page, currentWallType, { timeoutMs =
     await page.waitForTimeout(150);
   }
   return detectWorkdayAccountWall(page).catch(() => ({ detected: false, wallType: null }));
+}
+
+async function trustedClickLocator(page, locator) {
+  await locator.scrollIntoViewIfNeeded().catch(() => null);
+  try {
+    await locator.click({ force: true });
+  } catch {
+    await locator.evaluate((el) => el.click());
+  }
 }
 
 async function detectWorkdayAccountWall(page) {
@@ -369,7 +380,7 @@ export async function run({
             ).first();
             if (await signInBtn.isVisible().catch(() => false)) {
               const preBodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
-              await signInBtn.evaluate((el) => el.click());
+              await trustedClickLocator(page, signInBtn);
               await waitForWorkdayAuthTransition(page, accountWall.wallType, { preBodyText });
             }
             const afterSignIn = await detectWorkdayAccountWall(page);
@@ -386,7 +397,7 @@ export async function run({
               '[data-automation-id="createAccountLink"]:visible, button:has-text("Create Account"):visible, a:has-text("Create Account"):visible',
             ).first();
             if (await createLink.isVisible().catch(() => false)) {
-              await createLink.evaluate((el) => el.click());
+              await trustedClickLocator(page, createLink);
               await page.locator(
                 '[data-automation-id="createAccountSubmitButton"], [data-automation-id="createAccountHeading"], [data-automation-id="verifyPassword"]',
               ).first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
@@ -453,7 +464,7 @@ export async function run({
           ).first();
           if (await createBtn.isVisible().catch(() => false)) {
             const preBodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
-            await createBtn.evaluate((el) => el.click());
+            await trustedClickLocator(page, createBtn);
             await waitForWorkdayAuthTransition(page, accountWall.wallType, { preBodyText });
           }
 
@@ -553,6 +564,15 @@ export async function run({
     let resumeUpload = null;
     const maxSteps = 8;
 
+    const crystallizationStats = {
+      crystallized_hits: 0,
+      cache_hits: 0,
+      llm_calls: 0,
+      llm_resolved: 0,
+      promoted_count: 0,
+      rejected_ungrounded: 0,
+      skipped_ineligible: 0,
+    };
     for (let step = 1; step <= maxSteps; step += 1) {
       await pauseForHumanGate(page, {
         site,
@@ -682,13 +702,40 @@ export async function run({
         unresolved.push(field);
       }
 
+      const effectiveOpenRouterKey = command.openRouterApiKey ?? command.openRouterKey ?? process.env.OPENROUTER_API_KEY ?? '';
+      if (unresolved.length > 0) {
+        const crystRes = await resolveFieldsWithProgressiveCrystallization({
+          fields: unresolved.map((f) => ({ ...f, id: f.fieldId || f.id })),
+          atsFacts,
+          site,
+          jobContext: { title: command.expectedTitle },
+          crystallizedRules: Array.isArray(ledger.crystallized_rules) ? ledger.crystallized_rules : [],
+          openRouterMappings: Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [],
+          apiKey: effectiveOpenRouterKey,
+          ...(typeof command.openRouterFetcher === 'function' ? { fetcher: command.openRouterFetcher } : {}),
+          ...(command.openRouterEndpoint ? { endpoint: command.openRouterEndpoint } : {}),
+          onCacheHit: (hit, field) => recordOpenRouterMappingHit(ledgerPath, hit.id, { alias: field?.label }),
+          onCacheUpsert: (entry) => upsertOpenRouterMapping(ledgerPath, entry),
+          onRulePromote: (rule) => upsertCrystallizedRule(ledgerPath, rule),
+        });
+        for (const k of Object.keys(crystallizationStats)) {
+          crystallizationStats[k] += Number(crystRes.stats?.[k] || 0);
+        }
+        for (const [fieldId, res] of crystRes.resolved.entries()) {
+          pending.set(fieldId, { value: res.value, source: res.source });
+        }
+        if (crystRes.resolved.size > 0) {
+          unresolved.splice(0, unresolved.length, ...unresolved.filter((f) => !crystRes.resolved.has(f.fieldId)));
+        }
+      }
+
       if (unresolved.length > 0 && Object.keys(openRouterRegistry).length > 0) {
         const cacheEntries = Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [];
         const mapped = await mapUnfamiliar(
           unresolved.map(f => ({ id: f.fieldId, label: f.label, type: f.type === 'combobox' ? 'select' : f.type, options: f.options })),
           openRouterRegistry,
           {
-            key: command.openRouterKey || process.env.OPENROUTER_API_KEY || '',
+            key: effectiveOpenRouterKey,
             fetcher: command.openRouterFetcher,
             modelId: command.openRouterModelId,
             cacheEntries,
@@ -816,6 +863,7 @@ export async function run({
               simplify_filled_count: simplifyFilledCount,
               submitted: false,
               tab_kept_open: true,
+              crystallization_stats: crystallizationStats,
               steps_completed: step,
               filled_fields: filledSummary,
               unresolved_required: unresolvedRequired,
@@ -846,6 +894,7 @@ export async function run({
           if (!isExplicitDraftApproval(review)) {
             return {
               status: 'draft_aborted',
+              crystallization_stats: crystallizationStats,
               site,
               key: job.key,
               url: page.url(),

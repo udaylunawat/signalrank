@@ -1154,6 +1154,11 @@ test('Workday Unified Auth: SignInWithEmailButton -> createAccountLink -> click_
               e.target.style.display = 'none';
               document.getElementById('email-auth-panel').style.display = 'block';
             });
+            document.querySelector('[data-automation-id="click_filter"]').addEventListener('click', (e) => {
+              if (e.isTrusted) {
+                document.querySelector('[data-automation-id="createAccountSubmitButton"]').click();
+              }
+            });
             document.querySelector('[data-automation-id="createAccountLink"]').addEventListener('click', () => {
               document.getElementById('email-auth-panel').style.display = 'none';
               document.getElementById('create-account-panel').style.display = 'block';
@@ -1339,6 +1344,62 @@ test('Workday adapter falls back to signInLink and auto-signs in when vault cred
     });
     assert.equal(res.status, 'draft_ready');
     assert.equal(res.auto_signed_in, true);
+  } finally {
+    await context.close();
+  }
+});
+
+test('Workday createAccountSubmitButton receives trusted click (isTrusted === true) even with click_filter overlay', async (t) => {
+  const env = makeEnv(t);
+  const context = await sharedBrowser.newContext();
+  await context.route('**/*', (route) => {
+    const reqUrl = route.request().url().split('#')[0];
+    if (reqUrl.includes('myworkdayjobs.com')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        body: `<!doctype html><html><body>
+          <h1 data-automation-id="createAccountHeading">Create Account</h1>
+          <form id="caForm">
+            <label>Email <input type="email" data-automation-id="email" /></label>
+            <label>Password <input type="password" data-automation-id="password" /></label>
+            <label>Verify Password <input type="password" data-automation-id="verifyPassword" /></label>
+            <div style="position:relative; width:200px; height:40px;">
+              <button type="button" id="caBtn" data-automation-id="createAccountSubmitButton" style="width:200px; height:40px;">Create Account</button>
+              <div data-automation-id="click_filter" id="cf" style="position:absolute; inset:0; z-index:10; cursor:pointer;"></div>
+            </div>
+          </form>
+          <script>
+            window.__trustedCreateClicked = false;
+            document.getElementById('cf').addEventListener('click', (e) => {
+              if (!e.isTrusted) return;
+              window.__trustedCreateClicked = true;
+              document.body.innerHTML = '<button data-automation-id="bottom-navigation-next-button">Submit</button>';
+            });
+          </script>
+        </body></html>`,
+      });
+    }
+    return route.abort();
+  });
+  try {
+    const res = await runWorkday({
+      context,
+      ledgerPath: env.ledgerPath,
+      command: {
+        jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/ML-Engineer_R888',
+        expectedTitle: 'ML Engineer',
+        atsMode: 'draft',
+        leaveDraftOpen: true,
+        execute: true,
+        allowAccountCreation: true,
+        batchId: env.batchId,
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+        simplifyMode: 'off',
+      },
+    });
+    assert.equal(res.status, 'draft_ready');
   } finally {
     await context.close();
   }
