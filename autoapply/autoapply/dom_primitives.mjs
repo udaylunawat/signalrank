@@ -544,52 +544,73 @@ export async function fillTypeahead(page, locator, value, options = {}) {
     return readback;
   }
 
-  // Type into trigger (if INPUT/TEXTAREA) or Workday/custom listbox search input
-  await trigger.click({ force: true }).catch(() => null);
+  // Type into trigger (if INPUT/TEXTAREA) or Workday/custom listbox search input.
+  // For comma-separated values (e.g. "PRPCOE, Amravati University") or curated School catalogs,
+  // fall back to the trailing institution segment and then "Other" before failing.
+  const queryAttempts = [valStr];
+  const commaParts = valStr.split(',').map((p) => p.trim()).filter(Boolean);
+  if (commaParts.length >= 2) {
+    const trailing = commaParts[commaParts.length - 1];
+    if (trailing && !queryAttempts.includes(trailing)) queryAttempts.push(trailing);
+  }
+  if (/\b(?:school|college|university|institution)\b/i.test(label) && !queryAttempts.some((q) => /^other$/i.test(q))) {
+    queryAttempts.push('Other');
+  }
+
   const tagName = await trigger.evaluate((el) => el.tagName).catch(() => '');
   const inputTarget = (tagName === 'INPUT' || tagName === 'TEXTAREA')
     ? trigger
     : page.locator('[role="listbox"] input, [data-automation-id="searchBox"] input, input[aria-autocomplete="list"]').first();
-  if (await inputTarget.isVisible().catch(() => false)) {
-    await inputTarget.fill('');
-    await inputTarget.pressSequentially(valStr, { delay: 30 });
-  }
 
-  await page.locator(optionSel).locator('visible=true').first()
-    .waitFor({ state: 'visible', timeout: 3000 }).catch(() => null);
-  const visibleOpts = await page.locator(optionSel).evaluateAll((els) =>
-    els
-      .filter((el) => {
-        const st = getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-      })
-      .map((el) => String(el.textContent ?? '').replace(/\s+/g, ' ').trim())
-      .filter(Boolean),
-  ).catch(() => []);
+  for (let i = 0; i < queryAttempts.length; i++) {
+    const query = queryAttempts[i];
+    await trigger.click({ force: true }).catch(() => null);
+    if (await inputTarget.isVisible().catch(() => false)) {
+      await inputTarget.fill('');
+      await inputTarget.pressSequentially(query, { delay: 30 });
+    }
 
-  if (visibleOpts.length > 0) {
-    const lowerVal = valStr.toLowerCase();
-    const chosenText = matchBestOption(visibleOpts, valStr) ||
-      visibleOpts.find((t) => t.toLowerCase().startsWith(lowerVal)) ||
-      visibleOpts.find((t) => t.toLowerCase().includes(lowerVal)) ||
-      null;
-    if (chosenText) {
-      const chosenLoc = page.locator(optionSel).locator('visible=true').filter({
-        hasText: new RegExp(`^\\s*${escapeRegex(chosenText)}\\s*$`, 'i'),
-      }).first();
-      if (await chosenLoc.isVisible().catch(() => false)) {
-        await chosenLoc.click();
-        await page.waitForTimeout(50);
-        const readback = await readCommittedTypeaheadValue(trigger);
-        if (!readback || PLACEHOLDER_RE.test(readback)) {
-          throw Error(`ATS combobox readback empty/placeholder on "${label}"`);
+    await page.locator(optionSel).locator('visible=true').first()
+      .waitFor({ state: 'visible', timeout: i === 0 ? 3000 : 1200 }).catch(() => null);
+    const visibleOpts = await page.locator(optionSel).evaluateAll((els) =>
+      els
+        .filter((el) => {
+          const st = getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+        })
+        .map((el) => String(el.textContent ?? '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean),
+    ).catch(() => []);
+
+    if (visibleOpts.length > 0) {
+      const lowerQuery = query.toLowerCase();
+      const chosenText = matchBestOption(visibleOpts, query) ||
+        visibleOpts.find((t) => t.toLowerCase().startsWith(lowerQuery)) ||
+        visibleOpts.find((t) => t.toLowerCase().includes(lowerQuery)) ||
+        null;
+      if (chosenText) {
+        const chosenLoc = page.locator(optionSel).locator('visible=true').filter({
+          hasText: new RegExp(`^\\s*${escapeRegex(chosenText)}\\s*$`, 'i'),
+        }).first();
+        if (await chosenLoc.isVisible().catch(() => false)) {
+          await chosenLoc.click();
+          await page.waitForTimeout(50);
+          const readback = await readCommittedTypeaheadValue(trigger);
+          if (!readback || PLACEHOLDER_RE.test(readback)) {
+            throw Error(`ATS combobox readback empty/placeholder on "${label}"`);
+          }
+          return readback;
         }
-        return readback;
       }
     }
   }
 
+  // Leave the combobox clean (no half-typed uncommitted text) before failing.
+  if (await inputTarget.isVisible().catch(() => false)) {
+    await inputTarget.fill('').catch(() => null);
+  }
+  await page.keyboard.press('Escape').catch(() => null);
   throw Error(`ATS typeahead failed to commit option "${valStr}" on "${label}"`);
 }
 

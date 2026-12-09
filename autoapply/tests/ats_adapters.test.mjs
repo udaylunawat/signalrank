@@ -2369,3 +2369,72 @@ test('M3 E2E draft-approve: user edit during review_before_submit survives pre-s
   const saved = updatedLedger.saved_form_answers.find(a => /koramangala/i.test(a.question));
   assert.equal(saved?.values?.[0], 'Yes');
 });
+
+test('Optional School combobox falls back to comma-trailing university / Other and never aborts submit when unmatched', async t => {
+  const env = makeEnv(t, { candidate_facts: { college: 'PRPCOE, Amravati University' } });
+  let postedBody = '';
+  const attachRoute = await startLoopback(t, (url, req, rawBody) => {
+    if (req.method === 'POST' && url.pathname === '/schoolco/jobs/9101/submit') {
+      postedBody = rawBody;
+      return { status: 200, contentType: 'application/json', body: '{"ok":true}' };
+    }
+    return {
+      body: `<!doctype html><html><body>
+        <h1>Senior SDET</h1>
+        <form id="application_form">
+          <label for="first_name">First Name *</label><input id="first_name" name="first_name" required />
+          <label for="last_name">Last Name *</label><input id="last_name" name="last_name" required />
+          <label for="email">Email *</label><input id="email" type="email" name="email" required />
+          <div class="field">
+            <label for="school_opt">School</label>
+            <div class="select__control">
+              <div class="select__placeholder">Select...</div>
+              <div class="select__single-value" id="school_single"></div>
+              <input id="school_opt" role="combobox" aria-autocomplete="list" aria-expanded="false" />
+            </div>
+            <div id="school_menu" style="display:none"></div>
+          </div>
+          <input id="resume" type="file" name="resume" />
+          <button id="submit_app" type="submit">Submit Application</button>
+        </form>
+        <div id="confirmation" style="display:none">Application was submitted</div>
+        <script>
+          const schoolInput = document.getElementById('school_opt');
+          const schoolMenu = document.getElementById('school_menu');
+          schoolInput.addEventListener('input', () => {
+            schoolMenu.style.display = 'none';
+            schoolMenu.innerHTML = '';
+          });
+          document.getElementById('application_form').addEventListener('submit', async e => {
+            e.preventDefault();
+            await fetch('/schoolco/jobs/9101/submit', { method: 'POST', body: 'school=' + encodeURIComponent(schoolInput.value) });
+            document.getElementById('application_form').style.display = 'none';
+            document.getElementById('confirmation').style.display = 'block';
+          });
+        </script>
+      </body></html>`,
+    };
+  });
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['boards.greenhouse.io']);
+
+  const res = await runGreenhouse({
+    context,
+    ledgerPath: env.ledgerPath,
+    command: {
+      site: 'greenhouse',
+      jobUrl: 'https://boards.greenhouse.io/schoolco/jobs/9101',
+      expectedTitle: 'Senior SDET',
+      execute: true,
+      atsMode: 'submit',
+      batchId: env.batchId,
+      resumePath: env.resume.path,
+      resumeSha256: env.resume.sha256,
+    },
+  });
+  assert.equal(res.status, 'submitted');
+  assert.equal(postedBody, 'school=');
+  assert.ok(res.skipped_optional.some(s => s.label === 'School' && s.reason === 'optional_fill_failed'));
+});

@@ -1013,7 +1013,19 @@ export async function resolveAndFillAtsStep({
       res = { value: normalize(provided), source: 'handover' };
     }
 
-    const written = await filler(page, field, res.value);
+    let written;
+    try {
+      written = await filler(page, field, res.value);
+    } catch (fillErr) {
+      if (!field.required) {
+        const failedLoc = page.locator(`[data-autoapply-field="${field.fieldId}"]`).first();
+        await failedLoc.fill('').catch(() => null);
+        await page.keyboard.press('Escape').catch(() => null);
+        recordSkip(field, 'optional_fill_failed');
+        continue;
+      }
+      throw fillErr;
+    }
     filledRecords.push({
       field,
       expectedValue: written,
@@ -1386,7 +1398,7 @@ export async function runTier1AtsApplication({
       try {
         const postResponsePromise = page.waitForResponse(
           res => res.request().method() === 'POST',
-          { timeout: 300 },
+          { timeout: 1000 },
         ).catch(() => null);
         await submitBtn.click();
         await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
@@ -1490,7 +1502,7 @@ export async function runTier1AtsApplication({
   }
 }
 
-export async function defaultConfirmSubmission(page, { submitHttpStatus = null, waitMs = 3000 } = {}) {
+export async function defaultConfirmSubmission(page, { submitHttpStatus = null, waitMs = 6000 } = {}) {
   const readSnapshot = async () => page.evaluate(() => {
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const isVisible = el => {
@@ -1511,7 +1523,7 @@ export async function defaultConfirmSubmission(page, { submitHttpStatus = null, 
     return {
       url: location.href,
       pathname: location.pathname || '/',
-      text: norm(document.body?.innerText || '').slice(0, 1500),
+      text: norm(document.body?.innerText || '').slice(0, 6000),
       validationError: errorTexts[0] || (hasInvalidInput ? 'invalid_form_field' : null),
     };
   }).catch(() => ({ url: page.url(), pathname: '', text: '', validationError: null }));
@@ -1542,7 +1554,7 @@ export async function defaultConfirmSubmission(page, { submitHttpStatus = null, 
         observed_url: snapshot.url,
       };
     }
-    const textConfirmed = /\b(?:thank\s+you\s+for\s+applying|application\s+(?:has\s+been\s+)?(?:submitted|received)|we\s+have\s+received\s+your\s+application|successfully\s+submitted|successfully\s+applied)\b/i.test(snapshot.text);
+    const textConfirmed = /\b(?:(?:thank\s+you|thanks?)\s+for\s+applying|application\s+(?:(?:has\s+been|was)\s+)?(?:successfully\s+)?(?:submitted|received)|we(?:'ve|\s+have)\s+received\s+your\s+application|successfully\s+submitted|successfully\s+applied)\b/i.test(snapshot.text);
     const urlConfirmed = /\/(?:confirmation|thanks|thank-you|submitted)\b/i.test(snapshot.pathname);
     if (textConfirmed || urlConfirmed) {
       return {
