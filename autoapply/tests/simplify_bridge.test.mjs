@@ -1010,3 +1010,44 @@ test('20. Shadow DOM internal mount on <html> without light-DOM mutation is caug
     await context.close();
   }
 });
+
+test('21. Prefer mode clicks #profile-retry-button once to recover and reveal #fill-button', async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    await page.setContent(`
+      <form><input id="first_name" type="text" /></form>
+      <div id="simplify-jobs-shadow-root"></div>
+      <script>
+        window.__clicks = [];
+        const host = document.getElementById('simplify-jobs-shadow-root');
+        const sr = host.attachShadow({ mode: 'open' });
+        sr.innerHTML = '<button id="profile-retry-button" aria-label="Retry loading profile">Retry</button>';
+        sr.getElementById('profile-retry-button').addEventListener('click', () => {
+          window.__clicks.push('profile-retry-button');
+          setTimeout(() => {
+            sr.innerHTML = '<button id="fill-button" aria-label="Autofill this page">Autofill This Page</button>';
+            sr.getElementById('fill-button').addEventListener('click', () => {
+              window.__clicks.push('fill-button');
+              document.getElementById('first_name').value = 'Ada';
+            });
+          }, 250);
+        });
+      </script>
+    `);
+
+    const res = await runCooperativeSimplifyAutofill(page, {
+      mode: 'prefer',
+      preferWaitMs: 1500,
+      quietWindowMs: 30,
+      settleTimeoutMs: 400,
+    });
+    const clicks = await page.evaluate(() => window.__clicks);
+    assert.equal(res.detected, true);
+    assert.equal(res.triggered, true);
+    assert.deepEqual(clicks, ['profile-retry-button', 'fill-button']);
+    assert.equal(await page.locator('#first_name').inputValue(), 'Ada');
+  } finally {
+    await context.close();
+  }
+});

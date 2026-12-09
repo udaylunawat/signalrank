@@ -335,6 +335,44 @@ export async function runCooperativeSimplifyAutofill(
           return out;
         };
 
+        const findProfileRetryButton = () => {
+          const isRetryBtn = (el) => {
+            if (!el || el.nodeType !== 1 || isDisabled(el) || !isVisible(el)) return false;
+            const id = (el.id || '').toLowerCase();
+            if (id === 'profile-retry-button') return true;
+            const labels = getControlLabels(el);
+            return labels.some((l) => /\bretry\s+loading\s+profile\b/i.test(l));
+          };
+          const searchRetry = (root, insideSimplifyContext) => {
+            if (!root || !root.querySelectorAll) return null;
+            if (insideSimplifyContext) {
+              for (const ctrl of root.querySelectorAll(CONTROL_SELECTOR)) {
+                if (isRetryBtn(ctrl)) return ctrl;
+              }
+            } else {
+              for (const container of root.querySelectorAll(CONTAINER_SELECTOR)) {
+                if (container.shadowRoot) {
+                  const found = searchRetry(container.shadowRoot, true);
+                  if (found) return found;
+                }
+                for (const ctrl of container.querySelectorAll(CONTROL_SELECTOR)) {
+                  if (isRetryBtn(ctrl)) return ctrl;
+                }
+              }
+            }
+            for (const el of root.querySelectorAll('*')) {
+              if (el.shadowRoot) {
+                const hostMatch = (el.tagName || '').toLowerCase().includes('simplify') ||
+                  (el.className && typeof el.className === 'string' && el.className.toLowerCase().includes('simplify'));
+                const found = searchRetry(el.shadowRoot, insideSimplifyContext || hostMatch);
+                if (found) return found;
+              }
+            }
+            return null;
+          };
+          return searchRetry(document, false);
+        };
+
         const findExpandButton = () => {
           const isAllowedExpand = (el) => {
             if (!el || el.nodeType !== 1 || isDisabled(el) || !isVisible(el)) return false;
@@ -399,8 +437,17 @@ export async function runCooperativeSimplifyAutofill(
           await new Promise((resolve) => {
             let done = false;
             let expandClicked = false;
+            let retryClicked = false;
             const check = () => {
               let res = findTrigger();
+              if (!res.triggerEl && !retryClicked) {
+                const retryBtn = findProfileRetryButton();
+                if (retryBtn) {
+                  retryClicked = true;
+                  try { retryBtn.click(); } catch {}
+                  res = findTrigger();
+                }
+              }
               if (res.detected && !res.triggerEl && !expandClicked) {
                 const expandBtn = findExpandButton();
                 if (expandBtn) {

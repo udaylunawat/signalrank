@@ -365,11 +365,11 @@ export async function run({
               }
             }
             const signInBtn = page.locator(
-              '[data-automation-id="click_filter"][aria-label*="Sign In" i]:visible, [data-automation-id="signInSubmitButton"]:visible, button[type="submit"]:visible, button:has-text("Sign In"):visible',
+              '[data-automation-id="signInSubmitButton"]:visible, button[type="submit"]:visible, button:has-text("Sign In"):visible',
             ).first();
             if (await signInBtn.isVisible().catch(() => false)) {
               const preBodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
-              await signInBtn.click({ force: true });
+              await signInBtn.evaluate((el) => el.click());
               await waitForWorkdayAuthTransition(page, accountWall.wallType, { preBodyText });
             }
             const afterSignIn = await detectWorkdayAccountWall(page);
@@ -383,10 +383,10 @@ export async function run({
             }
           } else if (allowAccountCreation) {
             const createLink = page.locator(
-              '[data-automation-id="click_filter"][aria-label*="Create Account" i]:visible, [data-automation-id="createAccountLink"]:visible, button:has-text("Create Account"):visible, a:has-text("Create Account"):visible',
+              '[data-automation-id="createAccountLink"]:visible, button:has-text("Create Account"):visible, a:has-text("Create Account"):visible',
             ).first();
             if (await createLink.isVisible().catch(() => false)) {
-              await createLink.click({ force: true });
+              await createLink.evaluate((el) => el.click());
               await page.locator(
                 '[data-automation-id="createAccountSubmitButton"], [data-automation-id="createAccountHeading"], [data-automation-id="verifyPassword"]',
               ).first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
@@ -449,11 +449,11 @@ export async function run({
           }
 
           const createBtn = page.locator(
-            '[data-automation-id="click_filter"][aria-label*="Create Account" i]:visible, [data-automation-id="createAccountSubmitButton"]:visible, button[type="submit"]:visible, [role="button"]:has-text("Create Account"):visible, button:has-text("Create Account"):visible',
+            '[data-automation-id="createAccountSubmitButton"]:visible, button[type="submit"]:visible, [role="button"]:has-text("Create Account"):visible, button:has-text("Create Account"):visible',
           ).first();
           if (await createBtn.isVisible().catch(() => false)) {
             const preBodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
-            await createBtn.click({ force: true });
+            await createBtn.evaluate((el) => el.click());
             await waitForWorkdayAuthTransition(page, accountWall.wallType, { preBodyText });
           }
 

@@ -1144,8 +1144,8 @@ test('Workday Unified Auth: SignInWithEmailButton -> createAccountLink -> click_
               <input data-automation-id="verifyPassword" type="password" />
               <input data-automation-id="createAccountCheckbox" type="checkbox" />
               <div style="position:relative;display:inline-block">
-                <button type="button" data-automation-id="createAccountSubmitButton">Create Account</button>
                 <div data-automation-id="click_filter" aria-label="Create Account" style="position:absolute;inset:0;z-index:10;cursor:pointer"></div>
+                <button type="button" data-automation-id="createAccountSubmitButton">Create Account</button>
               </div>
             </div>
           </div>
@@ -1158,7 +1158,7 @@ test('Workday Unified Auth: SignInWithEmailButton -> createAccountLink -> click_
               document.getElementById('email-auth-panel').style.display = 'none';
               document.getElementById('create-account-panel').style.display = 'block';
             });
-            document.querySelector('[data-automation-id="click_filter"]').addEventListener('click', () => {
+            document.querySelector('[data-automation-id="createAccountSubmitButton"]').addEventListener('click', () => {
               document.body.innerHTML = '<h1>ML Engineer</h1><form><input data-automation-id="file-upload-input-ref" type="file" /><button data-automation-id="bottom-navigation-next-button" type="button">Submit</button></form>';
             });
           </script>
