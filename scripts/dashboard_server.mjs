@@ -19,6 +19,7 @@ export function parseDashboardArgs(argv = process.argv.slice(2), env = process.e
   let cliLedgerPath = '';
   let cliHost = '';
   let cliPort = '';
+  let cliCdpUrl = '';
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -37,6 +38,10 @@ export function parseDashboardArgs(argv = process.argv.slice(2), env = process.e
     } else if (arg === '--port' || arg.startsWith('--port=')) {
       const { value, consumed } = readFlagValue(argv, i, '--port');
       cliPort = value;
+      i += consumed;
+    } else if (arg === '--cdp-url' || arg.startsWith('--cdp-url=')) {
+      const { value, consumed } = readFlagValue(argv, i, '--cdp-url');
+      cliCdpUrl = value;
       i += consumed;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
@@ -65,7 +70,9 @@ export function parseDashboardArgs(argv = process.argv.slice(2), env = process.e
     throw new Error(`Invalid port: ${rawPort}`);
   }
 
-  return { pilotDir, ledgerPath, host, port };
+  const cdpUrl = (cliCdpUrl || env.AUTOAPPLY_CDP_URL || '').trim() || null;
+
+  return { pilotDir, ledgerPath, host, port, cdpUrl };
 }
 
 async function main() {

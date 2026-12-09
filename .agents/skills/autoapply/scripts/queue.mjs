@@ -1,20 +1,33 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { canonicalJob, isAttemptKeyBlocked } from '../../../../autoapply/pilot_guard.mjs';
+import {
+  TIER2_ATS_SITES,
+  canonicalExternalKey,
+  canonicalJob,
+  classifySiteAndUrl,
+  isAttemptKeyBlocked,
+} from '../../../../autoapply/pilot_guard.mjs';
 
 const HOST_TO_SITE = [
-  { match: /(?:^|\.)hirist\.com$/i, site: 'hirist' },
+  { match: /(?:^|\.)hirist\.(?:com|tech)$/i, site: 'hirist' },
   { match: /(?:^|\.)naukri\.com$/i, site: 'naukri' },
   { match: /(?:^|\.)cutshort\.io$/i, site: 'cutshort' },
   { match: /(?:^|\.)instahyre\.com$/i, site: 'instahyre' },
   { match: /(?:^|\.)greenhouse\.io$/i, site: 'greenhouse' },
   { match: /(?:^|\.)lever\.co$/i, site: 'lever' },
   { match: /(?:^|\.)ashbyhq\.com$/i, site: 'ashby' },
-  { match: /(?:^|\.)myworkdayjobs\.com$/i, site: 'workday' },
-  { match: /(?:^|\.)hiring\.cafe$/i, site: 'hiringcafe' },
+  { match: /(?:^|\.)(?:myworkdayjobs|myworkdaysite|workday)\.com$/i, site: 'workday' },
+  { match: /(?:^|\.)(?:hiring\.cafe|hiringcafe\.com)$/i, site: 'hiringcafe' },
+  { match: /(?:^|\.)openingsfirst\.com$/i, site: 'openingsfirst' },
+  { match: /(?:^|\.)icims\.com$/i, site: 'icims' },
+  { match: /(?:^|\.)taleo\.net$/i, site: 'taleo' },
+  { match: /(?:^|\.)successfactors\.(?:com|eu)$/i, site: 'successfactors' },
+  { match: /(?:^|\.)smartrecruiters\.com$/i, site: 'smartrecruiters' },
+  { match: /(?:^|\.)bamboohr\.com$/i, site: 'bamboohr' },
+  { match: /(?:^|\.)workable\.com$/i, site: 'workable' },
 ];
 
-export function inferSiteFromUrl(rawUrl) {
+export function inferSiteFromUrl(rawUrl, { allowGeneric = true, allowLoopback = false } = {}) {
   let parsed;
   try {
     parsed = new URL(String(rawUrl ?? '').trim());
@@ -24,32 +37,71 @@ export function inferSiteFromUrl(rawUrl) {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('Credential-bearing URLs are not allowed');
+  }
   const host = parsed.hostname.toLowerCase();
+  const isLoopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host);
+  if (parsed.protocol === 'http:' && !(allowLoopback && isLoopback)) {
+    throw new Error(`Unsupported URL protocol for non-loopback host: ${parsed.protocol}`);
+  }
   for (const rule of HOST_TO_SITE) {
     if (rule.match.test(host)) return rule.site;
   }
+  if (allowGeneric) return 'company_portal';
   throw new Error(`Unable to infer supported portal site from host: ${host}`);
 }
 
-export function normalizeQueueItem(input, { now = new Date().toISOString() } = {}) {
+export function classifyQueueUrl(rawUrl, { allowLoopback = false } = {}) {
+  return classifySiteAndUrl(rawUrl, { allowLoopback });
+}
+
+export function normalizeQueueItem(input, { now = new Date().toISOString(), allowLoopback = false } = {}) {
   const url = String(input?.url ?? input?.jobUrl ?? '').trim();
   if (!url) throw new Error('Queue item requires url');
-  const site = String(input?.site ?? '').trim().toLowerCase() || inferSiteFromUrl(url);
-  const canonical = canonicalJob(site, url);
+  const classified = classifySiteAndUrl(url, { allowLoopback });
+  const explicitSite = String(input?.site ?? '').trim().toLowerCase();
+  const site = explicitSite || classified.site;
+
+  let canonical;
+  if (site === 'company_portal' || site === 'custom' || TIER2_ATS_SITES.has(site)) {
+    canonical = canonicalExternalKey(site, url, { allowLoopback });
+  } else {
+    try {
+      canonical = canonicalJob(site, url);
+    } catch (err) {
+      if (explicitSite && explicitSite !== 'company_portal') {
+        throw err;
+      }
+      canonical = canonicalExternalKey(site, url, { allowLoopback });
+    }
+  }
+
   const score = Number.isFinite(Number(input?.score)) ? Number(input.score) : 0;
   return {
     key: canonical.key,
     site,
+    portal_type: String(input?.portal_type ?? input?.portalType ?? classified.portalType ?? 'indian_portal'),
+    tier: Number.isInteger(input?.tier) ? input.tier : classified.tier,
+    auto_submit_allowed: input?.auto_submit_allowed !== undefined
+      ? Boolean(input.auto_submit_allowed)
+      : Boolean(classified.autoSubmitAllowed),
     url: canonical.url,
     title: String(input?.title ?? input?.expectedTitle ?? '').trim(),
     company: String(input?.company ?? '').trim(),
     score,
     source: String(input?.source ?? 'manual').trim(),
+    ...(input?.source_site ? { source_site: String(input.source_site) } : {}),
+    ...(input?.source_key ? { source_key: String(input.source_key) } : {}),
+    ...(input?.source_url ? { source_url: String(input.source_url) } : {}),
+    ...(input?.redirected_to_url ? { redirected_to_url: String(input.redirected_to_url) } : {}),
+    ...(input?.redirected_to_site ? { redirected_to_site: String(input.redirected_to_site) } : {}),
+    ...(input?.external_redirect ? { external_redirect: true } : {}),
     resume_tag: String(input?.resume_tag ?? input?.resumeTag ?? 'default').trim(),
     status: String(input?.status ?? 'queued').trim(),
     added_at: String(input?.added_at ?? now),
     updated_at: String(input?.updated_at ?? now),
-    note: input?.note ? String(input.note) : undefined,
+    ...(input?.note ? { note: String(input.note) } : {}),
   };
 }
 
@@ -76,15 +128,15 @@ export function writeQueueAtomic(queuePath, items) {
   return abs;
 }
 
-export function appendQueueItems(queuePath, rawItems, { ledger = null, now = new Date().toISOString() } = {}) {
+export function appendQueueItems(queuePath, rawItems, { ledger = null, now = new Date().toISOString(), allowLoopback = false } = {}) {
   const existing = readQueue(queuePath);
   const byKey = new Map(existing.map(item => [item.key, item]));
   const added = [];
   const skipped = [];
 
   for (const raw of rawItems) {
-    const item = normalizeQueueItem(raw, { now });
-    if (ledger && isAttemptKeyBlocked(ledger, item.key)) {
+    const item = normalizeQueueItem(raw, { now, allowLoopback });
+    if (ledger && (isAttemptKeyBlocked(ledger, item.key) || (item.source_key && isAttemptKeyBlocked(ledger, item.source_key)))) {
       skipped.push({ key: item.key, reason: 'already_blocked_in_ledger' });
       continue;
     }
@@ -101,7 +153,11 @@ export function appendQueueItems(queuePath, rawItems, { ledger = null, now = new
   return { added, skipped, total: existing.length };
 }
 
-export function updateQueueItemStatus(queuePath, key, status, { note = null, now = new Date().toISOString() } = {}) {
+export function updateQueueItemStatus(queuePath, key, status, {
+  note = null,
+  extra = null,
+  now = new Date().toISOString(),
+} = {}) {
   const items = readQueue(queuePath);
   let updated = null;
   for (const item of items) {
@@ -109,6 +165,11 @@ export function updateQueueItemStatus(queuePath, key, status, { note = null, now
       item.status = status;
       item.updated_at = now;
       if (note !== null && note !== undefined) item.note = String(note);
+      if (extra && typeof extra === 'object') {
+        for (const [k, v] of Object.entries(extra)) {
+          if (v !== undefined) item[k] = v;
+        }
+      }
       updated = item;
       break;
     }
@@ -118,13 +179,62 @@ export function updateQueueItemStatus(queuePath, key, status, { note = null, now
   return updated;
 }
 
+/**
+ * Record a Naukri/portal -> external company portal redirect hop on the source queue item
+ * so full lineage and Simplify vs AutoApply metrics stay visible in jobs.jsonl without dropping the job.
+ */
+export function recordQueueRedirectHop(queuePath, sourceKey, {
+  targetUrl,
+  targetSite,
+  targetKey = null,
+  portalType = 'company_portal',
+  status = 'preflight_ready',
+  simplifyFilled = null,
+  autoapplyFilled = null,
+  note = null,
+  now = new Date().toISOString(),
+} = {}) {
+  return updateQueueItemStatus(queuePath, sourceKey, status, {
+    note: note ?? `redirected_to:${targetSite || 'company_portal'}`,
+    extra: {
+      redirected_to_url: targetUrl ? String(targetUrl) : undefined,
+      redirected_to_site: targetSite ? String(targetSite) : undefined,
+      redirected_to_key: targetKey ? String(targetKey) : undefined,
+      redirected_portal_type: portalType ? String(portalType) : undefined,
+      ...(simplifyFilled != null ? { simplify_filled: Number(simplifyFilled) || 0 } : {}),
+      ...(autoapplyFilled != null ? { autoapply_filled: Number(autoapplyFilled) || 0 } : {}),
+    },
+    now,
+  });
+}
+
+export function summarizeQueue(queuePath) {
+  const items = readQueue(queuePath);
+  const bySite = {};
+  const byStatus = {};
+  for (const item of items) {
+    const s = String(item.site || 'unknown');
+    const st = String(item.status || 'queued');
+    bySite[s] = (bySite[s] || 0) + 1;
+    byStatus[st] = (byStatus[st] || 0) + 1;
+  }
+  return {
+    total: items.length,
+    queued: byStatus.queued || 0,
+    by_site: bySite,
+    by_status: byStatus,
+  };
+}
+
 export function pickNextJobs(queuePath, { site = null, limit = 5, ledger = null } = {}) {
   const items = readQueue(queuePath);
   const targetSite = site ? String(site).trim().toLowerCase() : null;
   const eligible = items.filter(item => {
     if (item.status !== 'queued') return false;
     if (targetSite && item.site !== targetSite) return false;
-    if (ledger && isAttemptKeyBlocked(ledger, item.key)) return false;
+    if (ledger && (isAttemptKeyBlocked(ledger, item.key) || (item.source_key && isAttemptKeyBlocked(ledger, item.source_key)))) {
+      return false;
+    }
     return true;
   });
   eligible.sort((a, b) => {

@@ -17,6 +17,11 @@ import {
  setCachedEligibleModel,
  DEFAULT_FUZZY_MAPPING_THRESHOLD,
 } from './openrouter_cache.mjs';
+import {
+ buildFieldMatchKeys,
+ runSimplifyFirstPass,
+ toPublicSimplifyReport,
+} from './simplify_copilot.mjs';
 
 const API='https://openrouter.ai/api/v1';
 export const norm=s=>String(s??'').replace(/\s+/g,' ').trim().toLowerCase();
@@ -273,7 +278,7 @@ export async function mapUnfamiliar(fields,facts,{
 }
 
 export async function discover(page){return normalizeFormStructure(page,await extractForm(page));}
-export async function fillVerified(page,form,proposals){
+export async function fillVerified(page,form,proposals,{simplifyPass=null}={}){
  const url=new URL(page.url());
  if(url.protocol!=='http:'||!['127.0.0.1','localhost','[::1]'].includes(url.hostname))throw Error('Pilot writes require controlled loopback origin');
  // Re-extract immediately before fill; stale fields/options never reuse a proposal.
@@ -281,9 +286,18 @@ export async function fillVerified(page,form,proposals){
  const raw=Object.fromEntries(proposals.map(p=>[p.field.id,{value:p.value??'',needs_confirmation:!!p.reason}]));
  for(const value of Object.values(raw))if(typeof value.value!=='string'||typeof value.needs_confirmation!=='boolean')throw Error('Invalid planner schema');
  const normalized=toAnswers(raw);const filled=[],blocked=[];
+ const simplifyKeys=simplifyPass?.filledFieldKeys instanceof Set?simplifyPass.filledFieldKeys:null;
  for(const p of proposals){
+  const f=p.field;
+  if(simplifyKeys&&simplifyKeys.size>0){
+   const matchKeys=buildFieldMatchKeys({type:f.type,label:f.label,idAttr:f.id,nameAttr:f.name});
+   if(matchKeys.some(k=>simplifyKeys.has(k))){
+    filled.push({label:f.label,fact:p.fact,source:'simplify_copilot'});
+    continue;
+   }
+  }
   if(p.reason){blocked.push({label:p.field.label,reason:p.reason,required:p.field.required});continue;}
-  const f=p.field,answer=normalized[f.id];if(!answer||answer.needs_confirmation)throw Error('Normalization mismatch');
+  const answer=normalized[f.id];if(!answer||answer.needs_confirmation)throw Error('Normalization mismatch');
   const locator=page.locator(`[data-co-field="${f.id}"]`);
   if(['explicit_radio_group','linked_autocomplete'].includes(f.structure?.kind)){
    await fillStructuredControl(page,f,answer.value);
@@ -299,4 +313,28 @@ export async function fillVerified(page,form,proposals){
   filled.push({label:f.label,fact:p.fact,source:p.source});
  }
  return {filled,blocked,required_blocked:blocked.some(b=>b.required),final_actions:0};
+}
+
+/**
+ * Run Simplify Copilot first on a loopback form, then fill only remaining fields via AutoApply.
+ */
+export async function fillVerifiedSimplifyFirst(page,facts,{simplifyFirst=true,simplifyTimeoutMs,simplifySettleMs,mapping={}}={}){
+ const simplifyPass=await runSimplifyFirstPass(page,{
+  enabled:simplifyFirst!==false,
+  ...(simplifyTimeoutMs!=null?{timeoutMs:simplifyTimeoutMs}:{}),
+  ...(simplifySettleMs!=null?{settleQuietMs:simplifySettleMs}:{}),
+ });
+ const form=await discover(page);
+ const proposals=propose(form,facts,mapping);
+ const result=await fillVerified(page,form,proposals,{simplifyPass});
+ const simplifyReport=toPublicSimplifyReport(simplifyPass);
+ return {
+  ...result,
+  simplify:simplifyReport,
+  autoapply:{
+   filledCount:result.filled.filter(f=>f.source!=='simplify_copilot').length,
+   residualCount:Math.max(0,form.fields.length-simplifyReport.filledCount),
+   unknownQuestions:result.blocked.filter(b=>b.required).map(b=>b.label),
+  },
+ };
 }

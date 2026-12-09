@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findSavedFormAnswer } from '../autoapply/form_answers.mjs';
+import { canonicalJob, recordSelectorDrift, updatePortalRateState } from '../autoapply/pilot_guard.mjs';
 import { initPilotWorkspace, runCli, runDoctor } from '../.agents/skills/autoapply/bin/apply.mjs';
-import { appendQueueItems, pickNextJobs } from '../.agents/skills/autoapply/scripts/queue.mjs';
+import { appendQueueItems, classifyQueueUrl, inferSiteFromUrl, pickNextJobs, readQueue, recordQueueRedirectHop } from '../.agents/skills/autoapply/scripts/queue.mjs';
 import { sanitizeHtmlForFixture, scanFilesForPii, scanTextForPii } from '../.agents/skills/autoapply/scripts/sanitizer.mjs';
 import { captureUrlToSanitizedFixture } from '../.agents/skills/autoapply/scripts/snapshot_dom.mjs';
 import { DEFAULT_OVERRIDES_PATH } from '../.agents/skills/autoapply/scripts/selector_runtime.mjs';
@@ -233,4 +234,180 @@ test('Python harness2_bridge.py exports sanitized Harness² task bundle cleanly'
   assert.equal(bundle.tasks.length, 2);
   assert.ok(bundle.tasks.some(task => task.task_id === 'hirist-apply-drift'));
   assert.ok(bundle.tasks.some(task => task.task_id === 'greenhouse-custom-cta'));
+});
+
+test('queue.mjs auto-detects all 17 site types (incl. hirist.tech, openingsfirst, Tier-2 ATS, generic company_portal) and tracks redirect hops', t => {
+  const dir = makeTempDir(t, 'queue-all-sites-');
+  const queuePath = join(dir, 'jobs.jsonl');
+
+  const cases = [
+    ['https://www.naukri.com/job-listings-sdet-123456789012', 'naukri', 1, true],
+    ['https://www.hirist.tech/j/staff-qa-200001', 'hirist', 1, true],
+    ['https://cutshort.io/job/Staff-SDET-ab12cd34', 'cutshort', 1, true],
+    ['https://www.instahyre.com/job-445566', 'instahyre', 1, true],
+    ['https://hiringcafe.com/job/hc-100', 'hiringcafe', 1, false],
+    ['https://openingsfirst.com/jobs/of-99', 'openingsfirst', 1, false],
+    ['https://boards.greenhouse.io/acme/jobs/123456', 'greenhouse', 1, true],
+    ['https://jobs.lever.co/acme/12345678-1234-1234-1234-1234567890ab', 'lever', 1, true],
+    ['https://jobs.ashbyhq.com/acme/12345678-1234-1234-1234-1234567890ab', 'ashby', 1, true],
+    ['https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Staff-QA_R123', 'workday', 1, true],
+    ['https://careers-acme.icims.com/jobs/1001/job', 'icims', 2, false],
+    ['https://acme.taleo.net/careersection/jobdetail.ftl?job=1', 'taleo', 2, false],
+    ['https://careers.successfactors.com/sfcareer/jobreq?jobId=1', 'successfactors', 2, false],
+    ['https://jobs.smartrecruiters.com/Acme/74399912345', 'smartrecruiters', 2, false],
+    ['https://acme.bamboohr.com/careers/42', 'bamboohr', 2, false],
+    ['https://apply.workable.com/acme/j/ABC12345/', 'workable', 2, false],
+    ['https://careers.custom-example.test/roles/staff-qa', 'company_portal', 2, false],
+  ];
+
+  for (const [url, expectedSite, expectedTier, expectedAutoSubmit] of cases) {
+    assert.equal(inferSiteFromUrl(url), expectedSite);
+    const cls = classifyQueueUrl(url);
+    assert.equal(cls.site, expectedSite);
+    assert.equal(cls.tier, expectedTier);
+    assert.equal(cls.autoSubmitAllowed, expectedAutoSubmit);
+  }
+
+  const added = appendQueueItems(queuePath, [
+    { url: 'https://www.naukri.com/job-listings-sdet-123456789012', title: 'SDET', score: 95 },
+    { url: 'https://careers.custom-example.test/roles/staff-qa', title: 'Staff QA', score: 88 },
+  ]);
+  assert.equal(added.added.length, 2);
+
+  const hopped = recordQueueRedirectHop(queuePath, 'naukri:123456789012', {
+    targetUrl: 'https://boards.greenhouse.io/acme/jobs/123456',
+    targetSite: 'greenhouse',
+    targetKey: 'greenhouse:acme:123456',
+    portalType: 'tier1_ats',
+    status: 'preflight_ready',
+    simplifyFilled: 6,
+    autoapplyFilled: 2,
+  });
+  assert.equal(hopped.redirected_to_site, 'greenhouse');
+  assert.equal(hopped.simplify_filled, 6);
+  assert.equal(hopped.autoapply_filled, 2);
+  assert.equal(readQueue(queuePath).find(i => i.key === 'naukri:123456789012').redirected_to_site, 'greenhouse');
+});
+
+test('apply.mjs go, discover, learn batch/pending, mark-unconfirmed, and doctor Simplify readiness work end-to-end', async t => {
+  const dir = makeTempDir(t, 'skill-cli-go-');
+  const resumeSrc = join(dir, 'resume.pdf');
+  writeFileSync(resumeSrc, Buffer.from('%PDF-1.4\nsynthetic resume\n'));
+  const pilotDir = join(dir, 'pilot');
+  const initRes = initPilotWorkspace({ pilotDir, resumeSource: resumeSrc });
+
+  // 1. discover bug fix: handles { jobs: [...] } object returned by discoverPortalJobs
+  const discoverExit = await runCli(
+    ['discover', '--pilot-dir', pilotDir, '--site', 'naukri', '--include-external-redirects'],
+    {},
+    {
+      openBrowserContext: async () => ({ context: {}, close: async () => {}, mode: 'mock' }),
+      discoverPortalJobs: async (opts) => {
+        assert.equal(opts.nativeOnly, false);
+        return {
+          site: 'naukri',
+          jobs: [{
+            site: 'naukri',
+            url: 'https://www.naukri.com/job-listings-lead-qa-123456789012',
+            expectedTitle: 'Lead QA',
+            external_redirect: true,
+          }],
+        };
+      },
+    },
+  );
+  assert.equal(discoverExit, 0);
+  const queuedAfterDiscover = readQueue(initRes.queue_path);
+  assert.equal(queuedAfterDiscover.length, 1);
+  assert.equal(queuedAfterDiscover[0].external_redirect, true);
+
+  // 2. apply.mjs go: chains queued Naukri external redirect, records hop + Simplify metrics + unknown questions
+  const goExit = await runCli(
+    ['go', '--pilot-dir', pilotDir, '--limit', '1'],
+    {},
+    {
+      openBrowserContext: async (_flags, opts) => {
+        assert.equal(opts.autoAttach, true);
+        return { context: {}, bridge: null, close: async () => {}, mode: 'cdp_attach' };
+      },
+      executeUnifiedTarget: async ({ command, onQueueHop }) => {
+        assert.equal(command.simplifyFirst, true);
+        assert.equal(command.allowExternalRedirect, true);
+        assert.equal(command.execute, false);
+        onQueueHop?.({
+          sourceKey: 'naukri:123456789012',
+          targetUrl: 'https://careers-acme.icims.com/jobs/123/job',
+          targetSite: 'icims',
+          targetKey: 'icims:careers-acme.icims.com:abc',
+          portalType: 'tier2_ats',
+          status: 'assisted_queue',
+          simplifyFilled: 4,
+          autoapplyFilled: 2,
+        });
+        return {
+          status: 'assisted_queue',
+          chained_external_portal: true,
+          target_site: 'icims',
+          simplify: { detected: true, triggered: true, filledCount: 4 },
+          autoapply: { filledCount: 2, unknownQuestions: [{ question: 'Preferred shift?', controlType: 'radio', options: ['Day', 'Night'] }] },
+        };
+      },
+    },
+  );
+  assert.equal(goExit, 0);
+  const queueAfterGo = readQueue(initRes.queue_path);
+  assert.equal(queueAfterGo[0].redirected_to_site, 'icims');
+  assert.equal(queueAfterGo[0].simplify_filled, 4);
+
+  // 3. apply.mjs go refuses --execute without --batch; apply.mjs run requires --enable-ats for direct ATS targets
+  await assert.rejects(
+    () => runCli(['go', '--pilot-dir', pilotDir, '--execute']),
+    /requires explicit --batch/,
+  );
+  await assert.rejects(
+    () => runCli(['run', '--pilot-dir', pilotDir, '--url', 'https://boards.greenhouse.io/acme/jobs/123456', '--title', 'Staff QA']),
+    /requires --enable-ats/,
+  );
+
+  // 3b. Multi-label ATS subdomains & Tier-2/company_portal telemetry in pilot_guard
+  assert.equal(
+    canonicalJob('greenhouse', 'https://job-boards.eu.greenhouse.io/acme/jobs/123456').key,
+    'greenhouse:acme:123456',
+  );
+  assert.throws(() => canonicalJob('greenhouse', 'https://evilgreenhouse.io/acme/jobs/123456'));
+  assert.throws(() => canonicalJob('greenhouse', 'https://greenhouse.io.evil.test/acme/jobs/123456'));
+  const tier2Rate = updatePortalRateState(initRes.ledger_path, 'icims', { state: 'closed', currentGapMs: 1500 });
+  assert.equal(tier2Rate.state, 'closed');
+  const genericDrift = recordSelectorDrift(initRes.ledger_path, {
+    site: 'company_portal',
+    control: 'submit_button',
+    tierUsed: 1,
+    fallbackSelector: 'button[type="submit"]',
+  });
+  assert.equal(genericDrift.site, 'company_portal');
+
+  // 4. learn batch crystallizes multiple answers atomically
+  const batchExit = await runCli([
+    'learn', 'batch',
+    '--pilot-dir', pilotDir,
+    '--answers', JSON.stringify([
+      { site: 'icims', question: 'Preferred shift?', answer: 'Day', controlType: 'radio' },
+      { site: 'company_portal', question: 'Expected joining date?', answer: '30 days', controlType: 'text' },
+    ]),
+  ]);
+  assert.equal(batchExit, 0);
+  const ledgerAfterBatch = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
+  assert.equal(ledgerAfterBatch.saved_form_answers.length, 2);
+
+  // 5. doctor reports Simplify Copilot readiness + supported sites + queue summary
+  const doc = await runDoctor({
+    pilotDir,
+    ledgerPath: initRes.ledger_path,
+    queuePath: initRes.queue_path,
+    cdpUrl: 'ws://127.0.0.1:1/devtools/browser',
+    probeSimplify: async () => ({ installed: true, activeInCdp: true, cdpReachable: true, extensionId: 'simplify-synth' }),
+  });
+  assert.equal(doc.simplify_copilot.activeInCdp, true);
+  assert.equal(doc.supported_sites.length, 17);
+  assert.equal(doc.ready_for_go, true);
 });

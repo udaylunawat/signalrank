@@ -4,18 +4,29 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ALLOWED_QA_SITES,
+  ALL_SUPPORTED_SITES,
   advancePilotBatch,
+  classifySiteAndUrl,
   clearOpenRouterMappings,
   deleteOpenRouterMapping,
   deleteSavedFormAnswer,
   exportPreferencesSnapshot,
   importPreferencesSnapshot,
   recordReconciliation,
+  recordSimplifyMetrics,
   updateAssistedAtsQueueStatus,
   updateCandidatePreferences,
   upsertOpenRouterMapping,
   upsertSavedFormAnswer,
+  upsertSavedFormAnswersBatch,
 } from './pilot_guard.mjs';
+import {
+  appendQueueItems,
+  readQueue,
+  summarizeQueue,
+  updateQueueItemStatus,
+} from '../.agents/skills/autoapply/scripts/queue.mjs';
 import { buildSummary } from '../scripts/benchmark_summary.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -24,10 +35,6 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const LOOPBACK_HOST_HEADER_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 const LOOPBACK_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'DELETE']);
-const ALLOWED_QA_SITES = new Set([
-  'all', 'naukri', 'hirist', 'cutshort', 'instahyre',
-  'hiringcafe', 'greenhouse', 'lever', 'ashby', 'workday',
-]);
 const ALLOWED_QA_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'chip']);
 const SENSITIVE_QUESTION_RE = /\b(gender|sex|race|ethnicity|hispanic|latino|veteran|disability|disabled|handicap|lgbtq|sexual\s+orientation|marital\s+status|religion|caste|nationality|citizenship|passport|ssn|social\s+security|aadhaar|pan\s+card|tax\s+id|bank\s+account|password|otp|pin|credit\s+card|consent|agree\s+to\s+(?:the\s+)?terms|privacy\s+policy|background\s+check|drug\s+test|criminal|felony|conviction|signature|sign\s+here|date\s+of\s+birth|dob)\b/i;
 const MAX_RESOLVED_HANDOVERS = 200;
@@ -37,9 +44,85 @@ const ALLOWED_CONTROL_ACTIONS = new Set([
   'resume_portal',
   'dry_run',
   'run_batch',
+  'run_go',
+  'preflight_queue',
   'auto_reconcile',
+  'reconcile_all',
   'discover_hiringcafe',
+  'discover_naukri_external',
 ]);
+const ALLOWED_QUEUE_STATUSES = new Set([
+  'queued', 'preflight_ready', 'submitted', 'assisted_queue', 'blocked', 'failed', 'dismissed',
+]);
+
+async function probeSimplifyStatusSafe(cdpUrl) {
+  if (!cdpUrl) {
+    return {
+      installed: false,
+      activeInCdp: false,
+      cdpReachable: false,
+      checked_at: new Date().toISOString(),
+    };
+  }
+  for (const modPath of ['./simplify_copilot.mjs', './cdp_bridge.mjs']) {
+    try {
+      const mod = await import(modPath);
+      if (typeof mod?.probeSimplifyExtension === 'function') {
+        const res = await mod.probeSimplifyExtension({ cdpUrl, timeoutMs: 1200 });
+        return { ...res, checked_at: new Date().toISOString() };
+      }
+    } catch {
+      // Fall through if module or probe is unavailable.
+    }
+  }
+  try {
+    const parsed = new URL(cdpUrl);
+    const httpUrl = `http://${parsed.hostname}:${parsed.port || 9222}/json/version`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1000);
+    const res = await fetch(httpUrl, { signal: controller.signal }).catch(() => null);
+    clearTimeout(timer);
+    if (res && res.ok) {
+      const info = await res.json().catch(() => ({}));
+      return {
+        installed: false,
+        activeInCdp: false,
+        cdpReachable: true,
+        product: info.Browser || 'Chrome',
+        checked_at: new Date().toISOString(),
+      };
+    }
+  } catch {}
+  return {
+    installed: false,
+    activeInCdp: false,
+    cdpReachable: false,
+    checked_at: new Date().toISOString(),
+  };
+}
+
+function buildSiteCoverage(ledger, queueSummary) {
+  const bySiteQueue = queueSummary?.by_site || {};
+  const attempts = Array.isArray(ledger?.playwright_attempts) ? ledger.playwright_attempts : [];
+  const assisted = Array.isArray(ledger?.assisted_ats_queue) ? ledger.assisted_ats_queue : [];
+  const lineage = Array.isArray(ledger?.redirect_lineage) ? ledger.redirect_lineage : [];
+
+  const countsFor = (site) => ({
+    site,
+    queued: Number(bySiteQueue[site]) || 0,
+    attempts: attempts.filter(a => a?.site === site).length,
+    assisted: assisted.filter(a => a?.ats === site || a?.source_site === site).length,
+    redirect_hops: lineage.filter(l => l?.source_site === site || l?.target_site === site).length,
+  });
+
+  return {
+    indian_portals: ['naukri', 'cutshort', 'hirist', 'instahyre'].map(s => ({ ...countsFor(s), mode: 'auto_and_external_chain' })),
+    aggregators: ['hiringcafe', 'openingsfirst'].map(s => ({ ...countsFor(s), mode: 'discovery_to_ats' })),
+    tier1_ats: ['greenhouse', 'lever', 'ashby', 'workday'].map(s => ({ ...countsFor(s), mode: 'simplify_first_draft_or_batch' })),
+    tier2_assisted: ['icims', 'taleo', 'successfactors', 'smartrecruiters', 'bamboohr', 'workable', 'company_portal'].map(s => ({ ...countsFor(s), mode: 'simplify_first_draft_only' })),
+    supported_sites: ALL_SUPPORTED_SITES,
+  };
+}
 
 /**
  * Validate that the requested bind host is strictly loopback.
@@ -400,22 +483,43 @@ function buildOpenRouterCacheStats(entries) {
 function buildStatePayload({
   pilotDir,
   ledgerPath,
+  queuePath,
   handoverStore,
   rateTelemetry,
   controlQueue,
+  simplifyStatus,
 }) {
   const ledger = readLedgerSafe(ledgerPath);
   const openrouterCache = Array.isArray(ledger.openrouter_fact_map_cache)
     ? ledger.openrouter_fact_map_cache
     : [];
+  let jobsQueue = [];
+  let queueSummary = { total: 0, queued: 0, by_site: {}, by_status: {} };
+  try {
+    jobsQueue = readQueue(queuePath);
+    queueSummary = summarizeQueue(queuePath);
+  } catch {}
+  const simplifyMetrics = ledger.simplify_metrics && typeof ledger.simplify_metrics === 'object'
+    ? ledger.simplify_metrics
+    : {
+      runs: 0,
+      simplify_detected_runs: 0,
+      simplify_triggered_runs: 0,
+      simplify_filled_fields: 0,
+      autoapply_filled_fields: 0,
+      residual_fields: 0,
+      by_site: {},
+    };
   return {
     pilot_dir: pilotDir,
     ledger_path: ledgerPath,
+    queue_path: queuePath,
     candidate: ledger.candidate ?? '',
     email: ledger.email ?? '',
     candidate_facts: ledger.candidate_facts ?? {},
     cutshort_preferences: buildCutshortPreferences(ledger),
     saved_form_answers: Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers : [],
+    pending_unknown_questions: Array.isArray(ledger.pending_unknown_questions) ? ledger.pending_unknown_questions : [],
     openrouter_fact_map_cache: openrouterCache,
     openrouter_cache_stats: buildOpenRouterCacheStats(openrouterCache),
     active_batch: ledger.playwright_batch ?? null,
@@ -431,6 +535,12 @@ function buildStatePayload({
     rate_profile: ledger.rate_profile ?? 'balanced',
     pending_controls: [...controlQueue],
     assisted_ats_queue: Array.isArray(ledger.assisted_ats_queue) ? ledger.assisted_ats_queue : [],
+    redirect_lineage: Array.isArray(ledger.redirect_lineage) ? ledger.redirect_lineage : [],
+    simplify_metrics: simplifyMetrics,
+    simplify_status: simplifyStatus,
+    jobs_queue: jobsQueue,
+    queue_summary: queueSummary,
+    site_coverage: buildSiteCoverage(ledger, queueSummary),
     summary: safeBuildSummary(pilotDir),
     pending_handovers: handoverStore.listPending(),
   };
@@ -442,9 +552,12 @@ function buildStatePayload({
 export async function startDashboardServer({
   pilotDir,
   ledgerPath,
+  queuePath,
+  cdpUrl = null,
   host = '127.0.0.1',
   port = 4317,
   uiPath = DEFAULT_UI_PATH,
+  probeSimplify = null,
 } = {}) {
   const safeHost = assertLoopbackHost(host);
   if (!pilotDir && !ledgerPath) {
@@ -456,10 +569,21 @@ export async function startDashboardServer({
   const resolvedPilotDir = pilotDir
     ? resolve(pilotDir)
     : dirname(resolvedLedgerPath);
+  const resolvedQueuePath = queuePath
+    ? resolve(queuePath)
+    : resolve(resolvedPilotDir, 'jobs.jsonl');
 
   const handoverStore = createHandoverStore();
   const sseClients = new Set();
   const rateTelemetry = new Map();
+  let latestSimplifyStatus = {
+    installed: false,
+    activeInCdp: false,
+    cdpReachable: false,
+    simplifyFirstDefault: true,
+    checked_at: null,
+  };
+  const simplifyProbeFn = typeof probeSimplify === 'function' ? probeSimplify : probeSimplifyStatusSafe;
   const initialLedger = readLedgerSafe(resolvedLedgerPath);
   if (initialLedger.portal_rate_state && typeof initialLedger.portal_rate_state === 'object') {
     for (const [site, snap] of Object.entries(initialLedger.portal_rate_state)) {
@@ -531,10 +655,143 @@ export async function startDashboardServer({
         sendJson(res, 200, buildStatePayload({
           pilotDir: resolvedPilotDir,
           ledgerPath: resolvedLedgerPath,
+          queuePath: resolvedQueuePath,
           handoverStore,
           rateTelemetry,
           controlQueue,
+          simplifyStatus: latestSimplifyStatus,
         }));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/classify-url') {
+        const rawUrl = reqUrl.searchParams.get('url') || '';
+        const classification = classifySiteAndUrl(rawUrl, { allowLoopback: false });
+        sendJson(res, 200, { ok: true, classification });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/queue') {
+        const items = readQueue(resolvedQueuePath);
+        const summary = summarizeQueue(resolvedQueuePath);
+        sendJson(res, 200, { ok: true, items, summary });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/queue/add') {
+        const body = await readJsonBody(req);
+        const rawUrl = String(body?.url ?? '').trim();
+        if (!rawUrl) {
+          sendJson(res, 400, { error: 'Job url is required' });
+          return;
+        }
+        const classification = classifySiteAndUrl(rawUrl, { allowLoopback: false });
+        const ledger = readLedgerSafe(resolvedLedgerPath);
+        const resQueue = appendQueueItems(resolvedQueuePath, [{
+          url: rawUrl,
+          site: typeof body?.site === 'string' && body.site.trim() ? body.site.trim().toLowerCase() : classification.site,
+          title: typeof body?.title === 'string' ? body.title.trim() : '',
+          company: typeof body?.company === 'string' ? body.company.trim() : '',
+          score: body?.score !== undefined ? Number(body.score) : 0,
+          source: typeof body?.source === 'string' && body.source.trim() ? body.source.trim() : 'dashboard_ui',
+        }], { ledger });
+        broadcast('state_changed', { reason: 'queue_added', added: resQueue.added.length });
+        sendJson(res, 201, { ok: true, classification, ...resQueue });
+        return;
+      }
+
+      const queueStatusMatch = /^\/api\/queue\/([^/]+)\/status$/.exec(pathname);
+      if (method === 'POST' && queueStatusMatch) {
+        const key = decodeURIComponent(queueStatusMatch[1]);
+        const body = await readJsonBody(req);
+        const status = String(body?.status || '').trim();
+        if (!ALLOWED_QUEUE_STATUSES.has(status)) {
+          sendJson(res, 400, { error: `Unsupported queue status "${status}"` });
+          return;
+        }
+        const updated = updateQueueItemStatus(resolvedQueuePath, key, status, {
+          note: typeof body?.note === 'string' ? body.note : null,
+        });
+        broadcast('state_changed', { reason: 'queue_status_updated', key, status });
+        sendJson(res, 200, { ok: true, item: updated });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/simplify-status') {
+        const shouldProbe = reqUrl.searchParams.get('probe') !== '0' && Boolean(cdpUrl || probeSimplify);
+        if (shouldProbe) {
+          const probed = await simplifyProbeFn(cdpUrl || 'ws://127.0.0.1:9222/devtools/browser').catch(() => null);
+          if (probed && typeof probed === 'object') {
+            latestSimplifyStatus = { ...latestSimplifyStatus, ...probed, simplifyFirstDefault: true };
+          }
+        }
+        const ledger = readLedgerSafe(resolvedLedgerPath);
+        sendJson(res, 200, {
+          ok: true,
+          simplify_copilot: latestSimplifyStatus,
+          simplify_metrics: ledger.simplify_metrics || {
+            runs: 0,
+            simplify_detected_runs: 0,
+            simplify_triggered_runs: 0,
+            simplify_filled_fields: 0,
+            autoapply_filled_fields: 0,
+            residual_fields: 0,
+            by_site: {},
+          },
+          redirect_lineage_count: Array.isArray(ledger.redirect_lineage) ? ledger.redirect_lineage.length : 0,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/simplify-telemetry') {
+        const body = await readJsonBody(req);
+        if (body?.simplify && typeof body.simplify === 'object') {
+          latestSimplifyStatus = {
+            ...latestSimplifyStatus,
+            installed: Boolean(body.simplify.detected || latestSimplifyStatus.installed),
+            activeInCdp: Boolean(body.simplify.detected || latestSimplifyStatus.activeInCdp),
+            last_status: String(body.simplify.status || 'observed'),
+            checked_at: new Date().toISOString(),
+          };
+          if (body.persist === true && existsSync(resolvedLedgerPath)) {
+            try {
+              recordSimplifyMetrics(resolvedLedgerPath, {
+                site: body.target_site || body.site || 'company_portal',
+                simplify: body.simplify,
+                autoapply: body.autoapply || null,
+              });
+            } catch {}
+          }
+        }
+        broadcast('simplify_updated', {
+          simplify_status: latestSimplifyStatus,
+          site: body?.target_site || body?.site || null,
+        });
+        broadcast('state_changed', { reason: 'simplify_telemetry_updated' });
+        sendJson(res, 200, { ok: true, simplify_status: latestSimplifyStatus });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/saved-answers/batch') {
+        const body = await readJsonBody(req);
+        const rawList = Array.isArray(body?.answers) ? body.answers : (Array.isArray(body) ? body : []);
+        const safeEntries = rawList
+          .filter(item => item && typeof item.question === 'string' && item.question.trim() && !SENSITIVE_QUESTION_RE.test(item.question))
+          .map(item => ({
+            question: item.question.trim(),
+            answer: item.answer,
+            values: item.values,
+            site: normalizeQaSite(item.site),
+            controlType: normalizeQaControlType(item.controlType ?? item.control_type),
+            source: item.source || 'dashboard_ui_batch',
+          }));
+        if (safeEntries.length === 0) {
+          sendJson(res, 400, { error: 'At least one non-sensitive question/answer entry is required' });
+          return;
+        }
+        const batchRes = upsertSavedFormAnswersBatch(resolvedLedgerPath, safeEntries);
+        broadcast('state_changed', { reason: 'saved_answers_batch_upserted', count: batchRes.count });
+        sendJson(res, 200, { ok: true, ...batchRes });
         return;
       }
 

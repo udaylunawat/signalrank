@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, existsSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
@@ -208,6 +208,111 @@ test('Playwright UI: Assisted ATS Queue renders Tier-2 items, filters, marks app
     assert.equal(stateAfterBatch.active_batch.limits.lever, undefined);
     assert.equal(stateAfterBatch.active_batch.limits.ashby, undefined);
     assert.equal(stateAfterBatch.active_batch.limits.workday, undefined);
+  } finally {
+    await browser.close();
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Dashboard Control Center API & UI: Simplify-first breakdown, Naukri redirect lineage, Quick Queue URL auto-detect, and batch unknown-question crystallize', async () => {
+  const { dir, ledgerPath, pilotDir } = makeTempFixture();
+  const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  ledger.simplify_metrics = {
+    runs: 3,
+    simplify_detected_runs: 3,
+    simplify_triggered_runs: 3,
+    simplify_filled_fields: 14,
+    autoapply_filled_fields: 6,
+    residual_fields: 6,
+    by_site: { greenhouse: { runs: 2, simplify_filled_fields: 10, autoapply_filled_fields: 4 } },
+  };
+  ledger.redirect_lineage = [
+    {
+      id: 'lin-1',
+      source_site: 'naukri',
+      source_key: 'naukri:123456789012',
+      target_site: 'greenhouse',
+      target_key: 'greenhouse:acme:555111',
+      target_url: 'https://boards.greenhouse.io/acme/jobs/555111',
+      portal_type: 'tier1_ats',
+      title: 'Staff QA Engineer',
+      company: 'Acme Synthetic',
+      status: 'ready',
+      simplify_summary: { simplify_filled: 5, autoapply_filled: 2 },
+      recorded_at: '2026-12-10T01:00:00.000Z',
+    },
+  ];
+  ledger.pending_unknown_questions = [
+    {
+      id: 'uq-1',
+      question: 'Are you open to occasional travel?',
+      normalized_question: 'are you open to occasional travel',
+      site: 'company_portal',
+      control_type: 'radio',
+      options: ['Yes', 'No'],
+      seen_count: 1,
+    },
+  ];
+  writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2));
+
+  const srv = await startDashboardServer({
+    host: '127.0.0.1',
+    port: 0,
+    ledgerPath,
+    pilotDir,
+    probeSimplify: async () => ({ installed: true, activeInCdp: true, cdpReachable: true, extensionId: 'simplify-synth' }),
+  });
+  const browser = await chromium.launch(browserOptions({ headless: true }));
+  try {
+    // API checks: classify-url, simplify-status, queue/add, saved-answers/batch
+    const clsRes = await fetch(`${srv.url}/api/classify-url?url=${encodeURIComponent('https://careers.acme-test.example/jobs/99')}`);
+    assert.equal(clsRes.status, 200);
+    const clsData = await clsRes.json();
+    assert.equal(clsData.classification.site, 'company_portal');
+    assert.equal(clsData.classification.autoSubmitAllowed, false);
+
+    const simpRes = await fetch(`${srv.url}/api/simplify-status?probe=1`);
+    assert.equal(simpRes.status, 200);
+    const simpData = await simpRes.json();
+    assert.equal(simpData.simplify_copilot.activeInCdp, true);
+    assert.equal(simpData.simplify_metrics.simplify_filled_fields, 14);
+    assert.equal(simpData.redirect_lineage_count, 1);
+
+    const qAddRes = await fetch(`${srv.url}/api/queue/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://www.hirist.tech/j/staff-sdet-444555', title: 'Staff SDET' }),
+    });
+    assert.equal(qAddRes.status, 201);
+    const qAddData = await qAddRes.json();
+    assert.equal(qAddData.classification.site, 'hirist');
+    assert.equal(qAddData.added.length, 1);
+
+    // UI checks
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
+
+    await page.waitForSelector('#simplifyControlCard', { state: 'visible' });
+    const fillText = await page.textContent('#simplifyFillSummary');
+    assert.ok(fillText.includes('Simplify filled: 14 (70%)'));
+    assert.ok(fillText.includes('AutoApply filled: 6 (30%)'));
+    assert.ok((await page.textContent('#externalHopsPill')).includes('1 external hop'));
+    assert.ok((await page.textContent('#siteCoverageCountPill')).includes('17 sites supported'));
+
+    await page.waitForSelector('#redirectLineageCard', { state: 'visible' });
+    assert.ok((await page.textContent('#redirectLineageTableBody')).includes('naukri → greenhouse'));
+
+    // Answer & crystallize unknown question inline
+    await page.waitForSelector('#unknownQuestionsCard', { state: 'visible' });
+    await page.click('#unknownQuestionsList .chip-btn:has-text("Yes")');
+    await page.click('#btnSaveAllUnknownQuestions');
+    await page.waitForFunction(() => document.getElementById('unknownQuestionsCard')?.style.display === 'none');
+
+    const stateAfter = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.equal(stateAfter.pending_unknown_questions.length, 0);
+    assert.ok(stateAfter.saved_form_answers.some(a => a.question === 'Are you open to occasional travel?' && a.answer === 'Yes'));
   } finally {
     await browser.close();
     await srv.close();

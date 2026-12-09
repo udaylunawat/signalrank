@@ -19,6 +19,8 @@ export const DEFAULT_ALLOWED_HOSTS = [
   'www.cutshort.io',
   'hirist.com',
   'www.hirist.com',
+  'hirist.tech',
+  'www.hirist.tech',
   'naukri.com',
   'www.naukri.com',
   'instahyre.com',
@@ -29,11 +31,38 @@ export const ATS_ALLOWED_HOSTS = [
   'www.hiring.cafe',
   'hiringcafe.com',
   'www.hiringcafe.com',
+  'openingsfirst.com',
+  'www.openingsfirst.com',
   'boards.greenhouse.io',
   'job-boards.greenhouse.io',
+  '*.greenhouse.io',
   'jobs.lever.co',
+  '*.lever.co',
   'jobs.ashbyhq.com',
+  '*.ashbyhq.com',
+  '*.myworkdayjobs.com',
+  '*.myworkdaysite.com',
+  '*.workday.com',
+  '*.icims.com',
+  '*.taleo.net',
+  '*.successfactors.com',
+  '*.successfactors.eu',
+  '*.smartrecruiters.com',
+  '*.bamboohr.com',
+  '*.workable.com',
 ];
+
+export function isHostAllowedInSet(hostname, allowedHosts) {
+  const lower = String(hostname ?? '').trim().toLowerCase();
+  if (!lower || !allowedHosts) return false;
+  if (allowedHosts.has(lower)) return true;
+  for (const pattern of allowedHosts) {
+    if (typeof pattern !== 'string' || !pattern.startsWith('*.') || pattern.length <= 2) continue;
+    const suffix = pattern.slice(2);
+    if (lower === suffix || lower.endsWith(`.${suffix}`)) return true;
+  }
+  return false;
+}
 
 function readFlagValue(argv, index, flagName) {
   const arg = argv[index];
@@ -64,7 +93,19 @@ export function validateDashboardUrl(rawUrl) {
 
 const CAPTURE_MODES = new Set(['minimal', 'balanced', 'full']);
 const PACE_PROFILES = new Set(['conservative', 'balanced', 'fast_test']);
-export const ATS_SITES = new Set(['hiringcafe', 'greenhouse', 'lever', 'ashby', 'workday']);
+export const ATS_SITES = new Set([
+  'hiringcafe', 'openingsfirst',
+  'greenhouse', 'lever', 'ashby', 'workday',
+  'icims', 'taleo', 'successfactors', 'smartrecruiters', 'bamboohr', 'workable',
+  'company_portal',
+]);
+const RUNNABLE_SITES = new Set([
+  'auto',
+  'cutshort', 'hirist', 'naukri', 'instahyre',
+  'greenhouse', 'lever', 'ashby', 'workday',
+  'icims', 'taleo', 'successfactors', 'smartrecruiters', 'bamboohr', 'workable',
+  'company_portal',
+]);
 
 export function redactErrorText(msg) {
   return String(msg ?? '')
@@ -169,6 +210,9 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
   let cliPaceProfile = '';
   let cliTrimTrackers = false;
   let cliEnableAts = false;
+  let cliSimplifyFirst = null;
+  let cliAllowExternalRedirect = null;
+  let cliAllowAccountCreation = false;
   let attachExisting = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -179,6 +223,16 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
       cliTrimTrackers = true;
     } else if (arg === '--enable-ats') {
       cliEnableAts = true;
+    } else if (arg === '--simplify-first') {
+      cliSimplifyFirst = true;
+    } else if (arg === '--no-simplify') {
+      cliSimplifyFirst = false;
+    } else if (arg === '--allow-external-redirect') {
+      cliAllowExternalRedirect = true;
+    } else if (arg === '--no-external-redirect') {
+      cliAllowExternalRedirect = false;
+    } else if (arg === '--allow-account-creation') {
+      cliAllowAccountCreation = true;
     } else if (arg === '--pilot-dir' || arg.startsWith('--pilot-dir=')) {
       const { value, consumed } = readFlagValue(argv, i, '--pilot-dir');
       cliPilotDir = value;
@@ -257,6 +311,16 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
   const profileDir = rawProfileDir ? resolve(rawProfileDir) : null;
 
   const enableAts = cliEnableAts || /^(?:1|true)$/i.test(String(env.AUTOAPPLY_ENABLE_ATS ?? '').trim());
+  const simplifyFirst = cliSimplifyFirst !== null
+    ? cliSimplifyFirst
+    : !/^(?:0|false)$/i.test(String(env.AUTOAPPLY_SIMPLIFY_FIRST ?? 'true').trim());
+  const allowExternalRedirect = cliAllowExternalRedirect !== null
+    ? cliAllowExternalRedirect
+    : (env.AUTOAPPLY_ALLOW_EXTERNAL_REDIRECT !== undefined
+      ? /^(?:1|true)$/i.test(String(env.AUTOAPPLY_ALLOW_EXTERNAL_REDIRECT).trim())
+      : enableAts);
+  const allowAccountCreation = cliAllowAccountCreation
+    || /^(?:1|true)$/i.test(String(env.AUTOAPPLY_ALLOW_ACCOUNT_CREATION ?? '').trim());
   const hosts = rawAllowedHosts
     .split(',')
     .map((host) => host.trim().toLowerCase())
@@ -283,6 +347,9 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
     paceProfileExplicit,
     trimTrackers,
     enableAts,
+    simplifyFirst,
+    allowExternalRedirect,
+    allowAccountCreation,
     attachExisting,
     allowedHosts: new Set(hosts),
   };
@@ -332,10 +399,16 @@ export function createStageCapture({
       return { stage, skipped: 'manual_authentication' };
     }
     const base = `${Date.now()}-${++sequence}-${stage.replace(/[^a-z0-9_-]/gi, '_')}`;
-    const withTimeout = (p, ms = 6000) => Promise.race([
-      p,
-      new Promise((_, rej) => setTimeout(() => rej(Error(`capture_timeout_${ms}ms`)), ms)),
-    ]);
+    const withTimeout = (p, ms = 6000) => {
+      let timer;
+      return Promise.race([
+        p,
+        new Promise((_, rej) => {
+          timer = setTimeout(() => rej(Error(`capture_timeout_${ms}ms`)), ms);
+          timer.unref?.();
+        }),
+      ]).finally(() => clearTimeout(timer));
+    };
     const html = await withTimeout(page.content(), 6000);
     const htmlPath = captureMode === 'minimal' ? null : resolve(capturesDir, base + '.html');
     if (htmlPath) {
@@ -495,6 +568,9 @@ export async function runPilot(config) {
     paceProfileExplicit = false,
     trimTrackers = false,
     enableAts = false,
+    simplifyFirst = true,
+    allowExternalRedirect = false,
+    allowAccountCreation = false,
     attachExisting,
     allowedHosts,
   } = config;
@@ -565,6 +641,8 @@ export async function runPilot(config) {
       if (!context) throw Error('Existing Chrome context unavailable');
       return {
         context,
+        bridge,
+        simplifyExtension: bridge.simplifyExtension ?? null,
         mode: 'user_approved_existing_chrome',
         close: async () => {
           await browser.close().catch(() => null);
@@ -590,10 +668,28 @@ export async function runPilot(config) {
   function portal(url) {
     try {
       const u = new URL(url);
-      return u.protocol === 'https:' && normalizedAllowedHosts.has(u.hostname.toLowerCase());
+      return u.protocol === 'https:' && isHostAllowedInSet(u.hostname.toLowerCase(), normalizedAllowedHosts);
     } catch {
       return false;
     }
+  }
+
+  async function pushSimplifyTelemetry(result) {
+    if (!dashboardUrl || !result) return;
+    if (!result.simplify && !result.simplify_summary && !result.chained_external_portal) return;
+    fetch(`${dashboardUrl}/api/simplify-telemetry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(redactForStdout({
+        site: result.target_site || result.site || 'batch',
+        simplify: result.simplify || null,
+        autoapply: result.autoapply || null,
+        simplify_summary: result.simplify_summary || null,
+        chained_external_portal: Boolean(result.chained_external_portal),
+        source_site: result.source_site || null,
+        target_site: result.target_site || null,
+      })),
+    }).catch(() => null);
   }
 
   const capture = createStageCapture({
@@ -626,6 +722,9 @@ export async function runPilot(config) {
     status: attachExisting ? 'existing_session_connected' : 'manual_login_ready',
     mode: session.mode,
     instahyre: 'deferred',
+    simplify_first: simplifyFirst,
+    allow_external_redirect: allowExternalRedirect,
+    simplify_extension: session.simplifyExtension ?? null,
   });
 
   const input = createInterface({ input: process.stdin, terminal: false });
@@ -786,10 +885,14 @@ export async function runPilot(config) {
         const effectiveCommand = {
           trimTrackers,
           paceProfile: effectivePaceProfile,
+          enableAts,
+          simplifyFirst,
+          allowExternalRedirect,
+          allowAccountCreation,
           ...command,
         };
         try {
-          announce(await runAutonomousBatch({
+          const batchOut = await runAutonomousBatch({
             context,
             ledgerPath,
             capture,
@@ -797,7 +900,10 @@ export async function runPilot(config) {
             command: effectiveCommand,
             requestHandover,
             rateGovernor,
-          }));
+            cdpBridge: session.bridge ?? null,
+          });
+          await pushSimplifyTelemetry(batchOut);
+          announce(batchOut);
         } finally {
           await persistAndPushRateTelemetry();
           const filename = createBenchmarkFilename({
@@ -811,20 +917,23 @@ export async function runPilot(config) {
         }
       } else if (command.op === 'run') {
         validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
-        if (!['cutshort', 'hirist', 'naukri', 'instahyre', 'greenhouse', 'lever', 'ashby', 'workday'].includes(command.site)) {
+        if (command.site && !RUNNABLE_SITES.has(String(command.site).toLowerCase())) {
           throw Error('Site not authorized');
         }
-        const adapter = await import(`../autoapply/pilot_adapters/${command.site}.mjs?t=${Date.now()}`);
+        const { executeUnifiedTarget } = await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`);
         const benchmark = new PilotBenchmark();
         const requestHandover = command.handover === false
           ? undefined
           : createHandoverRequester(command.handoverTimeoutMs ?? 120000, handoverDeps);
         const effectiveCommand = {
           trimTrackers,
+          simplifyFirst,
+          allowExternalRedirect,
+          allowAccountCreation,
           ...command,
         };
         try {
-          announce(await adapter.run({
+          const runOut = await executeUnifiedTarget({
             context,
             ledgerPath,
             capture,
@@ -832,7 +941,10 @@ export async function runPilot(config) {
             command: effectiveCommand,
             requestHandover,
             rateGovernor,
-          }));
+            cdpBridge: session.bridge ?? null,
+          });
+          await pushSimplifyTelemetry(runOut);
+          announce(runOut);
         } finally {
           await persistAndPushRateTelemetry();
           const filename = createBenchmarkFilename({
