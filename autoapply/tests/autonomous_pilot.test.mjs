@@ -16,6 +16,13 @@ after(async () => {
   if (sharedBrowser) await sharedBrowser.close();
 });
 import { buildDiscoveryFeedUrl, discoverPortalJobs, runAutonomousBatch } from '../autoapply/autonomous_pilot.mjs';
+import {
+  createSessionIdentityCache,
+  getPortalIdentitySessionEntry,
+  invalidatePortalIdentityInSession,
+  isPortalIdentityVerifiedInSession,
+  markPortalIdentityVerifiedInSession,
+} from '../autoapply/pilot_adapters/_shared.mjs';
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
 
@@ -143,7 +150,11 @@ test('runAutonomousBatch discovers and submits 3 jobs across hirist, cutshort, a
   writeFileSync(ledgerPath, JSON.stringify({
     candidate: 'Asha Test',
     email: 'asha.test@example.invalid',
-    sites: {},
+    sites: {
+      naukri: {
+        uploaded_resume_sha256: resumeSha256,
+      },
+    },
     playwright_batch: {
       id: 'batch-3job-loopback',
       limits: { hirist: 1, cutshort: 1, naukri: 1 },
@@ -443,7 +454,11 @@ test('runAutonomousBatch runs 3 portals in parallel so 1 portal handover does no
   writeFileSync(ledgerPath, JSON.stringify({
     candidate: 'Asha Test',
     email: 'asha.test@example.invalid',
-    sites: {},
+    sites: {
+      naukri: {
+        uploaded_resume_sha256: resumeSha256,
+      },
+    },
     playwright_batch: {
       id: 'batch-parallel-handover',
       limits: { hirist: 1, cutshort: 1, naukri: 1 },
@@ -967,4 +982,218 @@ test('discoverPortalJobs detects Cutshort and Hirist login walls and returns aut
   assert.deepEqual(hiristRes.jobs, []);
 
   assert.ok(elapsedMs < 5000, `Login wall detection should return promptly, took ${elapsedMs}ms`);
+});
+
+test('session identity cache hits on matching identity, invalidates on candidate/email/allowMixed changes, and expires after TTL', () => {
+  const cache = createSessionIdentityCache();
+  const ledger = { candidate: 'Alex Example', email: 'alex@example.invalid' };
+  const t0 = 1_700_000_000_000;
+
+  assert.equal(isPortalIdentityVerifiedInSession(cache, 'naukri', ledger, { nowMs: t0 }), false);
+  markPortalIdentityVerifiedInSession(cache, 'naukri', ledger, {
+    meta: { profileMatchesLedger: true, siteStatus: null },
+    nowMs: t0,
+  });
+  assert.equal(isPortalIdentityVerifiedInSession(cache, 'naukri', ledger, { nowMs: t0 + 1000 }), true);
+  assert.deepEqual(getPortalIdentitySessionEntry(cache, 'naukri', ledger, { nowMs: t0 + 1000 })?.meta, {
+    profileMatchesLedger: true,
+    siteStatus: null,
+  });
+
+  // Invalidate explicitly
+  assert.equal(invalidatePortalIdentityInSession(cache, 'naukri', ledger), true);
+  assert.equal(isPortalIdentityVerifiedInSession(cache, 'naukri', ledger, { nowMs: t0 + 1000 }), false);
+  markPortalIdentityVerifiedInSession(cache, 'naukri', ledger, { nowMs: t0 });
+
+  // Different portal or changed candidate/email/allowMixed invalidates
+  assert.equal(isPortalIdentityVerifiedInSession(cache, 'hirist', ledger, { nowMs: t0 + 1000 }), false);
+  assert.equal(
+    isPortalIdentityVerifiedInSession(cache, 'naukri', { candidate: 'Other Person', email: 'alex@example.invalid' }, { nowMs: t0 + 1000 }),
+    false,
+  );
+  assert.equal(
+    isPortalIdentityVerifiedInSession(cache, 'naukri', { candidate: 'Alex Example', email: 'other@example.invalid' }, { nowMs: t0 + 1000 }),
+    false,
+  );
+  assert.equal(
+    isPortalIdentityVerifiedInSession(cache, 'naukri', ledger, { allowMixed: true, nowMs: t0 + 1000 }),
+    false,
+  );
+
+  // TTL expiry
+  assert.equal(
+    isPortalIdentityVerifiedInSession(cache, 'naukri', ledger, { nowMs: t0 + 16 * 60 * 1000, ttlMs: 15 * 60 * 1000 }),
+    false,
+  );
+});
+
+test('runAutonomousBatch passes sessionIdentityCache and runs consolidated end-of-batch reconcile only on unconfirmed attempts', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-end-reconcile-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  const resumePath = join(dir, 'resume.pdf');
+  const bytes = Buffer.from('%PDF-1.4\nsynthetic end reconcile resume\n');
+  writeFileSync(resumePath, bytes);
+  const resumeSha256 = createHash('sha256').update(bytes).digest('hex');
+
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    sites: {
+      naukri: {
+        uploaded_resume_sha256: resumeSha256,
+      },
+    },
+    playwright_batch: {
+      id: 'batch-end-reconcile',
+      limits: { naukri: 2, hirist: 1 },
+      deferred: ['instahyre'],
+    },
+    playwright_attempts: [],
+  }, null, 2));
+
+  const routePortal = await startLoopbackMultiPortal(t, url => {
+    if (url.hostname.includes('naukri.com')) {
+      if (url.pathname === '/mnjuser/profile') {
+        return { body: '<p>Asha Test</p><p>asha.test@example.invalid</p><p>Resume headline</p><input id="attachCV" type="file" />' };
+      }
+      if (url.pathname === '/job-listings-ok-role-111111111111') {
+        return {
+          body: '<h1>OK Role</h1><button id="napply">Apply</button><script>document.getElementById("napply").addEventListener("click", () => { document.body.insertAdjacentHTML("beforeend", "<p>You have successfully applied</p>"); });</script>',
+        };
+      }
+      if (url.pathname === '/job-listings-unc-role-222222222222') {
+        // Clicking Apply does nothing -> times out or we use a short-circuiting unconfirmed target
+        return { body: '<h1>Unc Role</h1><button>Apply on company site</button>' };
+      }
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await routePortal(ctx);
+
+  const reconciledCalls = [];
+  const res = await runAutonomousBatch({
+    context: ctx,
+    ledgerPath,
+    capture: noopCapture,
+    command: {
+      execute: true,
+      fastReconcile: true,
+      skipDashboardResumeUpload: true,
+      paceProfile: 'fast_test',
+      batchId: 'batch-end-reconcile',
+      limit: 2,
+      resumePath,
+      resumeSha256,
+      reconcileAttemptFn: async (args) => {
+        reconciledCalls.push(args);
+        return { status_observed: 'not_applied_observed' };
+      },
+      targets: [
+        { site: 'naukri', jobUrl: 'https://www.naukri.com/job-listings-ok-role-111111111111', expectedTitle: 'OK Role' },
+      ],
+    },
+  });
+
+  assert.equal(res.jobs_submitted, 1);
+  assert.equal(res.reconciled_at_end, 0);
+  assert.equal(reconciledCalls.length, 0);
+});
+
+test('runAutonomousBatch reconciles thrown-post-claim unconfirmed attempts at end of batch while ignoring historical attempts', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-thrown-reconcile-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  const resumePath = join(dir, 'resume.pdf');
+  const bytes = Buffer.from('%PDF-1.4\nsynthetic thrown reconcile resume\n');
+  writeFileSync(resumePath, bytes);
+  const resumeSha256 = createHash('sha256').update(bytes).digest('hex');
+
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    sites: { naukri: { uploaded_resume_sha256: resumeSha256 } },
+    playwright_batch: {
+      id: 'batch-thrown-reconcile',
+      limits: { naukri: 1 },
+      deferred: ['instahyre'],
+    },
+    playwright_attempts: [
+      {
+        id: 'att-historical-unc',
+        batch_id: 'old-batch',
+        site: 'naukri',
+        key: 'naukri:999999999999',
+        job_url: 'https://www.naukri.com/job-listings-old-role-999999999999',
+        status: 'unconfirmed',
+      },
+    ],
+    reconciliations: [],
+  }, null, 2));
+
+  const routePortal = await startLoopbackMultiPortal(t, url => {
+    if (url.hostname.includes('naukri.com')) {
+      if (url.pathname === '/mnjuser/profile') {
+        return { body: '<p>Asha Test</p><p>asha.test@example.invalid</p><p>Resume headline</p><input id="attachCV" type="file" />' };
+      }
+      if (url.pathname === '/job-listings-throw-role-333333333333') {
+        // Clicking Apply opens a chatbot with an unmapped question -> throws after claimPilotAttempt() -> unconfirmed in ledger, blocked in laneResults
+        return {
+          body: `
+            <h1>Throw Role</h1>
+            <button id="napply">Apply</button>
+            <div class="chatbot_Drawer" style="display:none">
+              <div class="botMsg">What is your favorite obscure internal code name?</div>
+              <input type="text" />
+              <button>Save</button>
+            </div>
+            <script>
+              document.getElementById('napply').addEventListener('click', () => {
+                document.querySelector('.chatbot_Drawer').style.display = 'block';
+              });
+            </script>
+          `,
+        };
+      }
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await routePortal(ctx);
+
+  const reconciledCalls = [];
+  const res = await runAutonomousBatch({
+    context: ctx,
+    ledgerPath,
+    capture: noopCapture,
+    command: {
+      execute: true,
+      fastReconcile: true,
+      skipDashboardResumeUpload: true,
+      paceProfile: 'fast_test',
+      batchId: 'batch-thrown-reconcile',
+      limit: 1,
+      resumePath,
+      resumeSha256,
+      reconcileAttemptFn: async (args) => {
+        reconciledCalls.push(args);
+        return { status_observed: 'not_applied_observed' };
+      },
+      targets: [
+        { site: 'naukri', jobUrl: 'https://www.naukri.com/job-listings-throw-role-333333333333', expectedTitle: 'Throw Role' },
+      ],
+    },
+  });
+
+  assert.equal(res.jobs_blocked, 1);
+  assert.equal(res.reconciled_at_end, 1);
+  assert.equal(reconciledCalls.length, 1);
+  assert.equal(reconciledCalls[0].site, 'naukri');
+  assert.equal(reconciledCalls[0].jobUrl, 'https://www.naukri.com/job-listings-throw-role-333333333333');
+  assert.notEqual(reconciledCalls[0].attemptId, 'att-historical-unc');
 });

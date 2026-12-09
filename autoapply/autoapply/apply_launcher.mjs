@@ -116,6 +116,7 @@ export function formatApplyHelp() {
     '  --no-open                      Do not auto-open the Assistance Dashboard in your browser',
     '  --skip-onboarding              Bypass the first-run Onboarding Wizard readiness gate',
     '  --fast-reconcile               Defer post-submit history reload when strong confirmation is observed (default: true)',
+    '  --strict-reconcile             Force per-job post-submit history reload (disables --fast-reconcile)',
     '  --help, -h                     Show this help message',
   ].join('\n');
 }
@@ -188,7 +189,7 @@ export function parseApplyArgs(
       skipOnboarding = true;
     } else if (arg === '--fast-reconcile') {
       fastReconcile = true;
-    } else if (arg === '--no-fast-reconcile') {
+    } else if (arg === '--no-fast-reconcile' || arg === '--strict-reconcile') {
       fastReconcile = false;
     } else if (arg === '--resume' || arg.startsWith('--resume=')) {
       const { value, consumed } = readFlagValue(argv, i, '--resume');

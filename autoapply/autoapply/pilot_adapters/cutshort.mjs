@@ -14,6 +14,9 @@ import {
   attachSafeTrackerTrimming,
   getCachedIdentity,
   invalidateCachedIdentity,
+  invalidatePortalIdentityInSession,
+  isPortalIdentityVerifiedInSession,
+  markPortalIdentityVerifiedInSession,
   normalize,
   pauseForHumanGate,
   resolveControlWithLadder,
@@ -1086,16 +1089,30 @@ export async function run({
         throw Error('Cutshort login or setup is required');
       }
       setCachedIdentity(context, 'cutshort', { candidate: ledger.candidate, email: ledger.email });
+      if (command.sessionIdentityCache instanceof Map) {
+        markPortalIdentityVerifiedInSession(command.sessionIdentityCache, 'cutshort', ledger, {
+          allowMixed: command.allowMixedProfile === true,
+        });
+      }
     }, { category: 'setup' });
     evidence.profile_capture = await capture(page, 'cutshort-profile-verified');
   };
 
   try {
     await rateGovernor?.acquire?.('cutshort');
+    const sessionCached = command.forceProfileCheck !== true &&
+      command.sessionIdentityCache instanceof Map &&
+      isPortalIdentityVerifiedInSession(command.sessionIdentityCache, 'cutshort', ledger, {
+        allowMixed: command.allowMixedProfile === true,
+      });
     const cachedIdentity = command.forceProfileCheck !== true
       ? getCachedIdentity(context, 'cutshort')
       : null;
-    if (cachedIdentity) {
+    if (sessionCached) {
+      await benchmark.measure('cutshort.identity_verification', async () => ({ session_cached: true }), { category: 'setup' });
+      evidence.identity_cached = true;
+      evidence.identity_session_cached = true;
+    } else if (cachedIdentity) {
       evidence.identity_cached = true;
     } else {
       await runIdentityVerification();
@@ -1114,8 +1131,11 @@ export async function run({
         notReadyMessage: 'Cutshort login or setup is required',
         rateGovernor,
       }));
-      if (gateRes?.triggered && cachedIdentity) {
+      if (gateRes?.triggered && (cachedIdentity || sessionCached)) {
         invalidateCachedIdentity(context, 'cutshort');
+        invalidatePortalIdentityInSession(command.sessionIdentityCache, 'cutshort', ledger, {
+          allowMixed: command.allowMixedProfile === true,
+        });
         needsIdentityFallback = true;
         return;
       }

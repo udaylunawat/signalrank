@@ -438,6 +438,73 @@ export function computeRemainingNoticeDaysFromLwd(value, nowMs = Date.now()) {
   return diff;
 }
 
+function _normalizeSkillPhrase(value) {
+  return String(value ?? '')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/[_\-/]+/g, ' ')
+    .replace(/[^a-z0-9.+#\s]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+const SKILL_GENERIC_SUFFIX_RE = /\b(?:testing|automation|framework|frameworks|tools?)\b/gi;
+
+/**
+ * Deterministically resolve years of experience for a named or compound/glued skill
+ * ONLY when backed by explicit `skill_experience_years` entries (never guesses unknown tools).
+ */
+export function resolveSkillExperience(questionText, skillExperienceYears = {}) {
+  if (!skillExperienceYears || typeof skillExperienceYears !== 'object' || Array.isArray(skillExperienceYears)) {
+    return null;
+  }
+  const rawQ = String(questionText ?? '');
+  if (!/\b(?:years?\s*(?:of\s*)?)?experience\b/i.test(rawQ)) return null;
+
+  const topicMatch = /\b(?:in|with|on|using)\s+([^?.;!]+)/i.exec(rawQ);
+  if (!topicMatch) return null;
+
+  const normMap = new Map();
+  for (const [k, v] of Object.entries(skillExperienceYears)) {
+    const nk = _normalizeSkillPhrase(k);
+    if (nk && v != null && String(v).trim() !== '' && Number.isFinite(Number(v))) {
+      normMap.set(nk, Number(v));
+    }
+  }
+  if (normMap.size === 0) return null;
+
+  const phrase = _normalizeSkillPhrase(topicMatch[1]);
+  if (!phrase) return null;
+
+  // 1. Exact match
+  if (normMap.has(phrase)) return String(normMap.get(phrase));
+
+  // 2. Safe canonical alias fallbacks (prefer most specific)
+  if (phrase === 'rest api testing' || phrase === 'rest api') {
+    for (const alias of ['rest api testing', 'rest api', 'rest assured', 'api testing', 'api']) {
+      if (normMap.has(alias)) return String(normMap.get(alias));
+    }
+  }
+
+  // 3. Strip trailing generic suffix ("java selenium testing" -> "java selenium")
+  const stripped = phrase.replace(SKILL_GENERIC_SUFFIX_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (stripped && normMap.has(stripped)) {
+    return String(normMap.get(stripped));
+  }
+
+  // 4. Multi-skill glued phrases: ONLY when EVERY core skill token exists in skill_experience_years
+  const coreTokens = (stripped || phrase)
+    .split(/\s+/)
+    .filter(tok => tok && tok !== 'and');
+  if (coreTokens.length >= 2 && coreTokens.every(tok => normMap.has(tok))) {
+    const minYears = Math.min(...coreTokens.map(tok => normMap.get(tok)));
+    return String(minYears);
+  }
+
+  return null;
+}
+
 export function resolveExtendedDeterministicFact(questionText, facts = {}, { nowMs = Date.now() } = {}) {
   const q = normalizeSpaces(questionText).toLowerCase();
   if (!q || !facts || typeof facts !== 'object') return null;
@@ -555,6 +622,12 @@ export function resolveExtendedDeterministicFact(questionText, facts = {}, { now
     return String(facts.shift_flexible);
   }
 
+  // Explicit skill experience (handles CamelCase glued phrases and safe canonical aliases)
+  if (!/\brelevant\b/i.test(q) && facts.skill_experience_years && typeof facts.skill_experience_years === 'object') {
+    const skillYears = resolveSkillExperience(questionText, facts.skill_experience_years);
+    if (skillYears !== null) return skillYears;
+  }
+
   // Relevant experience specifically (skip when a specific named skill or unknown skill/topic is asked)
   if (/\b(?:relevant\s+(?:years?\s*(?:of\s*)?)?(?:work\s*)?experience|years?\s*(?:of\s*)?relevant\s*(?:work\s*)?experience)\b/i.test(q) &&
       facts.relevant_experience_years != null && String(facts.relevant_experience_years).trim() !== '') {
@@ -637,6 +710,43 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
       const yn = parseExplicitYesNo(facts.shift_flexible);
       if (yn === 'yes') return [hasYes];
       if (yn === 'no') return [hasNo];
+      return null;
+    }
+    if (/\b(?:currently\s+residing|residing\s+in)\b/i.test(q)) {
+      const hasOrRelocate = /\bor\b.*\bwilling\s+to\s+relocat(?:e|ing|ion)\b/i.test(q);
+      const candCity = normalizeSpaces(facts.city).toLowerCase();
+      const cityAliases = new Set(candCity ? [candCity] : []);
+      if (cityAliases.has('bengaluru') || cityAliases.has('bangalore')) {
+        cityAliases.add('bengaluru');
+        cityAliases.add('bangalore');
+      }
+      const inCurrentCity = [...cityAliases].some(c =>
+        new RegExp(`(?<![a-z0-9])${escapeRegex(c)}(?![a-z0-9])`, 'i').test(q),
+      );
+      if (!hasOrRelocate) {
+        return inCurrentCity ? [hasYes] : null;
+      }
+      if (inCurrentCity) return [hasYes];
+      const yn = parseExplicitYesNo(facts.willing_to_relocate);
+      if (yn === 'no') return [hasNo];
+      if (yn === 'yes') {
+        const allowedCities = [
+          facts.city,
+          ...(Array.isArray(facts.relocation_cities) ? facts.relocation_cities : []),
+          ...(Array.isArray(facts.preferred_locations) ? facts.preferred_locations : []),
+        ]
+          .map(c => normalizeSpaces(c).toLowerCase())
+          .filter(Boolean);
+        const expandedCities = new Set(allowedCities);
+        if (expandedCities.has('bengaluru') || expandedCities.has('bangalore')) {
+          expandedCities.add('bengaluru');
+          expandedCities.add('bangalore');
+        }
+        const matchedCity = [...expandedCities].some(city =>
+          new RegExp(`(?<![a-z0-9])${escapeRegex(city)}(?![a-z0-9])`, 'i').test(q),
+        );
+        return matchedCity ? [hasYes] : null;
+      }
       return null;
     }
     if (/\b(?:relocat(?:e|ing|ion)|open\s+to\s+moving)\b/i.test(q) && facts.willing_to_relocate != null) {

@@ -932,3 +932,161 @@ test('Live Naukri fix (#182): ignores pre-existing and visible "Report this job"
   assert.equal(evidence2.chatbot_trace[0].questionText, 'What is your current CTC in LPA?');
   assert.deepEqual(evidence2.chatbot_trace[0].resolvedAnswer, ['24']);
 });
+
+test('Workstream 3: Naukri chatbot forwards Java SeleniumTesting, Rest Api Testing, and residing-or-relocate to form_answers', async t => {
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+  await page.setContent(`
+    <div class="chatbot_Drawer">
+      <div class="botMsg">How many years of experience do you have in Java SeleniumTesting?</div>
+      <input type="text" id="chatInput" />
+      <button id="sendBtn" class="sendMsg">Save</button>
+    </div>
+    <script>
+      let step = 0;
+      const drawer = document.querySelector('.chatbot_Drawer');
+      drawer.addEventListener('click', e => {
+        if (e.target?.id !== 'sendBtn') return;
+        const inp = document.getElementById('chatInput');
+        if (step === 0 && inp && inp.value.trim() === '6') {
+          step = 1;
+          drawer.innerHTML = '<div class="botMsg">How many years of experience do you have in Rest Api Testing?</div>'
+            + '<input type="text" id="chatInput" />'
+            + '<button id="sendBtn" class="sendMsg">Save</button>';
+        } else if (step === 1 && inp && inp.value.trim() === '5') {
+          step = 2;
+          drawer.innerHTML = '<div class="botMsg">Are you currently residing in Bengaluru or willing to relocate to Bengaluru?</div>'
+            + '<label><input type="radio" name="reloc" value="Yes" /> Yes</label>'
+            + '<label><input type="radio" name="reloc" value="No" /> No</label>'
+            + '<button id="sendBtn" class="sendMsg">Save</button>';
+        } else if (step === 2) {
+          drawer.innerHTML = '<div class="botMsg">You have successfully applied to "Senior SDET"</div>';
+        }
+      });
+    </script>
+  `);
+  const trace = [];
+  const facts = {
+    city: 'Pune',
+    willing_to_relocate: 'Yes',
+    relocation_cities: ['Bengaluru', 'Hyderabad'],
+    skill_experience_years: {
+      java: 6,
+      selenium: 6,
+      'rest assured': 5,
+    },
+  };
+  const outcome = await tryHandleChatbot(page, facts, trace);
+  assert.equal(outcome, 'confirmed_text');
+  assert.deepEqual(trace[0].resolvedAnswer, ['6']);
+  assert.deepEqual(trace[1].resolvedAnswer, ['5']);
+  assert.deepEqual(trace[2].resolvedAnswer, ['Yes']);
+});
+
+test('Workstream 3 (#199): 2-job non-mixed Naukri execution with sessionIdentityCache restores profileMatchesLedger and submits Job #2 with profileHits === 1', async t => {
+  const { createSessionIdentityCache } = await import('../autoapply/pilot_adapters/_shared.mjs');
+  let profileHits = 0;
+  let applied1 = false;
+  let applied2 = false;
+  const attachRoute = await startNaukriLoopback(t, url => {
+    if (url.pathname === '/mnjuser/profile') {
+      profileHits += 1;
+      return {
+        body: `<p>Alex Example</p><p>alex.example@example.invalid</p><p>Resume headline</p>
+          <input id="attachCV" type="file" accept=".pdf" />
+          <div id="toast" style="display:none">Resume has been successfully uploaded</div>
+          <script>document.getElementById('attachCV').addEventListener('change', () => { document.getElementById('toast').style.display = 'block'; });</script>`,
+      };
+    }
+    if (url.pathname === '/job-listings-session-one-120326502001') {
+      return {
+        body: `<h1>Senior SDET</h1>
+          ${applied1 ? '<button>Applied</button>' : '<button id="apply-button">Apply</button>'}
+          <div id="banner"></div>
+          <script>document.getElementById('apply-button')?.addEventListener('click', () => { document.getElementById('banner').textContent = 'You have successfully applied to "Senior SDET"'; });</script>`,
+      };
+    }
+    if (url.pathname === '/job-listings-session-two-120326502002') {
+      return {
+        body: `<h1>Lead SDET</h1>
+          ${applied2 ? '<button>Applied</button>' : '<button id="apply-button">Apply</button>'}
+          <div id="banner"></div>
+          <script>document.getElementById('apply-button')?.addEventListener('click', () => { document.getElementById('banner').textContent = 'You have successfully applied to "Lead SDET"'; });</script>`,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const env = makeNaukriFixtureEnv(t);
+  const sessionIdentityCache = createSessionIdentityCache();
+
+  const ctx1 = await sharedBrowser.newContext();
+  t.after(() => ctx1.close());
+  await attachRoute(ctx1, ['naukri.com', 'www.naukri.com']);
+  let loads1 = 0;
+  ctx1.on('response', r => {
+    if (r.url().includes('/job-listings-session-one-120326502001')) {
+      loads1 += 1;
+      if (loads1 >= 2) applied1 = true;
+    }
+  });
+
+  const res1 = await runNaukri({
+    context: ctx1,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri',
+      execute: true,
+      allowMixedProfile: false,
+      directOnly: true,
+      deferHistoryReconciliation: true,
+      batchId: env.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-session-one-120326502001',
+      expectedTitle: 'Senior SDET',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+      sessionIdentityCache,
+    },
+  });
+  assert.equal(res1.status, 'submitted');
+  assert.equal(profileHits, 2); // 1 for identity_verification + 1 for initial resume_upload
+
+  // Job #2 in a fresh browser context with allowMixedProfile: false must still restore profileMatchesLedger from sessionIdentityCache
+  const ctx2 = await sharedBrowser.newContext();
+  t.after(() => ctx2.close());
+  await attachRoute(ctx2, ['naukri.com', 'www.naukri.com']);
+  let loads2 = 0;
+  ctx2.on('response', r => {
+    if (r.url().includes('/job-listings-session-two-120326502002')) {
+      loads2 += 1;
+      if (loads2 >= 2) applied2 = true;
+    }
+  });
+
+  const res2 = await runNaukri({
+    context: ctx2,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri',
+      execute: true,
+      allowMixedProfile: false,
+      directOnly: true,
+      deferHistoryReconciliation: true,
+      batchId: env.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-session-two-120326502002',
+      expectedTitle: 'Lead SDET',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+      sessionIdentityCache,
+    },
+  });
+  assert.equal(res2.status, 'submitted');
+  assert.equal(profileHits, 2); // 0 additional /mnjuser/profile hits on Job #2
+  const evidence2 = JSON.parse(readFileSync(res2.evidencePath, 'utf8'));
+  assert.equal(evidence2.identity_session_cached, true);
+});

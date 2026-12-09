@@ -933,3 +933,12 @@ test('runOneCommandApply defaults to attachMode=auto (prefers existing CDP Chrom
   );
   assert.equal(strictManagedCalls, 0);
 });
+
+test('parseApplyArgs defaults fastReconcile=true and supports --strict-reconcile', () => {
+  const def = parseApplyArgs(['--resume', '/tmp/cv.pdf'], {}, { rootDir: '/workspace/autoapply' });
+  assert.equal(def.fastReconcile, true);
+
+  const strict = parseApplyArgs(['--resume', '/tmp/cv.pdf', '--strict-reconcile'], {}, { rootDir: '/workspace/autoapply' });
+  assert.equal(strict.fastReconcile, false);
+  assert.match(formatApplyHelp(), /--strict-reconcile/);
+});

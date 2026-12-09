@@ -14,7 +14,11 @@ import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
   getCachedIdentity,
+  getPortalIdentitySessionEntry,
   invalidateCachedIdentity,
+  invalidatePortalIdentityInSession,
+  isPortalIdentityVerifiedInSession,
+  markPortalIdentityVerifiedInSession,
   normalize,
   pauseForHumanGate,
   resolveControlWithLadder,
@@ -1561,6 +1565,17 @@ export async function run({
           mixedAuthorized,
           observedProfile,
         });
+        if (command.sessionIdentityCache instanceof Map) {
+          markPortalIdentityVerifiedInSession(command.sessionIdentityCache, 'naukri', ledger, {
+            allowMixed: command.allowMixedProfile === true,
+            meta: {
+              profileMatchesLedger,
+              mixedAuthorized,
+              siteStatus: ledger.sites?.naukri?.status ?? null,
+              observedProfile,
+            },
+          });
+        }
       }
     }, { category: 'setup' });
     evidence.profile_capture = await capture(page, 'naukri-profile-verified');
@@ -1568,6 +1583,18 @@ export async function run({
 
   try {
     await rateGovernor?.acquire?.('naukri');
+    const rawSessionEntry = command.forceProfileCheck !== true &&
+      command.sessionIdentityCache instanceof Map
+      ? getPortalIdentitySessionEntry(command.sessionIdentityCache, 'naukri', ledger, {
+        allowMixed: command.allowMixedProfile === true,
+      })
+      : null;
+    const sessionCached = Boolean(
+      rawSessionEntry &&
+      rawSessionEntry.meta?.siteStatus === (ledger.sites?.naukri?.status ?? null) &&
+      (rawSessionEntry.meta?.profileMatchesLedger === true ||
+        (rawSessionEntry.meta?.mixedAuthorized === true && command.allowMixedProfile === true)),
+    );
     const rawCached = command.forceProfileCheck !== true
       ? getCachedIdentity(context, 'naukri')
       : null;
@@ -1579,7 +1606,13 @@ export async function run({
       rawCached.siteStatus === (ledger.sites?.naukri?.status ?? null)
       ? rawCached
       : null;
-    if (cachedIdentity) {
+    if (sessionCached) {
+      await benchmark.measure('naukri.identity_verification', async () => ({ session_cached: true }), { category: 'setup' });
+      evidence.identity_cached = true;
+      evidence.identity_session_cached = true;
+      profileMatchesLedger = rawSessionEntry.meta.profileMatchesLedger;
+      observedProfile = rawSessionEntry.meta.observedProfile ?? null;
+    } else if (cachedIdentity) {
       profileMatchesLedger = Boolean(cachedIdentity.profileMatchesLedger);
       observedProfile = cachedIdentity.observedProfile ?? null;
       evidence.identity_cached = true;
@@ -1602,8 +1635,11 @@ export async function run({
         notReadyMessage: 'Naukri login or setup is required',
         rateGovernor,
       }));
-      if (gateRes?.triggered && cachedIdentity) {
+      if (gateRes?.triggered && (cachedIdentity || sessionCached)) {
         invalidateCachedIdentity(context, 'naukri');
+        invalidatePortalIdentityInSession(command.sessionIdentityCache, 'naukri', ledger, {
+          allowMixed: command.allowMixedProfile === true,
+        });
         needsIdentityFallback = true;
         return;
       }

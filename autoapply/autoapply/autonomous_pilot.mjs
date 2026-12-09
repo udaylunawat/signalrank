@@ -3,7 +3,12 @@ import { resolveLowMemoryMode } from './browser_config.mjs';
 import { classifyObservedPage } from './naukri.mjs';
 import { canonicalJob, isAttemptKeyBlocked, isHostAllowedForSite } from './pilot_guard.mjs';
 import { PilotBenchmark } from './pilot_benchmark.mjs';
-import { attachSafeTrackerTrimming, normalize } from './pilot_adapters/_shared.mjs';
+import {
+  attachSafeTrackerTrimming,
+  autoReconcileUnconfirmedAttempt,
+  createSessionIdentityCache,
+  normalize,
+} from './pilot_adapters/_shared.mjs';
 import { buildHiringCafeSearchUrl, discoverHiringCafeJobs } from './pilot_adapters/hiringcafe.mjs';
 import { matchesJobFilters, parseExactPostedTimestamp } from './form_answers.mjs';
 import { PortalRateGovernor } from './rate_governor.mjs';
@@ -942,6 +947,9 @@ export async function runAutonomousBatch({
     throw Error('Batch limit must be between 1 and 100');
   }
   const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  const preBatchAttemptIds = new Set(
+    (ledger.playwright_attempts ?? []).map(a => a?.id).filter(Boolean),
+  );
   const rateGovernor = providedRateGovernor ?? new PortalRateGovernor({
     profile: command.paceProfile ?? ledger.rate_profile ?? 'balanced',
   });
@@ -985,6 +993,10 @@ export async function runAutonomousBatch({
   const effectiveTrimTrackers = lowMemoryMode.enabled ? true : command.trimTrackers === true;
 
   const deferHistoryReconciliation = command.fastReconcile !== false;
+  const sessionIdentityCache = command.sessionIdentityCache instanceof Map
+    ? command.sessionIdentityCache
+    : createSessionIdentityCache();
+  const reconcileAttemptFn = command.reconcileAttemptFn ?? autoReconcileUnconfirmedAttempt;
 
   const discoveryReports = [];
   const assistedAtsQueue = [];
@@ -1192,6 +1204,7 @@ export async function runAutonomousBatch({
           forceProfileCheck: command.forceProfileCheck,
           trimTrackers: effectiveTrimTrackers,
           deferHistoryReconciliation,
+          sessionIdentityCache,
           ...(command.directOnly !== undefined ? { directOnly: command.directOnly } : {}),
           ...(command.maxAgeHours !== undefined ? { maxAgeHours: command.maxAgeHours } : {}),
           ...(command.requireExactTimestamp !== undefined ? { requireExactTimestamp: command.requireExactTimestamp } : {}),
@@ -1320,6 +1333,55 @@ export async function runAutonomousBatch({
     }
   }
 
+  let reconciledAtEnd = 0;
+  if (deferHistoryReconciliation === true && execute === true && command.reconcileAtEnd !== false) {
+    let latestLedger = null;
+    try {
+      latestLedger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    } catch {
+      latestLedger = null;
+    }
+    const alreadyReconciledIds = new Set(
+      (latestLedger?.reconciliations ?? []).map(rec => rec?.attempt_id).filter(Boolean),
+    );
+    const seenAttemptIds = new Set();
+    const toReconcile = [];
+    for (const a of latestLedger?.playwright_attempts ?? []) {
+      if (!a || !a.id || a.status !== 'unconfirmed') continue;
+      if (preBatchAttemptIds.has(a.id) || alreadyReconciledIds.has(a.id) || seenAttemptIds.has(a.id)) {
+        continue;
+      }
+      seenAttemptIds.add(a.id);
+      toReconcile.push({
+        attemptId: a.id,
+        site: a.site,
+        jobUrl: a.job_url,
+      });
+    }
+    if (toReconcile.length > 0) {
+      const reconcilePage = await context.newPage().catch(() => null);
+      try {
+        for (const item of toReconcile) {
+          try {
+            await reconcileAttemptFn({
+              context,
+              page: reconcilePage,
+              ledgerPath,
+              attemptId: item.attemptId,
+              site: item.site,
+              jobUrl: item.jobUrl,
+            });
+            reconciledAtEnd += 1;
+          } catch {
+            // Non-fatal: ambiguous/gated attempts remain unconfirmed for manual review.
+          }
+        }
+      } finally {
+        if (reconcilePage) await reconcilePage.close().catch(() => null);
+      }
+    }
+  }
+
   const batchReport = benchmark.report();
   const categoryElapsed = effectiveParallel
     ? laneBenchmarks.reduce((acc, lb) => {
@@ -1359,6 +1421,7 @@ export async function runAutonomousBatch({
     jobs_draft_aborted: draftAbortedCount,
     jobs_unconfirmed: unconfirmedCount,
     jobs_blocked: blockedCount,
+    reconciled_at_end: reconciledAtEnd,
     portal_statuses: portalStatuses,
     rate_telemetry: typeof rateGovernor.snapshot === 'function' ? rateGovernor.snapshot() : {},
     discovery: discoveryReports,

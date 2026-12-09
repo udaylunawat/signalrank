@@ -10,6 +10,9 @@ import {
   attachSafeTrackerTrimming,
   getCachedIdentity,
   invalidateCachedIdentity,
+  invalidatePortalIdentityInSession,
+  isPortalIdentityVerifiedInSession,
+  markPortalIdentityVerifiedInSession,
   pauseForHumanGate,
   resolveControlWithLadder,
   setCachedIdentity,
@@ -52,15 +55,29 @@ async function verifyJob(page, job, expectedTitle, { ledgerPath = null } = {}) {
   if (canonicalJob('hirist', page.url()).key !== job.key) {
     throw Error('Hirist posting identity changed');
   }
-  const heading = page.getByRole('heading', { name: expectedTitle, exact: true, level: 1 });
-  await heading.waitFor({ state: 'visible', timeout: 30000 });
-  if (await heading.count() !== 1) throw Error('Ambiguous Hirist posting title');
-  const body = normalize(await page.locator('body').innerText());
-  if (/already applied|application (?:has been )?submitted|job (?:expired|closed|no longer available)/i.test(body)) {
+  const handle = await page.waitForFunction(title => {
+    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+    const isVis = el => Boolean(
+      el && el.getClientRects().length > 0 &&
+      getComputedStyle(el).visibility !== 'hidden' &&
+      getComputedStyle(el).display !== 'none',
+    );
+    const h1s = [...document.querySelectorAll('h1, [role="heading"][aria-level="1"]')]
+      .filter(el => isVis(el) && norm(el.innerText) === norm(title));
+    if (h1s.length === 0) return false;
+    const body = norm(document.body?.innerText);
+    const unavailable = /already applied|application (?:has been )?submitted|job (?:expired|closed|no longer available)/i.test(body);
+    const primaryCount = [...document.querySelectorAll('button, [role="button"]')]
+      .filter(el => isVis(el) && norm(el.innerText) === 'Apply').length;
+    return { headingCount: h1s.length, unavailable, primaryCount };
+  }, expectedTitle, { timeout: 30000, polling: 25 });
+  const snap = await handle.jsonValue();
+  await handle.dispose();
+  if (snap.headingCount !== 1) throw Error('Ambiguous Hirist posting title');
+  if (snap.unavailable) {
     throw Error('Posting is already applied, unavailable or uncertain');
   }
-  const primary = page.getByRole('button', { name: 'Apply', exact: true }).filter({ visible: true });
-  if (await primary.count() > 2) throw Error('Unqualified Hirist Apply controls');
+  if (snap.primaryCount > 2) throw Error('Unqualified Hirist Apply controls');
   const resolved = await resolveControlWithLadder(page, {
     site: 'hirist',
     controlName: 'apply_button',
@@ -197,16 +214,30 @@ export async function run({
         throw Error('Hirist login or setup is required');
       }
       setCachedIdentity(context, 'hirist', { candidate: ledger.candidate, email: ledger.email });
+      if (command.sessionIdentityCache instanceof Map) {
+        markPortalIdentityVerifiedInSession(command.sessionIdentityCache, 'hirist', ledger, {
+          allowMixed: command.allowMixedProfile === true,
+        });
+      }
     }, { category: 'setup' });
     evidence.profile_capture = await capture(page, 'hirist-profile-verified');
   };
 
   try {
     await rateGovernor?.acquire?.('hirist');
+    const sessionCached = command.forceProfileCheck !== true &&
+      command.sessionIdentityCache instanceof Map &&
+      isPortalIdentityVerifiedInSession(command.sessionIdentityCache, 'hirist', ledger, {
+        allowMixed: command.allowMixedProfile === true,
+      });
     const cachedIdentity = command.forceProfileCheck !== true
       ? getCachedIdentity(context, 'hirist')
       : null;
-    if (cachedIdentity) {
+    if (sessionCached) {
+      await benchmark.measure('hirist.identity_verification', async () => ({ session_cached: true }), { category: 'setup' });
+      evidence.identity_cached = true;
+      evidence.identity_session_cached = true;
+    } else if (cachedIdentity) {
       evidence.identity_cached = true;
     } else {
       await runIdentityVerification();
@@ -225,8 +256,11 @@ export async function run({
         notReadyMessage: 'Hirist login or setup is required',
         rateGovernor,
       }));
-      if (gateRes?.triggered && cachedIdentity) {
+      if (gateRes?.triggered && (cachedIdentity || sessionCached)) {
         invalidateCachedIdentity(context, 'hirist');
+        invalidatePortalIdentityInSession(command.sessionIdentityCache, 'hirist', ledger, {
+          allowMixed: command.allowMixedProfile === true,
+        });
         needsIdentityFallback = true;
         return;
       }

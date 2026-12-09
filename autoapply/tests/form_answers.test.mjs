@@ -22,6 +22,7 @@ import {
   resolveExtendedDeterministicFact,
   resolveExtendedOptionSelection,
   resolveOptionSelection,
+  resolveSkillExperience,
 } from '../autoapply/form_answers.mjs';
 import {
   deleteSavedFormAnswer,
@@ -954,4 +955,72 @@ test('inferCanonicalFactKey maps safe screening questions and strictly returns n
   for (const q of blockedCases) {
     assert.equal(inferCanonicalFactKey(q), null, `Expected null for unsafe/specific question: "${q}"`);
   }
+});
+
+test('resolveSkillExperience & compound residing-or-relocate handle live Naukri chatbot phrasings without guessing unknown tools', () => {
+  const facts = {
+    city: 'Pune',
+    willing_to_relocate: 'Yes',
+    relocation_cities: ['Bengaluru', 'Pune'],
+    skill_experience_years: {
+      java: 7,
+      selenium: 5,
+      'rest assured': 6,
+      api: 6,
+    },
+  };
+
+  // Glued CamelCase compound skill ("Java SeleniumTesting") -> min(java=7, selenium=5) = "5"
+  assert.equal(
+    resolveSkillExperience('How many years of experience do you have in Java SeleniumTesting?', facts.skill_experience_years),
+    '5',
+  );
+  assert.equal(
+    resolveDeterministicFact('How many years of experience do you have in Java SeleniumTesting?', facts),
+    '5',
+  );
+
+  // "Rest Api Testing" -> resolves via "rest assured" / "api" alias = "6"
+  assert.equal(
+    resolveDeterministicFact('How many years of experience do you have in Rest Api Testing?', facts),
+    '6',
+  );
+
+  // Unknown component skill MUST still return null (never guess!)
+  assert.equal(
+    resolveDeterministicFact('How many years of experience do you have in Java GraphQL?', facts),
+    null,
+  );
+  assert.equal(
+    resolveDeterministicFact('How many years of experience do you have in Rust Testing?', facts),
+    null,
+  );
+
+  // Compound "currently residing in X or willing to relocate to X?"
+  assert.deepEqual(
+    resolveOptionSelection(
+      'Are you currently residing in Bengaluru or willing to relocate to Bengaluru?',
+      ['Yes', 'No'],
+      facts,
+    ),
+    ['Yes'],
+  );
+  // Unlisted city in compound prompt still fails closed (null)
+  assert.equal(
+    resolveOptionSelection(
+      'Are you currently residing in Chennai or willing to relocate to Chennai?',
+      ['Yes', 'No'],
+      facts,
+    ),
+    null,
+  );
+  // Standalone "currently residing in X?" (no "or willing to relocate") remains strictly guarded
+  assert.equal(
+    resolveOptionSelection('Are you currently residing in Bengaluru?', ['Yes', 'No'], facts),
+    null,
+  );
+  assert.deepEqual(
+    resolveOptionSelection('Are you currently residing in Pune?', ['Yes', 'No'], facts),
+    ['Yes'],
+  );
 });

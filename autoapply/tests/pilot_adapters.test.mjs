@@ -2590,3 +2590,82 @@ test('Onboarding LWD fix: Cutshort & _shared accept ISO YYYY-MM-DD and DD-MM-YYY
   assert.equal(res.status, 'submitted');
   assert.equal(observedFilledDate, '31-12-2026');
 });
+
+test('Workstream 3: sessionIdentityCache verifies Hirist identity on Job #1, skips profile navigation on Job #2, and job_preflight completes < 1500ms', async t => {
+  const { createSessionIdentityCache } = await import('../autoapply/pilot_adapters/_shared.mjs');
+  const { run: runHirist } = await import('../autoapply/pilot_adapters/hirist.mjs');
+
+  const env = makeFixtureEnv(t, {
+    site: 'hirist',
+    jobUrl: 'https://www.hirist.com/j/sdet-one-900001',
+    title: 'SDET One',
+  });
+  const envLedger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+
+  let profileHits = 0;
+  const attachRoute = await startLoopbackFixture(t, url => {
+    if (url.pathname === '/myprofile') {
+      profileHits += 1;
+      return { body: `<p>${envLedger.candidate}</p><p>${envLedger.email}</p>` };
+    }
+    if (url.pathname === '/j/sdet-one-900001') {
+      return { body: '<h1>SDET One</h1><button>Apply</button>' };
+    }
+    if (url.pathname === '/j/sdet-two-900002') {
+      return { body: '<h1>SDET Two</h1><button>Apply</button>' };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await attachRoute(ctx, ['hirist.com', 'www.hirist.com']);
+  const sessionIdentityCache = createSessionIdentityCache();
+
+  const bm1 = new PilotBenchmark();
+  const res1 = await runHirist({
+    context: ctx,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: bm1,
+    command: {
+      site: 'hirist',
+      execute: false,
+      batchId: env.batchId,
+      jobUrl: 'https://www.hirist.com/j/sdet-one-900001',
+      expectedTitle: 'SDET One',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+      sessionIdentityCache,
+    },
+  });
+  assert.equal(res1.status, 'ready');
+  assert.equal(profileHits, 1);
+  const preflight1 = bm1.report().stages.find(s => s.stage === 'hirist.job_preflight');
+  assert.ok(preflight1 && preflight1.elapsed_ms < 1500, `Expected hirist.job_preflight < 1500ms, got ${preflight1?.elapsed_ms}`);
+
+  // Use a fresh page/context? Same sessionIdentityCache on a new context proves sessionIdentityCache (not just context cache) skips /myprofile!
+  const ctx2 = await sharedBrowser.newContext();
+  t.after(() => ctx2.close());
+  await attachRoute(ctx2, ['hirist.com', 'www.hirist.com']);
+  const bm2 = new PilotBenchmark();
+  const res2 = await runHirist({
+    context: ctx2,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: bm2,
+    command: {
+      site: 'hirist',
+      execute: false,
+      batchId: env.batchId,
+      jobUrl: 'https://www.hirist.com/j/sdet-two-900002',
+      expectedTitle: 'SDET Two',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+      sessionIdentityCache,
+    },
+  });
+  assert.equal(res2.status, 'ready');
+  assert.equal(profileHits, 1);
+  assert.equal(res2.evidence.identity_session_cached, true);
+});

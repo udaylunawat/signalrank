@@ -19,6 +19,76 @@ import {
 
 export const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
 
+export const SESSION_IDENTITY_CACHE_TTL_MS = 15 * 60 * 1000;
+
+export function createSessionIdentityCache() {
+  return new Map();
+}
+
+export function buildIdentityCacheKey(site, ledger, { allowMixed = false } = {}) {
+  const siteKey = String(site ?? '').trim().toLowerCase();
+  const candidate = String(ledger?.candidate ?? '').trim().toLowerCase();
+  const email = String(ledger?.email ?? '').trim().toLowerCase();
+  const identityHash = createHash('sha256')
+    .update(`${candidate}|${email}|${Boolean(allowMixed)}`)
+    .digest('hex');
+  return `${siteKey}:${identityHash}`;
+}
+
+export function getPortalIdentitySessionEntry(
+  cache,
+  site,
+  ledger,
+  { allowMixed = false, nowMs = Date.now(), ttlMs = SESSION_IDENTITY_CACHE_TTL_MS } = {},
+) {
+  if (!(cache instanceof Map)) return null;
+  const key = buildIdentityCacheKey(site, ledger, { allowMixed });
+  const entry = cache.get(key);
+  if (!entry || entry.verified !== true) return null;
+  if (Number.isFinite(ttlMs) && ttlMs >= 0 && nowMs - entry.verifiedAtMs > ttlMs) {
+    cache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+export function isPortalIdentityVerifiedInSession(
+  cache,
+  site,
+  ledger,
+  { allowMixed = false, nowMs = Date.now(), ttlMs = SESSION_IDENTITY_CACHE_TTL_MS } = {},
+) {
+  return Boolean(getPortalIdentitySessionEntry(cache, site, ledger, { allowMixed, nowMs, ttlMs }));
+}
+
+export function markPortalIdentityVerifiedInSession(
+  cache,
+  site,
+  ledger,
+  { allowMixed = false, meta = null, nowMs = Date.now() } = {},
+) {
+  if (!(cache instanceof Map)) return null;
+  const key = buildIdentityCacheKey(site, ledger, { allowMixed });
+  const entry = {
+    verified: true,
+    verifiedAtMs: nowMs,
+    ...(meta && typeof meta === 'object' ? { meta: { ...meta } } : {}),
+  };
+  cache.set(key, entry);
+  return entry;
+}
+
+export function invalidatePortalIdentityInSession(
+  cache,
+  site,
+  ledger,
+  { allowMixed = false } = {},
+) {
+  if (!(cache instanceof Map)) return false;
+  const key = buildIdentityCacheKey(site, ledger, { allowMixed });
+  return cache.delete(key);
+}
+
 export function reviewedResume(command) {
   if (typeof command?.resumePath !== 'string' || !command.resumePath.trim()) {
     throw Error('Reviewed local PDF path required');

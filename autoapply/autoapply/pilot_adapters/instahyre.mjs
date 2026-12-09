@@ -8,6 +8,9 @@ import {
   attachSafeTrackerTrimming,
   getCachedIdentity,
   invalidateCachedIdentity,
+  invalidatePortalIdentityInSession,
+  isPortalIdentityVerifiedInSession,
+  markPortalIdentityVerifiedInSession,
   normalize,
   pauseForHumanGate,
   reviewedResume,
@@ -244,16 +247,30 @@ export async function run({
         throw lastIdentityErr ?? Error('Instahyre profile identity mismatch');
       }
       setCachedIdentity(context, 'instahyre', { candidate: ledger.candidate, email: ledger.email });
+      if (command.sessionIdentityCache instanceof Map) {
+        markPortalIdentityVerifiedInSession(command.sessionIdentityCache, 'instahyre', ledger, {
+          allowMixed: command.allowMixedProfile === true,
+        });
+      }
     }, { category: 'setup' });
     evidence.profile_capture = await capture(page, 'instahyre-profile-verified');
   };
 
   try {
     await rateGovernor?.acquire?.('instahyre');
+    const sessionCached = command.forceProfileCheck !== true &&
+      command.sessionIdentityCache instanceof Map &&
+      isPortalIdentityVerifiedInSession(command.sessionIdentityCache, 'instahyre', ledger, {
+        allowMixed: command.allowMixedProfile === true,
+      });
     const cachedIdentity = command.forceProfileCheck !== true
       ? getCachedIdentity(context, 'instahyre')
       : null;
-    if (cachedIdentity) {
+    if (sessionCached) {
+      await benchmark.measure('instahyre.identity_verification', async () => ({ session_cached: true }), { category: 'setup' });
+      evidence.identity_cached = true;
+      evidence.identity_session_cached = true;
+    } else if (cachedIdentity) {
       evidence.identity_cached = true;
     } else {
       await runIdentityVerification();
@@ -278,8 +295,11 @@ export async function run({
         notReadyMessage: 'Instahyre mobile OTP verification or login is required',
         rateGovernor,
       }));
-      if (gateRes?.triggered && cachedIdentity) {
+      if (gateRes?.triggered && (cachedIdentity || sessionCached)) {
         invalidateCachedIdentity(context, 'instahyre');
+        invalidatePortalIdentityInSession(command.sessionIdentityCache, 'instahyre', ledger, {
+          allowMixed: command.allowMixedProfile === true,
+        });
         needsIdentityFallback = true;
         return;
       }
