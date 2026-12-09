@@ -8,6 +8,35 @@ Start with the **[Setup, Signup, Login & Usage Guide](SETUP_GUIDE.md)** to confi
 See [the remaining-issues fixes](docs/REMAINING_ISSUES_FIXES_2026-12-02.md) for earlier validation. Other
 copied historical documents describe earlier environments and may be stale.
 
+## Supported Sites
+
+AutoApply supports **10 active sites** across Indian job portals, direct company ATS lanes, and discovery aggregators, plus **6 classified Tier-2 ATS platforms** routed to the Dashboard Assisted Queue (and `127.0.0.1` / `localhost` loopback fixtures for testing):
+
+### Indian Job Portals (Discovery + Direct Apply)
+| Site Key | Domains | Capabilities | Adapter |
+| :--- | :--- | :--- | :--- |
+| `naukri` | `naukri.com`, `www.naukri.com` | Feed discovery, direct apply, chatbot Q&A + live handover, shared-profile resume reuse, reconciliation | `autoapply/pilot_adapters/naukri.mjs` |
+| `cutshort` | `cutshort.io`, `www.cutshort.io` | `/profile/all-jobs` discovery, multi-screen modal & resume check, direct apply, post-apply questionnaire handover | `autoapply/pilot_adapters/cutshort.mjs` |
+| `hirist` | `hirist.com`, `hirist.tech` | `/jobfeed` discovery, direct apply, fast-fail on `/screening` questionnaires, history reconciliation | `autoapply/pilot_adapters/hirist.mjs` |
+| `instahyre` | `instahyre.com`, `www.instahyre.com` | Feed & SPA opportunities discovery, modal direct apply, human handover on login/mobile OTP gates | `autoapply/pilot_adapters/instahyre.mjs` |
+
+### Automated Direct Company ATS Lanes (`--enable-ats`, defaults to `draft`)
+| Site Key | Domains | Capabilities | Adapter |
+| :--- | :--- | :--- | :--- |
+| `greenhouse` | `boards.greenhouse.io`, `job-boards.greenhouse.io`, `*.greenhouse.io` | Tier-1 ATS, Simplify Copilot cooperation, per-JD resume upload, Type 1/2/3 crystallization | `autoapply/pilot_adapters/greenhouse.mjs` |
+| `lever` | `jobs.lever.co`, `*.lever.co` | Tier-1 ATS, upload-first resume parse wait, location typeahead, Simplify cooperation | `autoapply/pilot_adapters/lever.mjs` |
+| `ashby` | `jobs.ashbyhq.com`, `*.ashbyhq.com` | Tier-1 ATS, hidden radios & comboboxes, Simplify cooperation | `autoapply/pilot_adapters/ashby.mjs` |
+| `workday` | `*.myworkdayjobs.com`, `*.myworkdaysite.com`, `*.workday.com` | Multi-step ATS, opt-in `--allow-account-creation` + OS Credential Vault, human handover on auth/OTP walls | `autoapply/pilot_adapters/workday.mjs` |
+
+### Job Discovery Aggregators (Discovery → ATS Routing)
+| Site Key | Domains | Capabilities | Adapter |
+| :--- | :--- | :--- | :--- |
+| `hiringcafe` | `hiring.cafe`, `hiringcafe.com` | Structured `searchState` discovery; routes Tier-1 ATS + Workday to automated lanes and Tier-2 ATS to Assisted Queue | `autoapply/pilot_adapters/hiringcafe.mjs` |
+| `openingsfirst` | `openingsfirst.com`, `www.openingsfirst.com` | Public/signed-in CDP discovery and `--targets-file` `.json`/`.jsonl` MCP export ingestion → ATS routing | `autoapply/pilot_adapters/openingsfirst.mjs` |
+
+### Classified Tier-2 Assisted-Queue ATS Platforms (No Autonomous Submit)
+Discovered links on **iCIMS** (`*.icims.com`), **Oracle Taleo** (`*.taleo.net`), **SAP SuccessFactors** (`*.successfactors.com`, `*.successfactors.eu`), **SmartRecruiters** (`*.smartrecruiters.com`), **BambooHR** (`*.bamboohr.com`), and **Workable** (`*.workable.com`) are automatically classified and queued in the Dashboard Assisted Queue for human-assisted review rather than autonomously submitted.
+
 ## AutoApply 2027 portal adapters & live handover
 
 - **Portal Adapters (`autoapply/pilot_adapters/`)**:
@@ -124,7 +153,16 @@ When attaching to an existing Chrome window with `chrome://inspect/#remote-debug
 
 ## Workday Opt-In Account Creation & OS Credential Vault
 
-- **Opt-in only (`--allow-account-creation`, default `false`)**: By default, Workday `sign_in` and `create_account` walls pause for human handover. Pass `--allow-account-creation` to let AutoApply generate a strong per-tenant password, save it to your OS Credential Vault **before** submitting, and auto-sign in on future runs.
+- **Opt-in only (`--allow-account-creation`, default `false`)**: By default, Workday `sign_in` and `create_account` walls pause for human handover. Pass `--allow-account-creation` to let AutoApply generate a strong per-tenant password, save it to your OS Credential Vault once account creation succeeds (or enters `email_otp`), and auto-sign in on future runs.
 - **Cross-platform OS storage**: Credentials are stored in **macOS Keychain**, **Windows DPAPI**, or **Linux Secret Service** (with an **AES-256-GCM** encrypted file fallback), never in Git, logs, or evidence JSON.
 - **Chrome Password Manager**: Standard Playwright form submission in real Chrome lets Chrome's native Google Password Manager *"Save password?"* bubble trigger naturally.
 - **Export for Chrome (`--export-passwords-csv <path>`)**: Export stored credentials to a `0600` CSV for one-click import at `chrome://password-manager/settings`, then delete the CSV immediately.
+
+## Progressive Crystallization (Type 1 / Type 2 / Type 3)
+
+AutoApply uses a three-tier Progressive Crystallization runtime (`autoapply/crystallizer.mjs`, `autoapply/dom_primitives.mjs`, `autoapply/self_heal.mjs`):
+
+- **Type 1 (Deterministic, `$0` LLM):** Zero-token canonical core facts, universal Accessibility Tree control primitives (`fillTextOrNumber`, `fillChoice`, `fillTypeahead`, `uploadFileVerified`, `checkGate`), and evidence-promoted `crystallized_rules`.
+- **Type 2 (Hybrid):** Deterministic flow plus at most one batched PII-scrubbed OpenRouter call per form for novel non-sensitive questions/options or drifted widget recovery (`autoapply/self_heal.mjs`), cached in `openrouter_mappings`.
+- **Type 3 (Exploratory):** Human handover in the Dashboard Assistance Inbox and sanitized `127.0.0.1` loopback fixture capture (`scripts/capture_fixture.mjs`) when controls drift repeatedly.
+- **Automatic Demotion & Shadow Mode:** Readback failures, validation errors, `grounded_fact_hash` changes, or user edits in draft mode immediately demote the affected rule (`demoteCrystallizedRule`). Set `AUTOAPPLY_CRYSTALLIZATION_SHADOW=1` to evaluate candidate Type 1 rules silently alongside Type 2 before promoting.
