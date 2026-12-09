@@ -10,16 +10,19 @@ import { browserOptions } from '../autoapply/browser_config.mjs';
 import { run as runGreenhouse } from '../autoapply/pilot_adapters/greenhouse.mjs';
 import { run as runLever } from '../autoapply/pilot_adapters/lever.mjs';
 import { run as runAshby } from '../autoapply/pilot_adapters/ashby.mjs';
-import { upsertOpenRouterMapping, upsertAssistedAtsQueueItems, upsertSavedFormAnswer } from '../autoapply/pilot_guard.mjs';
-import { computeFactKeysHash } from '../autoapply/openrouter_cache.mjs';
+import { upsertOpenRouterMapping, upsertAssistedAtsQueueItems, upsertSavedFormAnswer, upsertCrystallizedRule } from '../autoapply/pilot_guard.mjs';
+import { computeFactKeysHash, computeGroundedFactHash, computeOptionsSignature } from '../autoapply/openrouter_cache.mjs';
 import { startDashboardServer } from '../autoapply/dashboard_server.mjs';
 import {
   buildAtsFacts,
   defaultConfirmSubmission,
   extractAtsFormFields,
   matchBestOption,
+  observeDraftUserEdits,
   resolveAtsDeterministicField,
   runTier1AtsApplication,
+  snapshotFilledFields,
+  verifyAndRepairFilledFields,
 } from '../autoapply/pilot_adapters/_ats_engine.mjs';
 
 let sharedBrowser;
@@ -2156,4 +2159,213 @@ test('Ashby visually-hidden 0x0 radio group with unresolved compound question st
   assert.equal(res.status, 'draft_needs_input', JSON.stringify(res));
   assert.equal(res.unresolved_required.length, 1);
   assert.match(res.unresolved_required[0].label, /Bangalore and willing to work on-site/i);
+});
+
+test('M2 readback: stateful toggle failure throws & <button> combobox repairs via fillTypeahead', async t => {
+  const env = makeEnv(t, { authorized: true });
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<!doctype html><html><body>
+      <form id="app">
+        <div role="radiogroup" aria-label="Broken Toggle">
+          <button type="button" aria-pressed="false">Yes</button>
+          <button type="button" aria-pressed="false">No</button>
+        </div>
+        <label for="wd_cb">Workday Country</label>
+        <button id="wd_cb" type="button" aria-haspopup="listbox" data-automation-id="selectWidget">Select One</button>
+        <div role="listbox" style="display:none">
+          <div role="option">India</div>
+          <div role="option">United States</div>
+        </div>
+      </form>
+      <script>
+        const btn = document.getElementById('wd_cb');
+        const box = document.querySelector('[role="listbox"]');
+        btn.addEventListener('click', () => { box.style.display = 'block'; });
+        box.querySelectorAll('[role="option"]').forEach(opt => {
+          opt.addEventListener('click', () => {
+            btn.textContent = opt.textContent;
+            box.style.display = 'none';
+          });
+        });
+      </script>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['boards.greenhouse.io']);
+  const page = await context.newPage();
+  await page.goto('https://boards.greenhouse.io/exampletest/jobs/toggle-cb', { waitUntil: 'domcontentloaded' });
+
+  const fields = await extractAtsFormFields(page);
+  const toggleField = fields.find(f => f.type === 'toggle');
+  const cbField = fields.find(f => f.type === 'combobox');
+  assert.ok(toggleField, 'toggle field extracted');
+  assert.ok(cbField, 'button combobox extracted');
+
+  await assert.rejects(
+    () => verifyAndRepairFilledFields(page, [{ field: toggleField, expectedValue: 'Yes' }], {
+      ledgerPath: env.ledgerPath,
+      enableSelfHeal: false,
+    }),
+    /readback integrity failed/i,
+  );
+
+  // Combobox starts on placeholder "Select One"; verifyAndRepairFilledFields repairs it via fillTypeahead
+  await verifyAndRepairFilledFields(page, [{ field: cbField, expectedValue: 'India' }], {
+    ledgerPath: env.ledgerPath,
+    enableSelfHeal: false,
+  });
+  assert.equal(await page.locator('#wd_cb').innerText(), 'India');
+});
+
+test('M3 draft user-edit observer: simulated edit on "I already live in Bengaluru" demotes bad rule and saves "Yes"', async t => {
+  const env = makeEnv(t, { authorized: true });
+  const badRule = upsertCrystallizedRule(env.ledgerPath, {
+    id: 'rule-bengaluru-bad',
+    question: 'I already live in Bengaluru',
+    controlType: 'select',
+    options: ['Yes', 'No'],
+    groundedFactKeys: ['city'],
+    groundedFactHash: 'hash-1',
+    executionTier: 'type1',
+    answer: 'No',
+  });
+
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<!doctype html><html><body>
+      <form id="application_form">
+        <label for="reloc">I already live in Bengaluru</label>
+        <select id="reloc" name="reloc">
+          <option value="">--</option>
+          <option value="Yes">Yes</option>
+          <option value="No">No</option>
+        </select>
+      </form>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['boards.greenhouse.io']);
+  const page = await context.newPage();
+  await page.goto('https://boards.greenhouse.io/exampletest/jobs/m3-edit', { waitUntil: 'domcontentloaded' });
+
+  const fields = await extractAtsFormFields(page);
+  const relocField = fields.find(f => /bengaluru/i.test(f.label));
+  await page.locator('#reloc').selectOption({ label: 'No' });
+
+  const snapshot = snapshotFilledFields([{
+    field: relocField,
+    expectedValue: 'No',
+    ruleId: badRule.id,
+    executionTier: 'type1',
+  }]);
+
+  // Simulate user correcting the draft field from "No" -> "Yes" before submit
+  await page.locator('#reloc').selectOption({ label: 'Yes' });
+
+  const obs = await observeDraftUserEdits(page, snapshot, { ledgerPath: env.ledgerPath, site: 'greenhouse' });
+  assert.equal(obs.overriddenCount, 1);
+  assert.equal(obs.overrides[0].userValue, 'Yes');
+
+  const updatedLedger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  const demoted = updatedLedger.crystallized_rules.find(r => r.id === badRule.id);
+  assert.equal(demoted.execution_tier, 'type2');
+  assert.ok(demoted.user_override_count >= 1);
+  const saved = updatedLedger.saved_form_answers.find(a => /bengaluru/i.test(a.question));
+  assert.equal(saved?.values?.[0], 'Yes');
+});
+
+test('M3 E2E draft-approve: user edit during review_before_submit survives pre-submit verify into POST and increments user_overrides once', async t => {
+  const env = makeEnv(t, { authorized: true });
+  const initialAtsFacts = buildAtsFacts(JSON.parse(readFileSync(env.ledgerPath, 'utf8'))).atsFacts;
+  const badRule = upsertCrystallizedRule(env.ledgerPath, {
+    id: 'rule-e2e-reloc-bad',
+    question: 'Can you commute to our Koramangala campus daily?',
+    site: 'greenhouse',
+    control_type: 'select',
+    options_signature: computeOptionsSignature(['Yes', 'No']),
+    grounded_fact_keys: ['city'],
+    grounded_fact_hash: computeGroundedFactHash(initialAtsFacts, ['city']),
+    execution_tier: 'type1',
+    hit_count: 2,
+    selected_option: 'No',
+  });
+
+  let postedBody = null;
+  const attachRoute = await startLoopback(t, (url, req, rawBody) => {
+    if (req.method === 'POST' && url.pathname.endsWith('/submit')) {
+      postedBody = rawBody;
+      return { status: 200, contentType: 'application/json', body: '{"ok":true}' };
+    }
+    return {
+      body: `<!doctype html><html><body>
+        <form id="application_form" action="/submit" method="POST">
+          <label for="fn">First Name *</label><input id="fn" name="first_name" required />
+          <label for="ln">Last Name *</label><input id="ln" name="last_name" required />
+          <label for="em">Email *</label><input id="em" name="email" required />
+          <label for="reloc">Can you commute to our Koramangala campus daily?</label>
+          <select id="reloc" name="reloc">
+            <option value="">--</option>
+            <option value="Yes">Yes</option>
+            <option value="No">No</option>
+          </select>
+          <input type="file" id="resume" name="resume" />
+          <button id="submit_app" type="submit">Submit</button>
+        </form>
+        <script>
+          document.getElementById('application_form').addEventListener('submit', async e => {
+            e.preventDefault();
+            await fetch('/exampletest/jobs/999001/submit', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ reloc: document.getElementById('reloc').value }),
+            });
+            document.body.innerHTML = '<h1>Application submitted</h1>';
+          });
+        </script>
+      </body></html>`,
+    };
+  });
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['boards.greenhouse.io']);
+  const page = await context.newPage();
+
+  const res = await runGreenhouse({
+    context,
+    page,
+    ledgerPath: env.ledgerPath,
+    command: {
+      site: 'greenhouse',
+      jobUrl: 'https://boards.greenhouse.io/exampletest/jobs/999001',
+      expectedTitle: 'Staff Engineer',
+      execute: true,
+      atsMode: 'draft',
+      batchId: env.batchId,
+      resumePath: env.resume.path,
+      resumeSha256: env.resume.sha256,
+    },
+    requestHandover: async (req) => {
+      if (req.kind === 'review_before_submit') {
+        // User manually corrects the pre-filled "No" to "Yes" before clicking Approve & Submit
+        await page.locator('#reloc').selectOption({ label: 'Yes' });
+        return { approved: true, action: 'approve' };
+      }
+      return { abort: true };
+    },
+  });
+
+  assert.equal(res.status, 'submitted');
+  assert.deepEqual(JSON.parse(postedBody), { reloc: 'Yes' });
+
+  const updatedLedger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  const demoted = updatedLedger.crystallized_rules.find(r => r.id === badRule.id);
+  assert.equal(demoted.execution_tier, 'type2');
+  assert.equal(demoted.user_override_count, 1);
+  assert.equal(updatedLedger.crystallization_metrics?.user_overrides, 1);
+  const saved = updatedLedger.saved_form_answers.find(a => /koramangala/i.test(a.question));
+  assert.equal(saved?.values?.[0], 'Yes');
 });

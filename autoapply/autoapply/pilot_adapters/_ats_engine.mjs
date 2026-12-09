@@ -1,13 +1,11 @@
 import { basename } from 'node:path';
 import {
   findSavedFormAnswer,
-  matchOptionValue,
   resolveExtendedDeterministicFact,
   resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
-import { mapUnfamiliar } from '../generic_autofill.mjs';
-import { computeFactKeysHash } from '../openrouter_cache.mjs';
 import { resolveFieldsWithProgressiveCrystallization } from '../crystallizer.mjs';
+import * as pilotGuard from '../pilot_guard.mjs';
 import {
   claimPilotAttempt,
   recordOpenRouterMappingHit,
@@ -18,6 +16,18 @@ import {
   upsertOpenRouterMapping,
   upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
+import {
+  extractAccessibleFormFields,
+  fillChoice,
+  fillTextOrNumber,
+  fillTypeahead,
+  matchBestOption,
+  matchYesNoOption,
+  normalizeSelectorList,
+  openComboboxAndReadOptions,
+  uploadFileVerified,
+} from '../dom_primitives.mjs';
+import { recoverDriftedControl } from '../self_heal.mjs';
 import { classifyAtsDestination } from './hiringcafe.mjs';
 import { resolveDeterministicFact, resolveOptionSelection } from './naukri.mjs';
 import { runCooperativeSimplifyAutofill, shouldPreserveSimplifyValue } from './_simplify_bridge.mjs';
@@ -31,6 +41,8 @@ import {
   validatePilotRun,
   writeAdapterEvidence,
 } from './_shared.mjs';
+
+export { matchBestOption, normalizeSelectorList };
 
 const EEO_LABEL_RE = /\b(?:gender|sex|race|ethnicity|hispanic|latino|veteran|disability|disabilities|pronouns|sexual\s+orientation|lgbtq|self[- ]?identify|equal\s+employment|eeo|demographic)\b/i;
 const DECLINE_OPTION_RE = /\b(?:decline|prefer\s+not|do\s+not\s+wish|don'?t\s+wish|choose\s+not|not\s+to\s+say|not\s+disclose)\b/i;
@@ -103,27 +115,6 @@ export function buildAtsFacts(ledger) {
   return { atsFacts: merged, openRouterRegistry };
 }
 
-function matchYesNoOption(options, rawValue) {
-  const val = normalize(rawValue).toLowerCase();
-  if (!val) return null;
-  const isYes = /^(?:yes|true|y|1)$/i.test(val);
-  const isNo = /^(?:no|false|n|0)$/i.test(val);
-  if (!isYes && !isNo) return null;
-  const target = isYes ? /^yes\b/i : /^no\b/i;
-  return options.find(opt => target.test(normalize(opt))) || null;
-}
-
-export function matchBestOption(options, rawValue) {
-  if (!Array.isArray(options) || options.length === 0) return null;
-  const val = normalize(rawValue);
-  if (!val) return null;
-  const strict = matchOptionValue(val, options);
-  if (strict) return strict;
-  const yesNo = matchYesNoOption(options, val);
-  if (yesNo) return yesNo;
-  return null;
-}
-
 export function isExplicitDraftApproval(review) {
   return Boolean(
     review &&
@@ -131,18 +122,6 @@ export function isExplicitDraftApproval(review) {
     review.resolved !== false &&
     (review.approved === true || ['approve', 'submit'].includes(review.action)),
   );
-}
-
-export function normalizeSelectorList(selectorOrList, fallback = []) {
-  if (Array.isArray(selectorOrList)) {
-    const cleaned = selectorOrList.map(s => String(s ?? '').trim()).filter(Boolean);
-    return cleaned.length > 0 ? cleaned : fallback;
-  }
-  if (typeof selectorOrList === 'string' && selectorOrList.trim()) {
-    const parts = selectorOrList.split(',').map(s => s.trim()).filter(Boolean);
-    return parts.length > 0 ? parts : fallback;
-  }
-  return fallback;
 }
 
 export async function resolveFirstMatchingLocator(page, selectorOrList, { visible = false } = {}) {
@@ -431,468 +410,44 @@ export async function detectAccountCreationWall(page, { site, expectedHost = nul
 }
 
 /**
- * Extract structured form controls from the active ATS page and tag each with `data-autoapply-field`.
+ * Extract structured form controls from the active ATS page via Layer-1 AX/DOM extractor.
  */
 export async function extractAtsFormFields(page, { formSelector = ['form', 'main', 'body'] } = {}) {
-  const rootSelectors = normalizeSelectorList(formSelector, ['form', 'main', 'body']);
-  return page.evaluate(({ selectors }) => {
-    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-    const isVisible = el => {
-      if (!el) return false;
-      const st = getComputedStyle(el);
-      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    };
-
-    const isControlVisible = el => {
-      if (isVisible(el)) return true;
-      const t = el?.tagName?.toLowerCase() === 'input' ? (el.type || '').toLowerCase() : '';
-      if (t === 'radio' || t === 'checkbox') {
-        const wrapper = el.closest(
-          'label, .ashby-application-form-input-radio-group-option, [class*="radio-group-option" i], [class*="radioOption" i], [class*="checkbox" i]',
-        );
-        return Boolean(wrapper && isVisible(wrapper));
-      }
-      return false;
-    };
-    for (const sel of selectors) {
-      const found = document.querySelector(sel);
-      if (found) {
-        root = found;
-        break;
-      }
-    }
-    root = root || document.body;
-    // Clear previous markers so re-extraction stays deterministic
-    for (const old of document.querySelectorAll('[data-autoapply-field]')) {
-      old.removeAttribute('data-autoapply-field');
-    }
-
-    const labelFor = el => {
-      if (el.id) {
-        const explicit = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-        if (explicit) return norm(explicit.innerText);
-      }
-      const wrapped = el.closest('label');
-      if (wrapped) {
-        const clone = wrapped.cloneNode(true);
-        for (const inp of clone.querySelectorAll('input, select, textarea, button')) inp.remove();
-        const t = norm(clone.innerText);
-        if (t) return t;
-      }
-      const ariaLabelledBy = el.getAttribute('aria-labelledby');
-      if (ariaLabelledBy) {
-        const parts = ariaLabelledBy.split(/\s+/).map(id => norm(document.getElementById(id)?.innerText)).filter(Boolean);
-        if (parts.length) return parts.join(' ');
-      }
-      const ariaLabel = norm(el.getAttribute('aria-label'));
-      const isGenericPlaceholder = s => /^(?:type your response|select\.{0,3}|choose\.{0,3}|--)$/i.test(s);
-      if (ariaLabel && !isGenericPlaceholder(ariaLabel)) return ariaLabel;
-      const findLabelIn = c => {
-        if (!c) return '';
-        const primary = [...c.querySelectorAll(
-          '.application-label, .ashby-application-form-question-title, legend, label, [class*="question-title" i]',
-        )].find(node => !node.closest('select'));
-        if (primary && norm(primary.innerText)) return norm(primary.innerText);
-        const secondary = [...c.querySelectorAll('.text, [class*="label" i]')].find(node => !node.closest('select'));
-        return secondary ? norm(secondary.innerText) : '';
-      };
-      const nearestContainer = el.closest(
-        '.ashby-application-form-field-entry, .application-question, li.application-question, [class*="application-question" i], .field, .form-group, fieldset, [class*="field" i], [class*="question" i]',
-      );
-      const nearestLbl = findLabelIn(nearestContainer);
-      if (nearestLbl) return nearestLbl;
-      const enclosingQuestion = el.closest(
-        '.application-question, li.application-question, [class*="application-question" i], [class*="question" i]',
-      );
-      if (enclosingQuestion && enclosingQuestion !== nearestContainer) {
-        const encLbl = findLabelIn(enclosingQuestion);
-        if (encLbl) return encLbl;
-      }
-      return norm(el.getAttribute('placeholder') || el.getAttribute('name') || el.id || '');
-    };
-
-    const isRequiredFor = (el, rawLabel) => {
-      if (el.required || el.getAttribute('aria-required') === 'true') return true;
-      if (/[*✱]\s*$/.test(rawLabel) || /\(required\)/i.test(rawLabel)) return true;
-      const container = el.closest('.ashby-application-form-field-entry, .application-question, [class*="application-question" i], .field, fieldset');
-      if (container && container.querySelector('.required, [class*="required" i]')) {
-        const reqText = norm(container.querySelector('.required, [class*="required" i]')?.innerText || '');
-        if (!/optional/i.test(reqText)) return true;
-      }
-      return false;
-    };
-
-    const fields = [];
-    let seq = 0;
-    const seenRadioNames = new Set();
-    const seenContainers = new Set();
-
-    // 1. Ashby / ARIA Yes-No button toggle groups (e.g. .ashby-application-form-field-entry with Yes/No buttons)
-    const toggleContainers = [...root.querySelectorAll('.ashby-application-form-field-entry, [role="radiogroup"], [data-field-type="boolean"]')];
-    for (const container of toggleContainers) {
-      if (!isVisible(container) || seenContainers.has(container)) continue;
-      if (container.querySelector('input:not([type="hidden"]), select, textarea')) continue;
-      const buttons = [...container.querySelectorAll('button[type="button"], button:not([type="submit"]), [role="radio"]')]
-        .filter(isVisible);
-      const optionLabels = buttons.map(b => norm(b.innerText)).filter(Boolean);
-      if (buttons.length >= 2 && optionLabels.length >= 2) {
-        const lblEl = container.querySelector('.ashby-application-form-question-title, label, legend, [class*="label" i]');
-        const rawLabel = norm(lblEl?.innerText || container.getAttribute('aria-label') || '');
-        if (!rawLabel) continue;
-        const fieldId = `f_${++seq}`;
-        container.setAttribute('data-autoapply-field', fieldId);
-        seenContainers.add(container);
-        fields.push({
-          fieldId,
-          type: 'toggle',
-          inputType: 'toggle',
-          label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
-          rawLabel,
-          required: isRequiredFor(container, rawLabel),
-          nameAttr: container.getAttribute('data-name') || '',
-          idAttr: container.id || '',
-          options: optionLabels,
-          currentValue: '',
-        });
-      }
-    }
-
-    // 2. React-Select / custom comboboxes
-    const comboboxes = [...root.querySelectorAll('[role="combobox"], input.select__input, .select__control input, button[aria-haspopup="listbox"], [data-automation-id="selectWidget"], [data-automation-id="multiSelectContainer"]')];
-    for (const cb of comboboxes) {
-      if (!isVisible(cb.closest('.select__control') || cb)) continue;
-      const container = cb.closest('.select__control, .field, .ashby-application-form-field-entry, .form-group') || cb.parentElement;
-      if (container && seenContainers.has(container)) continue;
-      const rawLabel = labelFor(cb);
-      if (!rawLabel) continue;
-      const fieldId = `f_${++seq}`;
-      cb.setAttribute('data-autoapply-field', fieldId);
-      if (container) seenContainers.add(container);
-      // Pre-read inline options if a linked listbox is already present in DOM
-      const listId = cb.getAttribute('aria-controls') || cb.getAttribute('aria-owns');
-      const listbox = listId ? document.getElementById(listId) : null;
-      const inlineOptions = listbox
-        ? [...listbox.querySelectorAll('[role="option"]')].map(o => norm(o.innerText)).filter(Boolean)
-        : [];
-      fields.push({
-        fieldId,
-        type: 'combobox',
-        inputType: 'combobox',
-        label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
-        rawLabel,
-        required: isRequiredFor(cb, rawLabel),
-        nameAttr: cb.getAttribute('name') || '',
-        idAttr: cb.id || '',
-        options: inlineOptions,
-        currentValue: norm(cb.value || ''),
-      });
-    }
-
-    // 3. Standard inputs, selects, textareas
-    const elements = [...root.querySelectorAll('input, select, textarea')];
-    for (const el of elements) {
-      if (el.hasAttribute('data-autoapply-field')) continue;
-      const tag = el.tagName.toLowerCase();
-      const inputType = tag === 'input' ? (el.type || 'text').toLowerCase() : tag;
-      if (['hidden', 'submit', 'button', 'image', 'reset', 'password'].includes(inputType)) continue;
-      if (inputType === 'file') continue;
-      if (el.disabled || el.readOnly) continue;
-      if (el.getAttribute('role') === 'combobox') continue;
-      if (!isControlVisible(el)) continue;
-
-      if (inputType === 'radio') {
-        const groupName = el.name || `anon_${seq}`;
-        if (seenRadioNames.has(groupName)) continue;
-        seenRadioNames.add(groupName);
-        const radios = [...root.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)].filter(isControlVisible);
-        if (radios.length === 0) continue;
-        const container = el.closest('fieldset, .application-question, .field, .ashby-application-form-field-entry, .form-group') || el.parentElement;
-        const heading = container?.querySelector('.ashby-application-form-question-title, label[class*="question-title" i], legend, .application-label, h3, h4, p, label');
-        const rawLabel = norm(heading?.innerText || el.name || '');
-        const fieldId = `f_${++seq}`;
-        const options = [];
-        for (const r of radios) {
-          r.setAttribute('data-autoapply-field', fieldId);
-          const optLabel = norm(
-            (r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`)?.innerText) ||
-            r.closest('label')?.innerText ||
-            r.closest('.ashby-application-form-input-radio-group-option, [class*="radio-group-option" i], [class*="radioOption" i]')?.innerText ||
-            r.parentElement?.querySelector('label')?.innerText ||
-            r.value ||
-            '',
-          );
-          r.setAttribute('data-autoapply-option', optLabel);
-          if (optLabel) options.push(optLabel);
-        }
-        const checked = radios.find(r => r.checked);
-        fields.push({
-          fieldId,
-          type: 'radio',
-          inputType: 'radio',
-          label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
-          rawLabel,
-          required: radios.some(r => isRequiredFor(r, rawLabel)),
-          nameAttr: el.name || '',
-          idAttr: el.id || '',
-          options,
-          currentValue: checked ? norm(checked.getAttribute('data-autoapply-option') || checked.value) : '',
-        });
-        continue;
-      }
-
-      const rawLabel = labelFor(el);
-      const fieldId = `f_${++seq}`;
-      el.setAttribute('data-autoapply-field', fieldId);
-
-      if (tag === 'select') {
-        const options = [...el.options]
-          .filter(o => !o.disabled && norm(o.textContent) && !/^(?:select|choose|--|please select)/i.test(norm(o.textContent)))
-          .map(o => norm(o.textContent));
-        const selected = el.selectedOptions?.[0];
-        const selectedLabel = selected && selected.value ? norm(selected.textContent) : '';
-        fields.push({
-          fieldId,
-          type: 'select',
-          inputType: 'select',
-          label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
-          rawLabel,
-          required: isRequiredFor(el, rawLabel),
-          nameAttr: el.name || '',
-          idAttr: el.id || '',
-          options,
-          currentValue: selectedLabel,
-        });
-        continue;
-      }
-
-      if (inputType === 'checkbox') {
-        fields.push({
-          fieldId,
-          type: 'checkbox',
-          inputType: 'checkbox',
-          label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
-          rawLabel,
-          required: isRequiredFor(el, rawLabel),
-          nameAttr: el.name || '',
-          idAttr: el.id || '',
-          options: ['Yes', 'No'],
-          currentValue: el.checked ? 'Yes' : '',
-        });
-        continue;
-      }
-
-      const isLocationAutocomplete = tag === 'input' && inputType === 'text' && Boolean(
-        el.classList?.contains('location-input') ||
-        el.getAttribute('data-qa') === 'location-input' ||
-        el.closest('.application-field, .field, .form-group')?.querySelector('.dropdown-results'),
-      );
-      fields.push({
-        fieldId,
-        type: tag === 'textarea' ? 'textarea' : 'text',
-        inputType,
-        isLocationAutocomplete,
-        label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
-        rawLabel,
-        required: isRequiredFor(el, rawLabel),
-        nameAttr: el.name || '',
-        idAttr: el.id || '',
-        options: [],
-        currentValue: norm(el.value || ''),
-      });
-    }
-
-    return fields;
-  }, { selectors: rootSelectors });
+  return extractAccessibleFormFields(page, { formSelector });
 }
 
-async function openComboboxAndReadOptions(page, locator) {
-  await locator.click({ force: true });
-  await page.locator('[role="option"], .select__option, [class*="select__option"]').first().waitFor({ state: 'visible', timeout: 600 }).catch(() => null);
-  const options = await page.evaluate(() => {
-    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-    const isVisible = el => {
-      if (!el) return false;
-      const st = getComputedStyle(el);
-      return st.display !== 'none' && st.visibility !== 'hidden' && el.getBoundingClientRect().height > 0;
-    };
-    return [...document.querySelectorAll('[role="option"], .select__option, [class*="select__option"]')]
-      .filter(isVisible)
-      .map(el => norm(el.innerText))
-      .filter(Boolean);
-  });
-  return [...new Set(options)];
-}
-
-async function fillSingleAtsField(page, field, value) {
+export async function fillSingleAtsField(page, field, value) {
   const locator = page.locator(`[data-autoapply-field="${field.fieldId}"]`);
-  const valStr = normalize(value);
-
   if (field.type === 'text' || field.type === 'textarea') {
-    const fillVal = (field.type === 'text' && field.inputType === 'number')
-      ? (valStr.replace(/(?<=\d),(?=\d)/g, '').match(/-?\d+(?:\.\d+)?/)?.[0] ?? valStr)
-      : valStr;
     if (field.type === 'text' && field.isLocationAutocomplete) {
-      const inp = locator.first();
-      await inp.click();
-      await inp.fill('');
-      await inp.pressSequentially(fillVal, { delay: 30 });
-      const primarySuggestionSel = '.dropdown-results [class*="dropdown-location" i], .dropdown-container [role="option"], .dropdown-results li';
-      const fallbackSuggestionSel = '.dropdown-results div:not(:has(div))';
-      await page.locator(`${primarySuggestionSel}, ${fallbackSuggestionSel}`).locator('visible=true').first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => null);
-      let activeSuggestionSel = primarySuggestionSel;
-      let visibleItems = await page.locator(primarySuggestionSel).locator('visible=true').allInnerTexts().catch(() => []);
-      if (visibleItems.map(t => normalize(t)).filter(Boolean).length === 0) {
-        activeSuggestionSel = fallbackSuggestionSel;
-        visibleItems = await page.locator(fallbackSuggestionSel).locator('visible=true').allInnerTexts().catch(() => []);
-      }
-      const cleaned = visibleItems.map(t => normalize(t)).filter(Boolean);
-      if (cleaned.length > 0) {
-        const lowerVal = fillVal.toLowerCase();
-        const chosenText = cleaned.find(t => t.toLowerCase().includes(lowerVal) && /\bindia\b/i.test(t)) ||
-          cleaned.find(t => t.toLowerCase().includes(lowerVal)) ||
-          cleaned[0];
-        const chosenRe = new RegExp(`^\\s*${chosenText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i');
-        const chosenLoc = page.locator(activeSuggestionSel).locator('visible=true').filter({ hasText: chosenRe }).first();
-        if (await chosenLoc.isVisible().catch(() => false)) {
-          await chosenLoc.click();
-          await page.waitForTimeout(50);
-          const readback = normalize(await inp.inputValue());
-          if (!readback) throw Error(`ATS location autocomplete readback empty on "${field.label}"`);
-          return readback;
-        }
-      }
-      const readback = normalize(await inp.inputValue());
-      if (readback !== fillVal) {
-        throw Error(`ATS field readback mismatch on "${field.label}"`);
-      }
-      return readback;
+      return fillTypeahead(page, locator, value, {
+        label: field.label,
+        isLocationAutocomplete: true,
+        options: field.options,
+      });
     }
-    await locator.first().fill(fillVal);
-    const readback = normalize(await locator.first().inputValue());
-    if (readback !== fillVal) {
-      throw Error(`ATS field readback mismatch on "${field.label}"`);
-    }
-    return readback;
+    return fillTextOrNumber(page, locator, value, {
+      inputType: field.inputType,
+      label: field.label,
+    });
   }
-
-  if (field.type === 'select') {
-    const match = matchBestOption(field.options, valStr) || valStr;
-    await locator.first().selectOption({ label: match });
-    const selected = normalize(await locator.first().locator('option:checked').innerText());
-    if (selected.toLowerCase() !== match.toLowerCase()) {
-      throw Error(`ATS select readback mismatch on "${field.label}"`);
-    }
-    return selected;
-  }
-
   if (field.type === 'combobox') {
-    const optionSel = '[role="option"], .select__option, [class*="select__option"]';
-    const options = field.options.length > 0 ? field.options : await openComboboxAndReadOptions(page, locator.first());
-    const match = matchBestOption(options, valStr) || valStr;
-    // Ensure menu is open, then click exact-matching option (never substring match)
-    const exactRe = new RegExp(`^\\s*${match.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i');
-    const optLoc = page.locator(optionSel).filter({ hasText: exactRe }).first();
-    if (!await optLoc.isVisible().catch(() => false)) {
-      await locator.first().click({ force: true });
-      await page.locator(optionSel).first().waitFor({ state: 'visible', timeout: 600 }).catch(() => null);
-    }
-    if (await optLoc.isVisible().catch(() => false)) {
-      await optLoc.click();
-      return match;
-    }
-    await locator.first().click({ force: true });
-    await locator.first().fill('');
-    await locator.first().pressSequentially(valStr, { delay: 35 });
-    await page.locator(optionSel).locator('visible=true').first().waitFor({ state: 'visible', timeout: 3000 }).catch(() => null);
-    const visibleOpts = await page.locator(optionSel).evaluateAll(els =>
-      els
-        .filter(el => {
-          const st = getComputedStyle(el);
-          const r = el.getBoundingClientRect();
-          return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-        })
-        .map(el => String(el.textContent ?? '').replace(/\s+/g, ' ').trim())
-        .filter(Boolean),
-    ).catch(() => []);
-    if (visibleOpts.length > 0) {
-      const lowerVal = valStr.toLowerCase();
-      const chosenText = matchBestOption(visibleOpts, valStr) ||
-        visibleOpts.find(t => t.toLowerCase().startsWith(lowerVal)) ||
-        visibleOpts.find(t => t.toLowerCase().includes(lowerVal)) ||
-        null;
-      if (chosenText) {
-        const chosenRe = new RegExp(`^\\s*${chosenText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i');
-        const chosenLoc = page.locator(optionSel).locator('visible=true').filter({ hasText: chosenRe }).first();
-        if (await chosenLoc.isVisible().catch(() => false)) {
-          await chosenLoc.click();
-          await page.waitForTimeout(50);
-          return chosenText;
-        }
-      }
-    }
-    await page.keyboard.press('Enter');
-    return match;
+    return fillTypeahead(page, locator, value, {
+      label: field.label,
+      options: field.options,
+    });
   }
-
-  if (field.type === 'radio') {
-    const match = matchBestOption(field.options, valStr) || valStr;
-    const allRadios = await locator.all();
-    let chosen = null;
-    for (const radio of allRadios) {
-      const optLabel = normalize(await radio.getAttribute('data-autoapply-option'));
-      if (optLabel.toLowerCase() === match.toLowerCase()) {
-        chosen = radio;
-        break;
-      }
-    }
-    if (!chosen) throw Error(`Missing radio option "${match}" for "${field.label}"`);
-    await chosen.check({ force: true }).catch(() => null);
-    if (!await chosen.isChecked()) {
-      await chosen.evaluate(el => {
-        const explicitLabel = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null;
-        const wrappedLabel = el.closest('label');
-        const wrapper = el.closest('.ashby-application-form-input-radio-group-option, [class*="radio-group-option" i], [class*="radioOption" i]');
-        const innerLabel = wrapper?.querySelector('label') || null;
-        const target = explicitLabel || wrappedLabel || innerLabel || wrapper;
-        if (target) target.click();
-      }).catch(() => null);
-    }
-    if (!await chosen.isChecked()) {
-      await chosen.evaluate(el => {
-        const wrapper = el.closest('.ashby-application-form-input-radio-group-option, [class*="radio-group-option" i], [class*="radioOption" i]');
-        if (wrapper) wrapper.click();
-        if (!el.checked) el.click();
-      }).catch(() => null);
-    }
-    if (!await chosen.isChecked()) throw Error(`ATS radio readback mismatch on "${field.label}"`);
-    return match;
+  if (['select', 'radio', 'toggle', 'checkbox'].includes(field.type)) {
+    return fillChoice(page, locator, value, {
+      type: field.type,
+      label: field.label,
+      options: field.options,
+    });
   }
-
-  if (field.type === 'toggle') {
-    const match = matchBestOption(field.options, valStr) || valStr;
-    const btn = locator.first().locator('button, [role="radio"]').filter({ hasText: new RegExp(`^\\s*${match.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i') }).first();
-    if (await btn.count() === 0) throw Error(`Missing toggle button "${match}" for "${field.label}"`);
-    await btn.click();
-    return match;
-  }
-
-  if (field.type === 'checkbox') {
-    const shouldCheck = /^(?:yes|true|agree|accept|checked|1)$/i.test(valStr);
-    if (shouldCheck) {
-      await locator.first().check({ force: true });
-      if (!await locator.first().isChecked()) throw Error(`ATS checkbox readback mismatch on "${field.label}"`);
-      return 'Yes';
-    }
-    await locator.first().uncheck({ force: true });
-    return 'No';
-  }
-
   throw Error(`Unsupported ATS control type: ${field.type}`);
 }
 
-const READBACK_INTEGRITY_TYPES = new Set(['text', 'textarea', 'select', 'combobox', 'radio', 'checkbox']);
+const READBACK_INTEGRITY_TYPES = new Set(['text', 'textarea', 'select', 'combobox', 'radio', 'checkbox', 'toggle']);
 
 async function detectExtensionOverlay(page) {
   return page.evaluate(() => Boolean(
@@ -900,30 +455,27 @@ async function detectExtensionOverlay(page) {
   )).catch(() => false);
 }
 
-async function batchReadBackMatches(page, records) {
+async function readCurrentFieldValues(page, records) {
   if (records.length === 0) return [];
-  const payload = records.map(({ field, expectedValue }) => ({
-    fieldId: field.fieldId,
-    type: field.type,
-    expectedValue: normalize(expectedValue),
-  }));
-  return page.evaluate(items => {
-    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-    return items.map(item => {
+  const payload = records.map(({ field }) => ({ fieldId: field.fieldId, type: field.type }));
+  return page.evaluate((items) => {
+    const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+    return items.map((item) => {
       const els = [...document.querySelectorAll(`[data-autoapply-field="${CSS.escape(item.fieldId)}"]`)];
-      if (els.length === 0) return false;
+      if (els.length === 0) return { found: false, value: '', invalid: false, statefulToggle: false };
+      const invalid = els.some((el) => el.getAttribute('aria-invalid') === 'true');
       if (item.type === 'text' || item.type === 'textarea') {
-        return norm(els[0].value) === item.expectedValue;
+        return { found: true, value: norm(els[0].value), invalid };
       }
       if (item.type === 'select') {
         const opt = els[0].selectedOptions?.[0] || els[0].querySelector('option:checked');
-        return norm(opt?.textContent || '').toLowerCase() === item.expectedValue.toLowerCase();
+        return { found: true, value: norm(opt?.textContent || ''), invalid };
       }
       if (item.type === 'combobox') {
         const container = els[0].closest('.select__control, [class*="select__control" i], [class*="select-container" i], [class*="combobox" i]') || els[0].parentElement;
         const singleVal = norm(container?.querySelector('.select__single-value, [class*="single-value" i], [class*="singleValue" i]')?.textContent || '');
         const multiVal = [...(container?.querySelectorAll('[class*="multi-value__label" i], [class*="multiValue" i]') || [])]
-          .map(c => norm(c.textContent))
+          .map((c) => norm(c.textContent))
           .filter(Boolean)
           .join(', ');
         let rawActual = singleVal || multiVal;
@@ -933,31 +485,75 @@ async function batchReadBackMatches(page, records) {
             const st = getComputedStyle(placeholderEl);
             const r = placeholderEl.getBoundingClientRect();
             if (st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0) {
-              return false;
+              return { found: true, value: '', invalid };
             }
           }
           rawActual = els[0].tagName === 'BUTTON' ? norm(els[0].textContent || '') : norm(els[0].value || '');
         }
-        if (!rawActual || /^(?:select(?:\.{3})?|choose|--)$/i.test(rawActual)) return false;
-        const actualLower = rawActual.toLowerCase();
-        const expectedLower = item.expectedValue.toLowerCase();
-        return actualLower === expectedLower || actualLower.includes(expectedLower) || expectedLower.includes(actualLower);
+        return { found: true, value: rawActual, invalid };
       }
       if (item.type === 'radio') {
-        const target = item.expectedValue.toLowerCase();
-        const match = els.find(r => norm(r.getAttribute('data-autoapply-option')).toLowerCase() === target);
-        return match ? Boolean(match.checked) : false;
+        const checked = els.find((r) => Boolean(r.checked));
+        return { found: true, value: checked ? norm(checked.getAttribute('data-autoapply-option') || checked.value) : '', invalid };
       }
       if (item.type === 'checkbox') {
-        const shouldCheck = /^(?:yes|true|agree|accept|checked|1)$/i.test(item.expectedValue);
-        return Boolean(els[0].checked) === shouldCheck;
+        return { found: true, value: els[0].checked ? 'Yes' : 'No', invalid };
       }
-      return true;
+      if (item.type === 'toggle') {
+        const btns = [...els[0].querySelectorAll('button, [role="radio"]')];
+        const statefulToggle = btns.some((b) =>
+          b.hasAttribute('aria-pressed') || b.hasAttribute('aria-checked') || b.hasAttribute('aria-selected'),
+        );
+        const active = btns.find((b) =>
+          b.getAttribute('aria-pressed') === 'true' ||
+          b.getAttribute('aria-checked') === 'true' ||
+          b.getAttribute('aria-selected') === 'true',
+        );
+        return { found: true, value: active ? norm(active.innerText) : '', invalid, statefulToggle };
+      }
+      return { found: true, value: '', invalid };
     });
   }, payload);
 }
 
-export async function verifyAndRepairFilledFields(page, filledRecords) {
+async function batchReadBackMatches(page, records) {
+  if (records.length === 0) return [];
+  const observed = await readCurrentFieldValues(page, records);
+  return records.map(({ field, expectedValue }, idx) => {
+    const obs = observed[idx];
+    if (!obs?.found || obs.invalid) return false;
+    const expected = normalize(expectedValue);
+    const actual = normalize(obs.value);
+    if (field.type === 'text' || field.type === 'textarea') return actual === expected;
+    if (field.type === 'select' || field.type === 'radio') return actual.toLowerCase() === expected.toLowerCase();
+    if (field.type === 'checkbox') {
+      const shouldCheck = /^(?:yes|true|agree|accept|checked|1)$/i.test(expected);
+      return (actual === 'Yes') === shouldCheck;
+    }
+    if (field.type === 'toggle') {
+      if (!obs.statefulToggle) return true;
+      return actual.toLowerCase() === expected.toLowerCase();
+    }
+    if (field.type === 'combobox') {
+      if (!actual || /^(?:select(?:\.{3})?|choose(?:\.{3})?|--|please select|select one)$/i.test(actual)) return false;
+      const actualLower = actual.toLowerCase();
+      const expectedLower = expected.toLowerCase();
+      return actualLower === expectedLower || actualLower.includes(expectedLower);
+    }
+    return true;
+  });
+}
+
+export async function verifyAndRepairFilledFields(page, filledRecords, options = {}) {
+  const {
+    filler = fillSingleAtsField,
+    ledgerPath = null,
+    site = 'ats',
+    host = '127.0.0.1',
+    fixtureDir = null,
+    piiValues = [],
+    enableSelfHeal = true,
+  } = options;
   const integrityRecords = filledRecords.filter(({ field }) => READBACK_INTEGRITY_TYPES.has(field?.type));
   if (integrityRecords.length === 0) return;
 
@@ -965,107 +561,482 @@ export async function verifyAndRepairFilledFields(page, filledRecords) {
   const failedRecords = integrityRecords.filter((_, idx) => !initialMatches[idx]);
   if (failedRecords.length === 0) return;
 
-  // Extension or DOM-race overwrote field(s) mid-fill: re-apply once, let DOM settle via rAF, and re-verify in one batch.
-  for (const { field, expectedValue } of failedRecords) {
-    await fillSingleAtsField(page, field, expectedValue);
+  for (const record of failedRecords) {
+    try {
+      await filler(page, record.field, record.expectedValue);
+    } catch {
+      // Repair attempt failed; will check readback & self-heal below
+    }
   }
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))).catch(() => null);
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))).catch(() => null);
 
   const reverifiedMatches = await batchReadBackMatches(page, failedRecords);
-  const firstStillFailingIdx = reverifiedMatches.findIndex(ok => !ok);
-  if (firstStillFailingIdx !== -1) {
-    const failedField = failedRecords[firstStillFailingIdx].field;
-    throw Error(`ATS pre-submit readback integrity failed on "${failedField.label}" (possible extension DOM race)`);
+  for (let i = 0; i < failedRecords.length; i += 1) {
+    if (reverifiedMatches[i]) continue;
+    const record = failedRecords[i];
+    if (ledgerPath && record.ruleId) {
+      if (typeof pilotGuard.demoteCrystallizedRule === 'function') {
+        pilotGuard.demoteCrystallizedRule(ledgerPath, record.ruleId, {
+          reason: 'readback_failure',
+          isUserOverride: false,
+        });
+      }
+      if (typeof pilotGuard.recordCrystallizationOutcome === 'function') {
+        pilotGuard.recordCrystallizationOutcome(ledgerPath, {
+          ruleId: record.ruleId,
+          site,
+          tier: record.executionTier || 'type1',
+          overridden: false,
+          readbackFailed: true,
+          llmCalls: 0,
+          estimatedCostUsd: 0,
+        });
+      }
+    }
+    if (enableSelfHeal) {
+      const stillAttached = await page.locator(`[data-autoapply-field="${record.field.fieldId}"]`).count().catch(() => 0) > 0;
+      if (!stillAttached) {
+        const heal = await recoverDriftedControl(page, record.field, record.expectedValue, {
+          ledgerPath,
+          site,
+          host,
+          fixtureDir,
+          piiValues,
+        });
+        if (heal.recovered) continue;
+      }
+    }
+    throw Error(`ATS pre-submit readback integrity failed on "${record.field.label}" (possible extension DOM race)`);
   }
 }
 
-async function uploadIsolatedResume(page, resume, { resumeSelector = ['input[type="file"]'] } = {}) {
+export async function uploadIsolatedResume(page, resume, { resumeSelector = ['input[type="file"]'] } = {}) {
   const fileInput = await resolveFirstMatchingLocator(page, resumeSelector);
   await fileInput.waitFor({ state: 'attached', timeout: 15000 });
-  const expectedName = basename(resume.path);
-  const preUploadDom = await page.evaluate((name) => {
-    const isVis = (el) => Boolean(el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
-    const baseNoExt = name.replace(/\.[^.]+$/, '');
-    const isGeneric = /^(?:resume|cv|document|file|upload)$/i.test(baseNoExt);
-    const bodyText = (document.body?.innerText || '').toLowerCase();
-    const pillSelector = 'button[aria-label*="remove" i], button[aria-label*="delete" i], [data-testid*="remove" i], .uploaded-file, [class*="uploaded-file" i], [class*="file-pill" i]';
-    const visiblePills = [...document.querySelectorAll(pillSelector)].filter(isVis).length;
-    return {
-      hadExactName: bodyText.includes(name.toLowerCase()),
-      hadBaseNoExt: !isGeneric && baseNoExt.length >= 4 && bodyText.includes(baseNoExt.toLowerCase()),
-      visiblePills,
-    };
-  }, expectedName).catch(() => ({ hadExactName: false, hadBaseNoExt: false, visiblePills: 0 }));
+  const verified = await uploadFileVerified(page, fileInput, resume.path, {
+    expectedSize: resume.buffer.length,
+    resumeSelector,
+    timeout: 5000,
+  });
+  return {
+    fileName: verified.fileName,
+    bytes: verified.bytes || resume.buffer.length,
+    sha256: resume.sha256,
+    shared_profile_asset: false,
+    ...(verified.readback_mode === 'dom_filename_after_unmount' ? { readback_mode: verified.readback_mode } : {}),
+  };
+}
 
-  await fileInput.setInputFiles(resume.path);
+/**
+ * M3: Snapshot filled field values for draft-mode user-edit observation.
+ */
+export function snapshotFilledFields(filledRecords = []) {
+  return filledRecords.map((rec) => ({
+    fieldId: rec.field.fieldId,
+    label: rec.field.label,
+    type: rec.field.type,
+    expectedValue: normalize(rec.expectedValue),
+    ruleId: rec.ruleId || null,
+    executionTier: rec.executionTier || null,
+    field: rec.field,
+  }));
+}
 
-  let readback = null;
-  let detachedAfterUpload = false;
-  if ((await fileInput.count().catch(() => 0)) === 0) {
-    detachedAfterUpload = true;
-  } else {
-    try {
-      readback = await fileInput.evaluate((el) => {
-        const file = el.files?.[0];
-        return file ? { name: file.name, size: file.size } : null;
-      }, undefined, { timeout: 1500 });
-    } catch (err) {
-      const msg = String(err?.message || err || '');
-      if (/timeout|detached|not attached|Execution context was destroyed/i.test(msg)) {
-        detachedAfterUpload = true;
-      } else {
-        throw err;
+/**
+ * M3: Compare current DOM values against a pre-review/draft snapshot.
+ * Untouched fields count as positive evidence; user-edited fields demote the rule and save the correction.
+ */
+export async function observeDraftUserEdits(page, snapshot = [], { ledgerPath = null, site = 'ats' } = {}) {
+  if (!Array.isArray(snapshot) || snapshot.length === 0) {
+    return { agreedCount: 0, overriddenCount: 0, overrides: [] };
+  }
+  const observed = await readCurrentFieldValues(page, snapshot);
+  let agreedCount = 0;
+  let overriddenCount = 0;
+  const overrides = [];
+
+  for (let i = 0; i < snapshot.length; i += 1) {
+    const snap = snapshot[i];
+    const obs = observed[i];
+    if (!obs?.found) continue;
+    const actual = normalize(obs.value);
+    const expected = normalize(snap.expectedValue);
+    const matches = snap.type === 'text' || snap.type === 'textarea'
+      ? actual === expected
+      : actual.toLowerCase() === expected.toLowerCase() || (snap.type === 'combobox' && actual.toLowerCase().includes(expected.toLowerCase()));
+
+    if (matches) {
+      agreedCount += 1;
+      if (ledgerPath && snap.ruleId && typeof pilotGuard.recordCrystallizationOutcome === 'function') {
+        pilotGuard.recordCrystallizationOutcome(ledgerPath, {
+          ruleId: snap.ruleId,
+          site,
+          tier: snap.executionTier || 'type1',
+          overridden: false,
+          readbackFailed: false,
+          llmCalls: 0,
+          estimatedCostUsd: 0,
+        });
+      }
+    } else if (actual) {
+      overriddenCount += 1;
+      overrides.push({
+        fieldId: snap.fieldId,
+        label: snap.label,
+        expectedValue: expected,
+        userValue: actual,
+        ruleId: snap.ruleId,
+      });
+      if (ledgerPath && snap.ruleId) {
+        let demoted = false;
+        if (typeof pilotGuard.demoteCrystallizedRule === 'function') {
+          demoted = Boolean(pilotGuard.demoteCrystallizedRule(ledgerPath, snap.ruleId, {
+            reason: 'user_override',
+            isUserOverride: true,
+          }));
+        }
+        if (typeof pilotGuard.recordCrystallizationOutcome === 'function') {
+          pilotGuard.recordCrystallizationOutcome(ledgerPath, {
+            ruleId: snap.ruleId,
+            site,
+            tier: snap.executionTier || 'type1',
+            overridden: !demoted,
+            readbackFailed: false,
+            llmCalls: 0,
+            estimatedCostUsd: 0,
+          });
+        }
+      }
+      const allowAutoSave = !isEeoField(snap.label) &&
+        !isLegalConsentField(snap.label) &&
+        !isEssayOrCoverLetterField(snap.field) &&
+        !SENSITIVE_FIELD_RE.test(snap.label);
+      if (ledgerPath && allowAutoSave) {
+        const controlType = ['select', 'combobox', 'radio', 'toggle'].includes(snap.type)
+          ? 'radio'
+          : (snap.type === 'checkbox' ? 'checkbox' : 'text');
+        upsertSavedFormAnswer(ledgerPath, {
+          question: snap.label,
+          answer: actual,
+          site,
+          controlType,
+          source: 'user_draft_override',
+        });
       }
     }
   }
 
-  if (readback && readback.name === expectedName && readback.size === resume.buffer.length) {
-    return {
-      fileName: readback.name,
-      bytes: readback.size,
-      sha256: resume.sha256,
-      shared_profile_asset: false,
-    };
-  }
+  return { agreedCount, overriddenCount, overrides };
+}
 
-  if (detachedAfterUpload || readback === null) {
-    const domConfirmed = await page.waitForFunction(
-      ({ name, expectedSize, pre, selectorList }) => {
-        const isVis = (el) => Boolean(el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
-        for (const sel of selectorList) {
-          try {
-            const inp = document.querySelector(sel);
-            if (inp && inp.files?.[0]?.name === name && inp.files?.[0]?.size === expectedSize) return true;
-          } catch {}
-        }
-        const baseNoExt = name.replace(/\.[^.]+$/, '');
-        const isGeneric = /^(?:resume|cv|document|file|upload)$/i.test(baseNoExt);
-        const bodyText = (document.body?.innerText || '').toLowerCase();
-        if (!pre.hadExactName && bodyText.includes(name.toLowerCase())) {
-          return true;
-        }
-        if (!isGeneric && baseNoExt.length >= 4 && !pre.hadBaseNoExt && bodyText.includes(baseNoExt.toLowerCase())) {
-          return true;
-        }
-        const pillSelector = 'button[aria-label*="remove" i], button[aria-label*="delete" i], [data-testid*="remove" i], .uploaded-file, [class*="uploaded-file" i], [class*="file-pill" i]';
-        const visiblePills = [...document.querySelectorAll(pillSelector)].filter(isVis).length;
-        return visiblePills > pre.visiblePills;
-      },
-      { name: expectedName, expectedSize: resume.buffer.length, pre: preUploadDom, selectorList: Array.isArray(resumeSelector) ? resumeSelector : [resumeSelector] },
-      { timeout: 5000, polling: 100 },
-    ).then(() => true).catch(() => false);
-    if (domConfirmed) {
-      return {
-        fileName: expectedName,
-        bytes: resume.buffer.length,
-        sha256: resume.sha256,
-        shared_profile_asset: false,
-        readback_mode: 'dom_filename_after_unmount',
-      };
+/**
+ * Shared per-step ATS field extraction, 3-tier resolution, filling, and handover.
+ * Used by both Tier-1 ATS adapters (Greenhouse/Lever/Ashby) and Workday multi-step wizard.
+ */
+export async function resolveAndFillAtsStep({
+  page,
+  site,
+  command,
+  ledger,
+  ledgerPath,
+  atsFacts,
+  simplifyResult = {},
+  formSelector = ['form', 'main', 'body'],
+  step = null,
+  leaveDraftOpen = false,
+  requestHandover = null,
+  extraResolver = null,
+  filler = fillSingleAtsField,
+}) {
+  const fields = await extractAtsFormFields(page, { formSelector });
+
+  for (const field of fields) {
+    if (field.type === 'combobox' && field.options.length === 0) {
+      const loc = page.locator(`[data-autoapply-field="${field.fieldId}"]`).first();
+      field.options = await openComboboxAndReadOptions(page, loc);
+      await page.keyboard.press('Escape').catch(() => null);
     }
   }
 
-  throw Error(`ATS resume upload readback mismatch (expected ${expectedName} ${resume.buffer.length}B)`);
+  const filledSummary = [];
+  const filledRecords = [];
+  const skippedOptional = [];
+  const skippedFieldIds = new Set();
+  const unresolvedRequired = [];
+  const unresolvedForOpenRouter = [];
+  const pendingResolutions = new Map();
+  const preservedFieldIds = new Set();
+
+  const recordSkip = (field, reason) => {
+    if (skippedFieldIds.has(field.fieldId)) return;
+    skippedFieldIds.add(field.fieldId);
+    skippedOptional.push({
+      ...(step != null ? { step } : {}),
+      fieldId: field.fieldId,
+      label: field.label,
+      reason,
+    });
+  };
+
+  for (const field of fields) {
+    if (isEeoField(field.label)) {
+      const declineOpt = field.options.find(opt => DECLINE_OPTION_RE.test(opt));
+      if (atsFacts.eeo_default_decline === true && declineOpt) {
+        pendingResolutions.set(field.fieldId, { value: declineOpt, source: 'eeo_policy:decline' });
+      } else if (!field.required) {
+        recordSkip(field, 'optional_eeo_untouched');
+      } else {
+        pendingResolutions.set(field.fieldId, { needsHandover: true, reason: 'required_eeo_review' });
+      }
+      continue;
+    }
+
+    if (isLegalConsentField(field.label)) {
+      if (field.required) {
+        pendingResolutions.set(field.fieldId, { needsHandover: true, reason: 'required_legal_consent' });
+      } else {
+        recordSkip(field, 'optional_consent_untouched');
+      }
+      continue;
+    }
+
+    if (isEssayOrCoverLetterField(field)) {
+      const savedEssay = findSavedFormAnswer(ledger.saved_form_answers, field.label, {
+        site,
+        controlType: 'text',
+      });
+      if (savedEssay) {
+        recordSavedFormAnswerUse(ledgerPath, savedEssay.id, { alias: field.label });
+        pendingResolutions.set(field.fieldId, { value: savedEssay.values[0], source: 'saved_qa:essay' });
+      } else if (field.required) {
+        pendingResolutions.set(field.fieldId, { needsHandover: true, reason: 'required_essay_prompt' });
+      } else {
+        recordSkip(field, 'optional_essay_skipped');
+      }
+      continue;
+    }
+
+    if (simplifyResult?.triggered) {
+      const loc = page.locator(`[data-autoapply-field="${field.fieldId}"]`).first();
+      let currentVal = '';
+      if (field.type === 'text' || field.type === 'textarea' || field.type === 'combobox') {
+        currentVal = normalize(await loc.inputValue().catch(() => ''));
+      } else if (field.type === 'select') {
+        currentVal = normalize(await loc.locator('option:checked').innerText().catch(() => ''));
+      }
+      if (currentVal) {
+        const detPreview = (typeof extraResolver === 'function' ? extraResolver(field, atsFacts) : null)
+          || await resolveAtsDeterministicField(field, atsFacts);
+        if (shouldPreserveSimplifyValue(field, currentVal, detPreview)) {
+          preservedFieldIds.add(field.fieldId);
+          filledRecords.push({ field, expectedValue: currentVal });
+          filledSummary.push({
+            ...(step != null ? { step } : {}),
+            label: field.label,
+            type: field.type,
+            source: 'simplify_preserved',
+            value_preview: SENSITIVE_FIELD_RE.test(field.label) ? '[redacted]' : currentVal,
+          });
+          continue;
+        }
+      }
+    }
+
+    const qaControlType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type)
+      ? 'radio'
+      : (field.type === 'checkbox' ? 'checkbox' : 'text');
+    const savedHit = findSavedFormAnswer(ledger.saved_form_answers, field.label, {
+      site,
+      controlType: qaControlType,
+      optionLabels: field.options,
+    });
+    if (savedHit) {
+      recordSavedFormAnswerUse(ledgerPath, savedHit.id, { alias: field.label });
+      pendingResolutions.set(field.fieldId, { value: savedHit.values[0], source: `saved_qa:${savedHit.matchType}` });
+      continue;
+    }
+
+    if (typeof extraResolver === 'function') {
+      const extraHit = extraResolver(field, atsFacts);
+      if (extraHit) {
+        pendingResolutions.set(field.fieldId, extraHit);
+        continue;
+      }
+    }
+
+    const detHit = await resolveAtsDeterministicField(field, atsFacts);
+    if (detHit) {
+      pendingResolutions.set(field.fieldId, detHit);
+      continue;
+    }
+
+    unresolvedForOpenRouter.push(field);
+  }
+
+  // Tier 3: Progressive OpenRouter Crystallization (crystallized rules -> warm cache -> grounded LLM)
+  const effectiveOpenRouterKey = command.openRouterApiKey ?? command.openRouterKey ?? process.env.OPENROUTER_API_KEY ?? '';
+  let crystallizationStats = null;
+  if (unresolvedForOpenRouter.length > 0) {
+    const crystRes = await resolveFieldsWithProgressiveCrystallization({
+      fields: unresolvedForOpenRouter.map((f) => ({ ...f, id: f.fieldId || f.id })),
+      atsFacts,
+      site,
+      jobContext: { title: command.expectedTitle },
+      crystallizedRules: Array.isArray(ledger.crystallized_rules) ? ledger.crystallized_rules : [],
+      openRouterMappings: Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [],
+      apiKey: effectiveOpenRouterKey,
+      ...(typeof command.openRouterFetcher === 'function' ? { fetcher: command.openRouterFetcher } : {}),
+      ...(command.openRouterEndpoint ? { endpoint: command.openRouterEndpoint } : {}),
+      onCacheHit: (hit, field) => recordOpenRouterMappingHit(ledgerPath, hit.id, { alias: field?.label }),
+      onCacheUpsert: (entry) => upsertOpenRouterMapping(ledgerPath, entry),
+      onRulePromote: (rule) => {
+        const saved = upsertCrystallizedRule(ledgerPath, rule);
+        if (ledgerPath && typeof pilotGuard.recordCrystallizationOutcome === 'function') {
+          pilotGuard.recordCrystallizationOutcome(ledgerPath, { site, promoted: true });
+        }
+        return saved;
+      },
+      onShadowResult: ({ ruleId, agreed } = {}) => {
+        if (ruleId && typeof pilotGuard.recordCrystallizationOutcome === 'function') {
+          pilotGuard.recordCrystallizationOutcome(ledgerPath, {
+            ruleId,
+            site,
+            tier: 'type1',
+            agreed: Boolean(agreed),
+            overridden: false,
+            readbackFailed: false,
+            llmCalls: 0,
+            estimatedCostUsd: 0,
+          });
+        }
+        if (!agreed && ruleId && typeof pilotGuard.demoteCrystallizedRule === 'function') {
+          pilotGuard.demoteCrystallizedRule(ledgerPath, ruleId, {
+            reason: 'shadow_divergence',
+            isUserOverride: false,
+          });
+        }
+      },
+    });
+    crystallizationStats = crystRes.stats;
+    if (ledgerPath && typeof pilotGuard.recordCrystallizationOutcome === 'function') {
+      const llmCalls = Number(crystRes.telemetry?.llmCalls ?? crystRes.stats?.llm_calls ?? 0);
+      const estimatedCostUsd = Number(crystRes.telemetry?.estimatedCostUsd ?? 0);
+      if (llmCalls > 0) {
+        pilotGuard.recordCrystallizationOutcome(ledgerPath, {
+          site,
+          tier: 'type2',
+          overridden: false,
+          readbackFailed: false,
+          llmCalls,
+          estimatedCostUsd,
+        });
+      }
+    }
+    for (const [fieldId, res] of crystRes.resolved.entries()) {
+      const resolvedSource = res.source === 'openrouter_cache' && res.groundedFactKeys?.length === 1
+        ? `openrouter_cache:${res.groundedFactKeys[0]}`
+        : res.source;
+      pendingResolutions.set(fieldId, {
+        value: res.value,
+        source: resolvedSource,
+        ruleId: res.ruleId || null,
+        executionTier: res.executionTier || null,
+      });
+      if (ledgerPath && res.ruleId && !res.ruleId.startsWith?.('shadow') && typeof pilotGuard.recordCrystallizationOutcome === 'function') {
+        pilotGuard.recordCrystallizationOutcome(ledgerPath, {
+          ruleId: res.ruleId,
+          site,
+          tier: res.executionTier || 'type2',
+          overridden: false,
+          readbackFailed: false,
+          llmCalls: 0,
+          estimatedCostUsd: 0,
+        });
+      }
+    }
+  }
+
+  for (const field of fields) {
+    if (preservedFieldIds.has(field.fieldId) || skippedFieldIds.has(field.fieldId)) continue;
+
+    let res = pendingResolutions.get(field.fieldId);
+    if (!res || res.needsHandover) {
+      if (!field.required) {
+        recordSkip(field, 'optional_unresolved');
+        continue;
+      }
+      if (typeof requestHandover !== 'function') {
+        if (leaveDraftOpen) {
+          unresolvedRequired.push({ ...(step != null ? { step } : {}), label: field.label, type: field.type, options: field.options });
+          continue;
+        }
+        throw Error(`Required ATS field could not be resolved: ${field.label}`);
+      }
+      const handoverControlType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type)
+        ? 'radio'
+        : (field.type === 'checkbox' ? 'checkbox' : 'text');
+      const allowAutoSave = !isEeoField(field.label) &&
+        !isLegalConsentField(field.label) &&
+        !isEssayOrCoverLetterField(field) &&
+        !SENSITIVE_FIELD_RE.test(field.label);
+      const reply = await requestHandover({
+        kind: 'form_question',
+        site,
+        stage: step != null ? `workday_step_${step}` : 'ats_form',
+        jobUrl: command.jobUrl,
+        observedUrl: page.url(),
+        questionText: field.label,
+        controlType: handoverControlType,
+        options: field.options,
+        saveAnswer: allowAutoSave,
+        reason: res?.reason || 'unknown_required_ats_field',
+        instructions: `Provide an answer for required field "${field.label}".`,
+      });
+      if (reply?.abort) {
+        throw Error(`${site} application aborted during field handover: ${reply?.reason || 'user_aborted'}`);
+      }
+      const provided = Array.isArray(reply?.values) && reply.values.length > 0
+        ? reply.values[0]
+        : (reply?.value ?? reply?.answer ?? '');
+      if (!normalize(provided)) {
+        throw Error(`No value provided for required ATS field: ${field.label}`);
+      }
+      if (allowAutoSave && reply?.saveAnswer !== false && reply?.saveToBank !== false) {
+        upsertSavedFormAnswer(ledgerPath, {
+          question: field.label,
+          answer: normalize(provided),
+          site,
+          controlType: handoverControlType,
+          source: reply?.source || 'handover',
+        });
+      }
+      res = { value: normalize(provided), source: 'handover' };
+    }
+
+    const written = await filler(page, field, res.value);
+    filledRecords.push({
+      field,
+      expectedValue: written,
+      ruleId: res.ruleId || null,
+      executionTier: res.executionTier || null,
+    });
+    filledSummary.push({
+      ...(step != null ? { step } : {}),
+      label: field.label,
+      type: field.type,
+      source: res.source,
+      value_preview: SENSITIVE_FIELD_RE.test(field.label) ? '[redacted]' : written,
+    });
+  }
+
+  return {
+    fields,
+    filledSummary,
+    filledRecords,
+    skippedOptional,
+    unresolvedRequired,
+    crystallizationStats,
+  };
 }
 
 /**
@@ -1094,7 +1065,7 @@ export async function runTier1AtsApplication({
 
   const { ledger, job } = validatePilotRun(ledgerPath, site, command);
   const resume = reviewedResume(command);
-  const { atsFacts, openRouterRegistry } = buildAtsFacts(ledger);
+  const { atsFacts } = buildAtsFacts(ledger);
 
   const ownsPage = !existingPage;
   let keepOpen = false;
@@ -1240,275 +1211,25 @@ export async function runTier1AtsApplication({
       ...(command.simplifySettleTimeoutMs !== undefined ? { settleTimeoutMs: command.simplifySettleTimeoutMs } : {}),
     });
 
-    // 6. Extract visible form fields & resolve via 4 tiers
-    const fields = await extractAtsFormFields(page, { formSelector: hooks.formSelector });
-
-    // Pre-open any comboboxes with empty inline options so option matching can see them
-    for (const field of fields) {
-      if (field.type === 'combobox' && field.options.length === 0) {
-        const loc = page.locator(`[data-autoapply-field="${field.fieldId}"]`).first();
-        field.options = await openComboboxAndReadOptions(page, loc);
-        await page.keyboard.press('Escape').catch(() => null);
-      }
-    }
-
-    const filledSummary = [];
-    const filledRecords = [];
-    const skippedOptional = [];
-    const unresolvedRequired = [];
-    const unresolvedForOpenRouter = [];
-    const pendingResolutions = new Map();
-    const preservedFieldIds = new Set();
-
-    for (const field of fields) {
-      // Policy Gate A: Optional / Voluntary EEO fields
-      if (isEeoField(field.label)) {
-        const declineOpt = field.options.find(opt => DECLINE_OPTION_RE.test(opt));
-        if (atsFacts.eeo_default_decline === true && declineOpt) {
-          pendingResolutions.set(field.fieldId, { value: declineOpt, source: 'eeo_policy:decline' });
-        } else if (!field.required) {
-          skippedOptional.push({ label: field.label, reason: 'optional_eeo_untouched' });
-        } else {
-          pendingResolutions.set(field.fieldId, { needsHandover: true, reason: 'required_eeo_review' });
-        }
-        continue;
-      }
-
-      // Policy Gate B: Legal / GDPR consent checkboxes (never auto-check from cross-employer saved answers)
-      if (isLegalConsentField(field.label)) {
-        if (field.required) {
-          pendingResolutions.set(field.fieldId, { needsHandover: true, reason: 'required_legal_consent' });
-        } else {
-          skippedOptional.push({ label: field.label, reason: 'optional_consent_untouched' });
-        }
-        continue;
-      }
-
-      // Policy Gate C: Essay / cover letter fields (never fabricate!)
-      if (isEssayOrCoverLetterField(field)) {
-        const savedEssay = findSavedFormAnswer(ledger.saved_form_answers, field.label, {
-          site,
-          controlType: 'text',
-        });
-        if (savedEssay) {
-          recordSavedFormAnswerUse(ledgerPath, savedEssay.id, { alias: field.label });
-          pendingResolutions.set(field.fieldId, { value: savedEssay.values[0], source: 'saved_qa:essay' });
-        } else if (field.required) {
-          pendingResolutions.set(field.fieldId, { needsHandover: true, reason: 'required_essay_prompt' });
-        } else {
-          skippedOptional.push({ label: field.label, reason: 'optional_essay_skipped' });
-        }
-        continue;
-      }
-
-      // Cooperative Simplify Copilot preservation: keep valid non-conflicting Simplify-filled values
-      if (simplifyResult.triggered) {
-        const loc = page.locator(`[data-autoapply-field="${field.fieldId}"]`).first();
-        let currentVal = '';
-        if (field.type === 'text' || field.type === 'textarea' || field.type === 'combobox') {
-          currentVal = normalize(await loc.inputValue().catch(() => ''));
-        } else if (field.type === 'select') {
-          currentVal = normalize(await loc.locator('option:checked').innerText().catch(() => ''));
-        }
-        if (currentVal) {
-          const detPreview = await resolveAtsDeterministicField(field, atsFacts);
-          if (shouldPreserveSimplifyValue(field, currentVal, detPreview)) {
-            preservedFieldIds.add(field.fieldId);
-            filledRecords.push({ field, expectedValue: currentVal });
-            filledSummary.push({
-              label: field.label,
-              type: field.type,
-              source: 'simplify_preserved',
-              value_preview: SENSITIVE_FIELD_RE.test(field.label) ? '[redacted]' : currentVal,
-            });
-            continue;
-          }
-        }
-      }
-
-      // Tier 1: Saved Q&A Bank
-      const qaControlType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type)
-        ? 'radio'
-        : (field.type === 'checkbox' ? 'checkbox' : 'text');
-      const savedHit = findSavedFormAnswer(ledger.saved_form_answers, field.label, {
-        site,
-        controlType: qaControlType,
-        optionLabels: field.options,
-      });
-      if (savedHit) {
-        recordSavedFormAnswerUse(ledgerPath, savedHit.id, { alias: field.label });
-        pendingResolutions.set(field.fieldId, { value: savedHit.values[0], source: `saved_qa:${savedHit.matchType}` });
-        continue;
-      }
-
-      // Tier 2: Deterministic ATS Facts
-      const detHit = await resolveAtsDeterministicField(field, atsFacts);
-      if (detHit) {
-        pendingResolutions.set(field.fieldId, detHit);
-        continue;
-      }
-
-      unresolvedForOpenRouter.push(field);
-    }
-
-    // Tier 3A: Progressive OpenRouter Crystallization (crystallized rules -> warm cache -> grounded LLM)
-    const effectiveOpenRouterKey = command.openRouterApiKey ?? command.openRouterKey ?? process.env.OPENROUTER_API_KEY ?? '';
-    let crystallizationStats = null;
-    if (unresolvedForOpenRouter.length > 0) {
-      const crystRes = await resolveFieldsWithProgressiveCrystallization({
-        fields: unresolvedForOpenRouter.map((f) => ({ ...f, id: f.fieldId || f.id })),
-        atsFacts,
-        site,
-        jobContext: { title: command.expectedTitle },
-        crystallizedRules: Array.isArray(ledger.crystallized_rules) ? ledger.crystallized_rules : [],
-        openRouterMappings: Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [],
-        apiKey: effectiveOpenRouterKey,
-        ...(typeof command.openRouterFetcher === 'function' ? { fetcher: command.openRouterFetcher } : {}),
-        ...(command.openRouterEndpoint ? { endpoint: command.openRouterEndpoint } : {}),
-        onCacheHit: (hit, field) => recordOpenRouterMappingHit(ledgerPath, hit.id, { alias: field?.label }),
-        onCacheUpsert: (entry) => upsertOpenRouterMapping(ledgerPath, entry),
-        onRulePromote: (rule) => upsertCrystallizedRule(ledgerPath, rule),
-      });
-      crystallizationStats = crystRes.stats;
-      for (const [fieldId, res] of crystRes.resolved.entries()) {
-        const resolvedSource = res.source === 'openrouter_cache' && res.groundedFactKeys?.length === 1
-          ? `openrouter_cache:${res.groundedFactKeys[0]}`
-          : res.source;
-        pendingResolutions.set(fieldId, { value: res.value, source: resolvedSource });
-      }
-      if (crystRes.resolved.size > 0) {
-        unresolvedForOpenRouter.splice(
-          0,
-          unresolvedForOpenRouter.length,
-          ...unresolvedForOpenRouter.filter((f) => !crystRes.resolved.has(f.fieldId)),
-        );
-      }
-    }
-
-    // Tier 3B: Zero-PII OpenRouter Semantic Cache (works offline when cached, or calls OpenRouter if key provided)
-    if (unresolvedForOpenRouter.length > 0 && Object.keys(openRouterRegistry).length > 0) {
-      const cacheEntries = Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [];
-      const mapped = await mapUnfamiliar(
-        unresolvedForOpenRouter.map(f => ({
-          id: f.fieldId,
-          label: f.label,
-          type: f.type === 'combobox' || f.type === 'toggle' ? 'select' : f.type,
-          options: f.options,
-        })),
-        openRouterRegistry,
-        {
-          key: effectiveOpenRouterKey,
-          fetcher: command.openRouterFetcher,
-          modelId: command.openRouterModelId,
-          cacheEntries,
-          site,
-          onCacheHit: (f, hit) => {
-            if (hit?.entry?.id) {
-              recordOpenRouterMappingHit(ledgerPath, hit.entry.id, { alias: f.label });
-            }
-          },
-          onCacheStore: (f, info) => {
-            upsertOpenRouterMapping(ledgerPath, {
-              question: f.label,
-              controlType: ['select', 'radio', 'checkbox', 'text'].includes(f.type) ? f.type : 'text',
-              options: f.options,
-              factId: info.factId,
-              factKeysHash: info.factKeysHash || computeFactKeysHash(openRouterRegistry),
-              site,
-              purpose: info.purpose || 'facts',
-              modelId: info.modelId,
-            });
-          },
-        },
-      );
-
-      if (mapped?.status === 'passed' && mapped.mapping) {
-        for (const field of unresolvedForOpenRouter) {
-          const factId = mapped.mapping[field.fieldId];
-          if (factId && Object.hasOwn(openRouterRegistry, factId)) {
-            const rawVal = openRouterRegistry[factId];
-            const isOpt = ['select', 'combobox', 'radio', 'toggle', 'checkbox'].includes(field.type);
-            const resolvedVal = isOpt ? matchBestOption(field.options, rawVal) : String(rawVal);
-            if (resolvedVal) {
-              const fromCache = mapped.cache_hit_details?.some(d => d.fieldId === field.fieldId);
-              pendingResolutions.set(field.fieldId, {
-                value: resolvedVal,
-                source: fromCache ? `openrouter_cache:${factId}` : `openrouter:${factId}`,
-              });
-            }
-          }
-        }
-      }
-    }
-
-    // Tier 4: Fill resolved fields & handover unresolved required fields
-    for (const field of fields) {
-      if (preservedFieldIds.has(field.fieldId)) continue;
-      if (skippedOptional.some(s => s.label === field.label)) continue;
-
-      let res = pendingResolutions.get(field.fieldId);
-      if (!res || res.needsHandover) {
-        if (!field.required) {
-          skippedOptional.push({ label: field.label, reason: 'optional_unresolved' });
-          continue;
-        }
-        if (typeof requestHandover !== 'function') {
-          if (leaveDraftOpen) {
-            unresolvedRequired.push({ label: field.label, type: field.type, options: field.options });
-            continue;
-          }
-          throw Error(`Required ATS field could not be resolved: ${field.label}`);
-        }
-        const handoverControlType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type)
-          ? 'radio'
-          : (field.type === 'checkbox' ? 'checkbox' : 'text');
-        const allowAutoSave = !isEeoField(field.label) &&
-          !isLegalConsentField(field.label) &&
-          !isEssayOrCoverLetterField(field) &&
-          !SENSITIVE_FIELD_RE.test(field.label);
-        const reply = await requestHandover({
-          kind: 'form_question',
-          site,
-          stage: 'ats_form',
-          jobUrl: command.jobUrl,
-          observedUrl: page.url(),
-          questionText: field.label,
-          controlType: handoverControlType,
-          options: field.options,
-          saveAnswer: allowAutoSave,
-          reason: res?.reason || 'unknown_required_ats_field',
-          instructions: `Provide an answer for required field "${field.label}".`,
-        });
-        if (reply?.abort) {
-          throw Error(`${site} application aborted during field handover: ${reply?.reason || 'user_aborted'}`);
-        }
-        const provided = Array.isArray(reply?.values) && reply.values.length > 0
-          ? reply.values[0]
-          : (reply?.value ?? reply?.answer ?? '');
-        if (!normalize(provided)) {
-          throw Error(`No value provided for required ATS field: ${field.label}`);
-        }
-        if (allowAutoSave && reply?.saveAnswer !== false && reply?.saveToBank !== false) {
-          upsertSavedFormAnswer(ledgerPath, {
-            question: field.label,
-            answer: normalize(provided),
-            site,
-            controlType: handoverControlType,
-            source: reply?.source || 'handover',
-          });
-        }
-        res = { value: normalize(provided), source: 'handover' };
-      }
-
-      const written = await fillSingleAtsField(page, field, res.value);
-      filledRecords.push({ field, expectedValue: written });
-      filledSummary.push({
-        label: field.label,
-        type: field.type,
-        source: res.source,
-        value_preview: SENSITIVE_FIELD_RE.test(field.label) ? '[redacted]' : written,
-      });
-    }
+    // 6. Extract visible form fields & resolve via 3 tiers
+    const {
+      filledSummary,
+      filledRecords,
+      skippedOptional,
+      unresolvedRequired,
+      crystallizationStats,
+    } = await resolveAndFillAtsStep({
+      page,
+      site,
+      command,
+      ledger,
+      ledgerPath,
+      atsFacts,
+      simplifyResult,
+      formSelector: hooks.formSelector,
+      leaveDraftOpen,
+      requestHandover,
+    });
 
     // 7. Standard resume upload (after fill for Greenhouse/Ashby; deferred in draft mode until explicit approval)
     if (atsMode !== 'draft' && !resumeUpload) {
@@ -1520,7 +1241,14 @@ export async function runTier1AtsApplication({
 
     // 8. Pre-draft / pre-submit extension overlay detection & readback integrity pass
     let extensionOverlayDetected = simplifyResult?.detected ? true : await detectExtensionOverlay(page);
-    await verifyAndRepairFilledFields(page, filledRecords);
+    const healContext = {
+      ledgerPath,
+      site,
+      host: (() => { try { return new URL(command.jobUrl).hostname; } catch { return '127.0.0.1'; } })(),
+      fixtureDir: command.fixtureDir || null,
+      piiValues: [atsFacts.full_name, atsFacts.email, atsFacts.phone].filter(Boolean),
+    };
+    await verifyAndRepairFilledFields(page, filledRecords, healContext);
 
     // 9. Draft-before-submit review gate (fail-closed: requires explicit approval)
     if (atsMode === 'draft') {
@@ -1529,7 +1257,7 @@ export async function runTier1AtsApplication({
         if (typeof hooks.afterResumeUpload === 'function') {
           await hooks.afterResumeUpload(page, { resume });
         }
-        await verifyAndRepairFilledFields(page, filledRecords);
+        await verifyAndRepairFilledFields(page, filledRecords, healContext);
         const submitBtn = typeof hooks.submitLocator === 'function'
           ? await hooks.submitLocator(page)
           : await resolveFirstMatchingLocator(page, ['button[type="submit"]', 'input[type="submit"]'], { visible: true });
@@ -1556,11 +1284,13 @@ export async function runTier1AtsApplication({
           skipped_optional: skippedOptional,
           resume_upload: resumeUpload,
           crystallization_stats: crystallizationStats,
+          draft_snapshot: snapshotFilledFields(filledRecords),
         };
       }
       if (typeof requestHandover !== 'function') {
         throw Error('Draft mode requires requestHandover for review_before_submit confirmation');
       }
+      const draftSnapshot = snapshotFilledFields(filledRecords);
       const review = await requestHandover({
         kind: 'review_before_submit',
         site,
@@ -1576,6 +1306,14 @@ export async function runTier1AtsApplication({
         reason: 'Draft ATS form filled; awaiting explicit user approval before clicking Submit.',
         instructions: 'Inspect the filled ATS form in Chrome, then click Approve & Submit or Abort.',
       });
+      const obs = await observeDraftUserEdits(page, draftSnapshot, { ledgerPath, site });
+      for (const ov of obs.overrides) {
+        const rec = filledRecords.find((r) => r.field?.fieldId === ov.fieldId);
+        if (rec) {
+          rec.expectedValue = ov.userValue;
+          rec.ruleId = null;
+        }
+      }
       if (!isExplicitDraftApproval(review)) {
         return {
           status: 'draft_aborted',
@@ -1600,7 +1338,7 @@ export async function runTier1AtsApplication({
         if (typeof hooks.afterResumeUpload === 'function') {
           await hooks.afterResumeUpload(page, { resume });
         }
-        await verifyAndRepairFilledFields(page, filledRecords);
+        await verifyAndRepairFilledFields(page, filledRecords, healContext);
       }
     }
 
@@ -1613,7 +1351,7 @@ export async function runTier1AtsApplication({
       rateGovernor,
     });
     extensionOverlayDetected = extensionOverlayDetected || await detectExtensionOverlay(page);
-    await verifyAndRepairFilledFields(page, filledRecords);
+    await verifyAndRepairFilledFields(page, filledRecords, healContext);
 
     const submitBtn = typeof hooks.submitLocator === 'function'
       ? await hooks.submitLocator(page)

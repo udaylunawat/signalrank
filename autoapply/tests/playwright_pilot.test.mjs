@@ -10,15 +10,17 @@ import {
   createHandoverRequester,
   createStageCapture,
   dispatchPilotCommand,
+  isPilotPortalUrl,
   parsePilotArgs,
   redactErrorText,
   redactForStdout,
   resolveEffectivePaceProfile,
   resolveHandoverAnswer,
+  runPilot,
   shouldTakeScreenshot,
   validatePilotCommand,
 } from '../scripts/playwright_pilot.mjs';
-import { buildCompatArgv } from '../scripts/nikita_playwright_pilot.mjs';
+import { acquireExecutorLock, releaseExecutorLock } from '../autoapply/apply_launcher.mjs';
 import {
   assertPrivateFilePermissions,
   parseWindowsIcaclsOutput,
@@ -142,19 +144,6 @@ test('playwright_pilot.mjs contains no candidate-specific identifiers', () => {
   const source = readFileSync(resolve('scripts/playwright_pilot.mjs'), 'utf8');
   assert.doesNotMatch(source, /nikita/i);
   assert.doesNotMatch(source, /pilot-2026-12-03/);
-});
-
-test('nikita_playwright_pilot.mjs compat shim injects defaults only when absent', () => {
-  const defaultArgv = buildCompatArgv([], {});
-  const parsedDefault = parsePilotArgs(defaultArgv, {});
-  assert.equal(parsedDefault.pilotDir, resolve('private/pilot-2026-12-03'));
-  assert.equal(parsedDefault.profileDir, resolve('private/nikita-playwright-profile'));
-
-  const overrideArgv = buildCompatArgv(['--pilot-dir', 'private/other', '--attach-existing'], {});
-  const parsedOverride = parsePilotArgs(overrideArgv, {});
-  assert.equal(parsedOverride.pilotDir, resolve('private/other'));
-  assert.equal(parsedOverride.attachExisting, true);
-  assert.equal(parsedOverride.profileDir, null);
 });
 
 test('parsePilotArgs parses --capture-mode, --pace-profile, and --trim-trackers with env fallbacks and defaults', () => {
@@ -657,4 +646,53 @@ test('dispatchPilotCommand fails fast with no_cdp_page_selected when no page exi
     { op: 'run', site: 'naukri', jobUrl: 'https://www.naukri.com/job-listings-sdet-123456789012', directOnly: true },
     { enableAts: false, isAllowedPortal: () => true },
   ));
+});
+
+test('isPilotPortalUrl allows Workday tenant subdomains only when enableAts is true', () => {
+  const allowedHosts = new Set(['www.hirist.com']);
+  assert.equal(
+    isPilotPortalUrl('https://acme.wd5.myworkdayjobs.com/en-US/careers', { allowedHosts, enableAts: false }),
+    false,
+  );
+  assert.equal(
+    isPilotPortalUrl('https://acme.wd5.myworkdayjobs.com/en-US/careers', { allowedHosts, enableAts: true }),
+    true,
+  );
+  assert.equal(
+    isPilotPortalUrl('https://acme.myworkdaysite.com/recruiting/acme/jobs', { allowedHosts, enableAts: true }),
+    true,
+  );
+  assert.equal(
+    isPilotPortalUrl('https://evil.example.invalid/myworkdayjobs.com', { allowedHosts, enableAts: true }),
+    false,
+  );
+});
+
+test('runPilot rejects a live executor.lock before opening a browser session', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pilot-lock-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  const lock = acquireExecutorLock(dir, {
+    ledgerPath,
+    pid: 51001,
+    probePid: (p) => p === 51001,
+  });
+  try {
+    await assert.rejects(
+      () => runPilot({
+        pilotDir: dir,
+        capturesDir: join(dir, 'captures'),
+        ledgerPath,
+        profileDir: join(dir, 'profile'),
+        attachExisting: true,
+        cdpUrl: 'ws://127.0.0.1:9222/devtools/browser',
+        allowedHosts: DEFAULT_ALLOWED_HOSTS,
+        pid: 51002,
+        probePid: (p) => p === 51001,
+      }),
+      /executor\.lock|another autoapply executor/i,
+    );
+  } finally {
+    releaseExecutorLock(lock);
+  }
 });

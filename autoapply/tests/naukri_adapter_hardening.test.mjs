@@ -1090,3 +1090,30 @@ test('Workstream 3 (#199): 2-job non-mixed Naukri execution with sessionIdentity
   const evidence2 = JSON.parse(readFileSync(res2.evidencePath, 'utf8'));
   assert.equal(evidence2.identity_session_cached, true);
 });
+
+test('Audit #19: Naukri chatbot handles opacity:0 input index shift and strips units for type=number with readback', async t => {
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+  await page.setContent(`
+    <div class="chatbot_Drawer">
+      <div class="botMsg">What is your notice period in days?</div>
+      <input type="text" id="hiddenGhost" style="opacity: 0; pointer-events: none;" />
+      <input type="number" id="noticeDays" />
+      <button id="saveBtn" class="sendMsg">Save</button>
+    </div>
+    <script>
+      document.getElementById('saveBtn').addEventListener('click', () => {
+        if (document.getElementById('hiddenGhost').value === '' &&
+            document.getElementById('noticeDays').value === '30') {
+          document.querySelector('.chatbot_Drawer').innerHTML =
+            '<div class="botMsg">You have successfully applied to "Lead SDET"</div>';
+        }
+      });
+    </script>
+  `);
+  const trace = [];
+  const outcome = await tryHandleChatbot(page, { notice_period_label: '30 days' }, trace);
+  assert.equal(outcome, 'confirmed_text');
+  assert.deepEqual(trace[0]?.resolvedAnswer, ['30 days']);
+});

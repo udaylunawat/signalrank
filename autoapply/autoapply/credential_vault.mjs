@@ -15,6 +15,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { acquireFileLock, releaseFileLock } from './pilot_guard.mjs';
 
 const UPPERCASE_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const LOWERCASE_CHARS = 'abcdefghijklmnopqrstuvwxyz';
@@ -285,28 +286,42 @@ function writeIndex(indexPath, entries) {
   writeFileAtomicPrivate(indexPath, `${JSON.stringify(sanitized, null, 2)}\n`);
 }
 
+function withFileLock(targetPath, fn) {
+  mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
+  const handle = acquireFileLock(`${targetPath}.lock`);
+  try {
+    return fn();
+  } finally {
+    releaseFileLock(handle);
+  }
+}
+
 function upsertIndexEntry(indexPath, { host, email, loginUrl, backend }) {
-  const entries = readIndex(indexPath);
-  const now = new Date().toISOString();
-  const next = entries.filter((e) => !(e.host === host && e.email === email));
-  next.push({
-    host,
-    email,
-    loginUrl: loginUrl ?? null,
-    backend,
-    updated_at: now,
+  return withFileLock(indexPath, () => {
+    const entries = readIndex(indexPath);
+    const now = new Date().toISOString();
+    const next = entries.filter((e) => !(e.host === host && e.email === email));
+    next.push({
+      host,
+      email,
+      loginUrl: loginUrl ?? null,
+      backend,
+      updated_at: now,
+    });
+    writeIndex(indexPath, next);
   });
-  writeIndex(indexPath, next);
 }
 
 function removeIndexEntry(indexPath, host, email) {
-  const entries = readIndex(indexPath);
-  const next = entries.filter((e) => !(e.host === host && e.email === email));
-  const removed = next.length !== entries.length;
-  if (removed) {
-    writeIndex(indexPath, next);
-  }
-  return removed;
+  return withFileLock(indexPath, () => {
+    const entries = readIndex(indexPath);
+    const next = entries.filter((e) => !(e.host === host && e.email === email));
+    const removed = next.length !== entries.length;
+    if (removed) {
+      writeIndex(indexPath, next);
+    }
+    return removed;
+  });
 }
 
 // --- Backend: encrypted_file (AES-256-GCM) ---
@@ -402,17 +417,21 @@ function createEncryptedFileStore({ pilotDir, env }) {
       return typeof val === 'string' ? val : null;
     },
     set(host, email, password) {
-      const map = loadMap();
-      map[makeEntryKey(host, email)] = password;
-      saveMap(map);
+      return withFileLock(vaultPath, () => {
+        const map = loadMap();
+        map[makeEntryKey(host, email)] = password;
+        saveMap(map);
+      });
     },
     remove(host, email) {
-      const map = loadMap();
-      const key = makeEntryKey(host, email);
-      if (!(key in map)) return false;
-      delete map[key];
-      saveMap(map);
-      return true;
+      return withFileLock(vaultPath, () => {
+        const map = loadMap();
+        const key = makeEntryKey(host, email);
+        if (!(key in map)) return false;
+        delete map[key];
+        saveMap(map);
+        return true;
+      });
     },
   };
 }
@@ -574,17 +593,21 @@ function createWindowsDpapiStore({ pilotDir, execFileSyncFn }) {
       return typeof val === 'string' ? val : null;
     },
     set(host, email, password) {
-      const map = loadMap();
-      map[makeEntryKey(host, email)] = password;
-      saveMap(map);
+      return withFileLock(dpapiPath, () => {
+        const map = loadMap();
+        map[makeEntryKey(host, email)] = password;
+        saveMap(map);
+      });
     },
     remove(host, email) {
-      const map = loadMap();
-      const key = makeEntryKey(host, email);
-      if (!(key in map)) return false;
-      delete map[key];
-      saveMap(map);
-      return true;
+      return withFileLock(dpapiPath, () => {
+        const map = loadMap();
+        const key = makeEntryKey(host, email);
+        if (!(key in map)) return false;
+        delete map[key];
+        saveMap(map);
+        return true;
+      });
     },
   };
 }

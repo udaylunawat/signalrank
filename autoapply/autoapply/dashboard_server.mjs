@@ -10,6 +10,7 @@ import {
   deleteOpenRouterMapping,
   deleteSavedFormAnswer,
   exportPreferencesSnapshot,
+  getCrystallizationMetrics,
   importPreferencesSnapshot,
   recordReconciliation,
   updateAssistedAtsQueueStatus,
@@ -33,6 +34,7 @@ const ALLOWED_QA_SITES = new Set([
 const ALLOWED_QA_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'chip']);
 const SENSITIVE_QUESTION_RE = /\b(gender|sex|race|ethnicity|hispanic|latino|veteran|disability|disabled|handicap|lgbtq|sexual\s+orientation|marital\s+status|religion|caste|nationality|citizenship|passport|ssn|social\s+security|aadhaar|pan\s+card|tax\s+id|bank\s+account|password|otp|pin|credit\s+card|consent|agree\s+to\s+(?:the\s+)?terms|privacy\s+policy|background\s+check|drug\s+test|criminal|felony|conviction|signature|sign\s+here|date\s+of\s+birth|dob)\b/i;
 const MAX_RESOLVED_HANDOVERS = 200;
+const MAX_CONTROL_QUEUE_SIZE = 50;
 const KNOWN_SITES = [
   'hirist', 'naukri', 'cutshort', 'instahyre',
   'hiringcafe', 'openingsfirst', 'greenhouse', 'lever', 'ashby', 'workday',
@@ -459,6 +461,7 @@ function buildStatePayload({
       rules_count: Array.isArray(ledger?.crystallized_rules) ? ledger.crystallized_rules.length : 0,
       mappings_count: Array.isArray(ledger?.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache.length : 0,
     },
+    crystallization_metrics: getCrystallizationMetrics(ledgerPath),
   };
 }
 
@@ -606,6 +609,14 @@ export async function startDashboardServer({
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/crystallization/metrics') {
+        sendJson(res, 200, {
+          ok: true,
+          metrics: getCrystallizationMetrics(resolvedLedgerPath),
+        });
+        return;
+      }
+
       if (method === 'POST' && pathname === '/api/rate-telemetry') {
         const body = await readJsonBody(req);
         const portals = body?.portals && typeof body.portals === 'object' && !Array.isArray(body.portals)
@@ -653,6 +664,9 @@ export async function startDashboardServer({
           created_at: new Date().toISOString(),
         };
         controlQueue.push(item);
+        if (controlQueue.length > MAX_CONTROL_QUEUE_SIZE) {
+          controlQueue.splice(0, controlQueue.length - MAX_CONTROL_QUEUE_SIZE);
+        }
         broadcast('control_queued', { control: item });
         broadcast('state_changed', { reason: 'control_queued', action: item.action, id: item.id });
         for (const listener of [...controlListeners]) {

@@ -1261,3 +1261,40 @@ test('Onboarding: /api/state readiness, onboarding_completed stamp, suggested_fa
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test('Fix #14 & M1: controlQueue is capped at 50 items and /api/crystallization/metrics exposes PII-free metrics', async (t) => {
+  const { dir, ledgerPath } = createSyntheticPilotDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const server = await startDashboardServer({
+    pilotDir: dir,
+    ledgerPath,
+    port: 0,
+  });
+  t.after(() => server.close());
+
+  for (let i = 0; i < 65; i += 1) {
+    const res = await fetch(`${server.url}/api/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'pause_portal', payload: { index: i } }),
+    });
+    assert.equal(res.status, 201);
+  }
+
+  const stateRes = await fetch(`${server.url}/api/state`);
+  assert.equal(stateRes.status, 200);
+  const state = await stateRes.json();
+  assert.equal(state.pending_controls.length, 50);
+  assert.equal(state.pending_controls[0].payload.index, 15);
+  assert.equal(state.pending_controls[49].payload.index, 64);
+  assert.equal(state.crystallization_metrics.total_fields, 0);
+  assert.equal(state.crystallization_metrics.readback_integrity_rate, 1);
+
+  const metricsRes = await fetch(`${server.url}/api/crystallization/metrics`);
+  assert.equal(metricsRes.status, 200);
+  const metricsBody = await metricsRes.json();
+  assert.equal(metricsBody.ok, true);
+  assert.equal(metricsBody.metrics.total_fields, 0);
+});

@@ -1,20 +1,14 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import {
-  closeSync,
   existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
   readFileSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeAtomicPrivateJson } from './apply_launcher.mjs';
 
 const require = createRequire(import.meta.url);
 const { ws: WebSocketClient, wsServer: WebSocketServer } = require('playwright-core/lib/utilsBundle');
@@ -47,24 +41,6 @@ function isLoopbackHostHeader(hostHeader) {
     return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
-  }
-}
-
-function writeAtomicPrivateJson(filePath, data) {
-  const target = resolve(filePath);
-  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-  const temp = `${target}.${randomUUID()}.tmp`;
-  let fd;
-  try {
-    fd = openSync(temp, 'wx', 0o600);
-    writeFileSync(fd, `${JSON.stringify(data, null, 2)}\n`);
-    fsyncSync(fd);
-    closeSync(fd);
-    fd = undefined;
-    renameSync(temp, target);
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-    if (existsSync(temp)) unlinkSync(temp);
   }
 }
 
@@ -120,6 +96,10 @@ export async function startPersistentCdpRelay({
   async function close() {
     if (closed) return;
     closed = true;
+    for (const waiter of [...internalWaiters.values()]) {
+      waiter.reject(new Error(`CDP relay closed while waiting on ${waiter.method}`));
+    }
+    internalWaiters.clear();
     if (activeClient) {
       try {
         activeClient.terminate();

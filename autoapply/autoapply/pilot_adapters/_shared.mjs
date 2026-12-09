@@ -15,6 +15,7 @@ import {
   isSharedProfileResumeCurrent,
   matchCandidateIdentity,
   recordReconciliation,
+  updatePilotAttempt,
 } from '../pilot_guard.mjs';
 
 export const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -750,10 +751,11 @@ export async function autoReconcileUnconfirmedAttempt({
       const bodyText = norm(document.body?.innerText);
       const allButtons = [...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')]
         .filter(isVisible);
-      const hasAppliedBtn = allButtons.some(el => /^(?:already )?applied$/i.test(norm(el.innerText))) ||
-        [...document.querySelectorAll('#already-applied, .already-applied')].some(isVisible);
-      const hasApplyBtn = allButtons
-        .filter(el => !isInRecommendation(el))
+      const nonRecButtons = allButtons.filter(el => !isInRecommendation(el));
+      const hasAppliedBtn = nonRecButtons.some(el => /^(?:already )?applied$/i.test(norm(el.innerText))) ||
+        [...document.querySelectorAll('#already-applied, .already-applied')]
+          .some(el => isVisible(el) && !isInRecommendation(el));
+      const hasApplyBtn = nonRecButtons
         .some(el => /^apply(?: now| to this job)?$/i.test(norm(el.innerText)));
       return { bodyText, hasAppliedBtn, hasApplyBtn };
     });
@@ -806,4 +808,91 @@ export async function autoReconcileUnconfirmedAttempt({
   } finally {
     if (ownPage) await targetPage.close().catch(() => null);
   }
+}
+
+/**
+ * Match a numeric years-of-experience value to a portal's range bucket label.
+ */
+export function matchYearsToBucket(numYears, optionLabels = []) {
+  const num = Number(numYears);
+  if (!Number.isFinite(num) || num < 0 || !Array.isArray(optionLabels) || optionLabels.length === 0) {
+    return null;
+  }
+  const parsed = optionLabels.map(raw => {
+    const label = normalize(raw);
+    const low = label.toLowerCase();
+    if (/no experience|not much|none|fresher|\b0\s*years?/i.test(low)) return { label, min: 0, max: 0.49 };
+    if (/6\s*months?\s*[-–to]+\s*1\s*year|<\s*1\s*year|less than 1/i.test(low)) return { label, min: 0.5, max: 1 };
+    const lt = /^(?:<|less than|below|under)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
+    if (lt) return { label, min: 0, max: Number(lt[1]) - 0.01 };
+    const upto = /^(?:<=|up\s*to|upto|max(?:imum)?)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
+    if (upto) return { label, min: 0, max: Number(upto[1]) };
+    const gtStrict = /^(?:>|more than|above|over)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
+    if (gtStrict) return { label, min: Number(gtStrict[1]) + 0.01, max: Infinity };
+    const plus = /(?:>=|at\s*least|minimum)?\s*(\d+(?:\.\d+)?)\s*\+\s*(?:years?|yrs?)\b|more than\s*(\d+(?:\.\d+)?)\s*years?|>\s*(\d+(?:\.\d+)?)/i.exec(low);
+    if (plus) return { label, min: Number(plus[1] ?? plus[2] ?? plus[3]), max: Infinity };
+    const rng = /(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)+\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
+    if (rng) return { label, min: Number(rng[1]), max: Number(rng[2]) };
+    return null;
+  }).filter(Boolean);
+
+  if (parsed.length === 0) return null;
+  const exact = parsed.filter(b => num >= b.min && num <= b.max);
+  if (exact.length > 0) {
+    exact.sort((a, b) => b.min - a.min);
+    return exact[0].label;
+  }
+  const highest = parsed.reduce((acc, b) => (b.min > acc.min ? b : acc), parsed[0]);
+  if (num >= highest.min && highest.max === Infinity) return highest.label;
+  return null;
+}
+
+/**
+ * Record an unconfirmed failure evidence artifact and update the ledger attempt.
+ */
+export async function recordAttemptFailure({ ledgerPath, attempt, site, page, capture, evidence, error }) {
+  if (!attempt) return null;
+  evidence.failure_capture = await capture(page, `${site}-failure`).catch(() => null);
+  evidence.status = 'unconfirmed';
+  evidence.error_type = error.name;
+  evidence.observed_url = page.url();
+  evidence.failed_at = new Date().toISOString();
+  const evidencePath = writeAdapterEvidence(ledgerPath, site, attempt, evidence);
+  updatePilotAttempt(ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });
+  return evidencePath;
+}
+
+/**
+ * Resolve portal identity via session cache, context cache, or live verification.
+ */
+export async function verifyPortalIdentityWithCache({
+  context,
+  command,
+  ledger,
+  site,
+  benchmark,
+  evidence,
+  runIdentityVerification,
+  validateSessionEntry = null,
+  validateCachedIdentity = null,
+}) {
+  const allowMixed = command.allowMixedProfile === true;
+  const skipCache = command.forceProfileCheck === true;
+  const rawSessionEntry = !skipCache && command.sessionIdentityCache instanceof Map
+    ? getPortalIdentitySessionEntry(command.sessionIdentityCache, site, ledger, { allowMixed })
+    : null;
+  const sessionCached = Boolean(rawSessionEntry && (!validateSessionEntry || validateSessionEntry(rawSessionEntry)));
+  const rawCached = !skipCache ? getCachedIdentity(context, site) : null;
+  const cachedIdentity = rawCached && (!validateCachedIdentity || validateCachedIdentity(rawCached)) ? rawCached : null;
+
+  if (sessionCached) {
+    await benchmark.measure(`${site}.identity_verification`, async () => ({ session_cached: true }), { category: 'setup' });
+    evidence.identity_cached = true;
+    evidence.identity_session_cached = true;
+  } else if (cachedIdentity) {
+    evidence.identity_cached = true;
+  } else {
+    await runIdentityVerification();
+  }
+  return { sessionCached, cachedIdentity, rawSessionEntry };
 }

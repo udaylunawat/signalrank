@@ -44,7 +44,7 @@ export const ALLOWED_APPLY_SITES = new Set([
 export const DEFAULT_CDP_URL = 'ws://127.0.0.1:9222/devtools/browser';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
-function readFlagValue(argv, index, flagName) {
+export function readFlagValue(argv, index, flagName) {
   const arg = argv[index];
   if (arg.startsWith(`${flagName}=`)) {
     return { value: arg.slice(flagName.length + 1), consumed: 0 };
@@ -55,9 +55,10 @@ function readFlagValue(argv, index, flagName) {
   return { value: argv[index + 1], consumed: 1 };
 }
 
-function redactSafeText(msg) {
+export function redactSafeText(msg) {
   return String(msg ?? '')
     .replace(/(\bhttps?:\/\/[^\s?#]+)\?[^\s#]*/gi, '$1?[redacted-query]')
+    .replace(/\?[A-Za-z0-9_.-]+=[^\s&#]*/g, '?[redacted-query]')
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted-email]')
     .replace(/(?:\+?\d[\d\s().-]{8,}\d)/g, (match) => {
       const digits = match.replace(/\D/g, '');
@@ -66,7 +67,7 @@ function redactSafeText(msg) {
     .slice(0, 240);
 }
 
-function writeAtomicPrivateJson(filePath, data) {
+export function writeAtomicPrivateJson(filePath, data) {
   const target = resolve(filePath);
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
   const temp = `${target}.${randomUUID()}.tmp`;
@@ -1228,6 +1229,7 @@ export async function runOneCommandApply(options, deps = {}) {
       sites: runSites = options.sites,
       perSiteLimit: runPerSiteLimit = options.perSiteLimit,
       limit: runLimit = options.limit,
+      enableAts: runEnableAts = options.enableAts,
     }) => {
       if (runInFlight) {
         log('A batch run is already in progress; ignoring overlapping trigger.');
@@ -1273,7 +1275,7 @@ export async function runOneCommandApply(options, deps = {}) {
             location: options.location,
             lowMemory: lowMemoryMode.enabled,
             fastReconcile: options.fastReconcile,
-            enableAts: Boolean(options.enableAts),
+            enableAts: Boolean(runEnableAts),
             allowAccountCreation: Boolean(options.allowAccountCreation),
             atsMode: options.atsMode ?? 'draft',
             simplifyMode: options.simplifyMode ?? 'auto',
@@ -1347,14 +1349,17 @@ export async function runOneCommandApply(options, deps = {}) {
             });
           } else if (action === 'discover_hiringcafe' || action === 'discover_openingsfirst') {
             const targetSite = action === 'discover_openingsfirst' ? 'openingsfirst' : 'hiringcafe';
-            options.enableAts = true;
             await executeBatchRun({
               execute: false,
+              enableAts: true,
               sites: [targetSite],
               perSiteLimit: Number.isInteger(payload.perSiteLimit) ? payload.perSiteLimit : options.perSiteLimit,
               limit: Number.isInteger(payload.limit) ? payload.limit : options.perSiteLimit,
             });
           } else if (action === 'auto_reconcile' && payload.attemptId && payload.site && payload.jobUrl) {
+            if (runInFlight) {
+              throw new Error('Cannot auto_reconcile while a batch run is in progress');
+            }
             const existingPages = context.pages?.() ?? [];
             await autoReconcileFn({
               context,

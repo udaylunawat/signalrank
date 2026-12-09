@@ -500,3 +500,39 @@ test('openApprovedCdpBridge retries transient tab probe stalls and isolates unre
   assert.equal(targetsLog.unresponsive_portal_pages, 1);
   assert.equal(frameAttempts.get('t-flaky'), 2);
 });
+
+test('openApprovedCdpBridge rejects concurrent second WebSocket client with close code 4009', async (t) => {
+  const upstreamServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise(resolve => upstreamServer.once('listening', resolve));
+  t.after(() => {
+    for (const sock of upstreamServer.clients ?? []) sock.terminate();
+    return new Promise(resolve => upstreamServer.close(() => resolve()));
+  });
+  upstreamServer.on('connection', sock => {
+    sock.on('message', raw => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.method === 'Browser.getVersion') {
+        sock.send(JSON.stringify({ id: msg.id, result: { product: 'Chrome/158.0.0.0' } }));
+      } else if (msg.method === 'Target.getTargets') {
+        sock.send(JSON.stringify({ id: msg.id, result: { targetInfos: [] } }));
+      }
+    });
+  });
+
+  const bridge = await openApprovedCdpBridge(`ws://127.0.0.1:${upstreamServer.address().port}/devtools/browser`, {
+    timeoutMs: 5000,
+    allowedHosts: ['www.hirist.com'],
+  });
+  t.after(() => bridge.close());
+
+  const client1 = new WebSocketClient(bridge.wsEndpoint);
+  await new Promise(resolve => client1.once('open', resolve));
+  t.after(() => client1.close());
+
+  const client2 = new WebSocketClient(bridge.wsEndpoint);
+  const closeInfo = await new Promise(resolve => {
+    client2.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }));
+  });
+  assert.equal(closeInfo.code, 4009);
+  assert.match(closeInfo.reason, /already connected/i);
+});

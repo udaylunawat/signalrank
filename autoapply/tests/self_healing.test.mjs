@@ -26,8 +26,17 @@ import {
 } from '../autoapply/pilot_adapters/_shared.mjs';
 import { run as runHirist } from '../autoapply/pilot_adapters/hirist.mjs';
 import { tryHandleChatbot } from '../autoapply/pilot_adapters/naukri.mjs';
-import { claimPilotAttempt, updatePilotAttempt } from '../autoapply/pilot_guard.mjs';
+import { claimPilotAttempt, updatePilotAttempt, upsertCrystallizedRule } from '../autoapply/pilot_guard.mjs';
 import { assertPrivateFilePermissions } from '../autoapply/file_permissions.mjs';
+import {
+  checkGate,
+  extractAccessibleFormFields,
+  fillChoice,
+  fillTextOrNumber,
+  fillTypeahead,
+  uploadFileVerified,
+} from '../autoapply/dom_primitives.mjs';
+import { recoverDriftedControl, stripPiiFromHtml } from '../autoapply/self_heal.mjs';
 
 function makeFixtureEnv(t, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'self-healing-'));
@@ -556,4 +565,171 @@ test('P1-19: assertPageJobSuitability fails closed on evaluate error, guards nul
     expectedTitle: 'Staff QA Engineer',
     ledger: { job_filters: { min_salary_lpa: 25 } },
   }), /Job skipped by suitability filter/);
+});
+
+test('M2 dom_primitives: 5 universal primitives (AX extract, number sanitize, hidden radio, async typeahead, unmount upload, gate)', async t => {
+  const env = makeFixtureEnv(t);
+  const resumePath = join(env.dir, 'Alex_Synthetic_CV.pdf');
+  writeFileSync(resumePath, '%PDF-1.4\nsynthetic-cv\n');
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<!doctype html><html><body>
+      <div class="h-captcha"></div>
+      <form id="f">
+        <label for="yrs">Years of Experience *</label>
+        <input id="yrs" type="number" required />
+        <fieldset class="ashby-application-form-field-entry">
+          <span class="ashby-application-form-question-title">Work on-site? *</span>
+          <div class="ashby-application-form-input-radio-group-option">
+            <input type="radio" name="onsite" id="o_yes" value="Yes" style="width:0;height:0;opacity:0" />
+            <label for="o_yes">Yes</label>
+          </div>
+          <div class="ashby-application-form-input-radio-group-option">
+            <input type="radio" name="onsite" id="o_no" value="No" style="width:0;height:0;opacity:0" />
+            <label for="o_no">No</label>
+          </div>
+        </fieldset>
+        <label for="city_cb">City</label>
+        <input id="city_cb" role="combobox" aria-autocomplete="list" />
+        <div id="city_list" role="listbox" style="display:none"></div>
+        <div id="upload_wrap">
+          <input id="cv" type="file" />
+        </div>
+        <button type="submit">Submit</button>
+      </form>
+      <script>
+        const cb = document.getElementById('city_cb');
+        const list = document.getElementById('city_list');
+        cb.addEventListener('input', () => {
+          setTimeout(() => {
+            list.innerHTML = '<div role="option">Bengaluru, India</div>';
+            list.style.display = 'block';
+            list.querySelector('[role="option"]').addEventListener('click', () => {
+              cb.value = 'Bengaluru, India';
+              list.style.display = 'none';
+            });
+          }, 30);
+        });
+        document.getElementById('cv').addEventListener('change', () => {
+          document.getElementById('upload_wrap').innerHTML = '';
+          setTimeout(() => {
+            document.getElementById('upload_wrap').innerHTML = '<span class="uploaded-file">Alex_Synthetic_CV.pdf</span>';
+          }, 40);
+        });
+      </script>
+    </body></html>`);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  const page = await context.newPage();
+  await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
+
+  const fields = await extractAccessibleFormFields(page);
+  const yrs = fields.find(f => /years/i.test(f.label));
+  const onsite = fields.find(f => /on-site/i.test(f.label));
+  const city = fields.find(f => /city/i.test(f.label));
+  assert.ok(yrs && onsite && city);
+
+  assert.equal(await fillTextOrNumber(page, page.locator(`[data-autoapply-field="${yrs.fieldId}"]`), '5 years', { inputType: 'number', label: yrs.label }), '5');
+  assert.equal(await fillChoice(page, page.locator(`[data-autoapply-field="${onsite.fieldId}"]`), 'Yes', { type: 'radio', label: onsite.label, options: onsite.options }), 'Yes');
+  assert.equal(await fillTypeahead(page, page.locator(`[data-autoapply-field="${city.fieldId}"]`), 'Bengaluru', { label: city.label }), 'Bengaluru, India');
+
+  const up = await uploadFileVerified(page, page.locator('#cv'), resumePath, { expectedSize: Buffer.byteLength('%PDF-1.4\nsynthetic-cv\n') });
+  assert.equal(up.readback_mode, 'dom_filename_after_unmount');
+
+  const gate = await checkGate(page);
+  assert.equal(gate.inlineCaptcha, true);
+  assert.equal(gate.interstitial, false);
+  assert.equal(gate.submitReady, true);
+});
+
+test('M4 self_heal: drifted selector demotes, recovers via AX-subtree, logs drift, and captures zero-PII fixture', async t => {
+  const env = makeFixtureEnv(t);
+  const fixtureDir = join(env.dir, 'drift-fixtures');
+  const rule = upsertCrystallizedRule(env.ledgerPath, {
+    id: 'rule-drift-1',
+    question: 'Current City',
+    control_type: 'text',
+    grounded_fact_keys: ['city'],
+    grounded_fact_hash: 'hash-city',
+    execution_tier: 'type1',
+    answer: 'Bengaluru',
+  });
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<!doctype html><html><body>
+      <form>
+        <div class="field">
+          <label>Current City</label>
+          <input id="drifted_city" type="text" aria-label="Current City" />
+        </div>
+        <input type="hidden" name="secret_token" value="sk-secret-token-123456789" />
+        <p>Contact: real.person@privatecorp.example or +91 98765 43210 (Alex Synthetic)</p>
+        <button type="submit">Submit</button>
+      </form>
+    </body></html>`);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  const page = await context.newPage();
+  await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
+
+  const heal = await recoverDriftedControl(
+    page,
+    { fieldId: 'stale_id', type: 'text', label: 'Current City' },
+    'Bengaluru',
+    {
+      ledgerPath: env.ledgerPath,
+      site: 'greenhouse',
+      host: '127.0.0.1',
+      fixtureDir,
+      piiValues: ['Alex Synthetic'],
+    },
+  );
+  assert.equal(heal.recovered, true);
+  assert.equal(await page.locator('#drifted_city').inputValue(), 'Bengaluru');
+
+  const fail1 = await recoverDriftedControl(
+    page,
+    { fieldId: 'missing', type: 'text', label: 'Nonexistent Drifted Widget Alex Synthetic' },
+    'Val',
+    { ledgerPath: env.ledgerPath, site: 'greenhouse', host: '127.0.0.1', fixtureDir, piiValues: ['Alex Synthetic'] },
+  );
+  assert.equal(fail1.recovered, false);
+  const fail2 = await recoverDriftedControl(
+    page,
+    { fieldId: 'missing', type: 'text', label: 'Nonexistent Drifted Widget Alex Synthetic' },
+    'Val',
+    { ledgerPath: env.ledgerPath, site: 'greenhouse', host: '127.0.0.1', fixtureDir, piiValues: ['Alex Synthetic'] },
+  );
+  assert.equal(fail2.recovered, false);
+  assert.ok(fail2.fixturePath, 'captures sanitized loopback fixture on repeated drift');
+  assert.ok(!fail2.fixturePath.includes('Alex'), 'fixture filename scrubs PII');
+
+  const capturedHtml = readFileSync(fail2.fixturePath, 'utf8');
+  assert.ok(!capturedHtml.includes('real.person@privatecorp.example'), 'email stripped');
+  assert.ok(!capturedHtml.includes('98765 43210'), 'phone stripped');
+  assert.ok(!capturedHtml.includes('sk-secret-token-123456789'), 'token stripped');
+  assert.ok(!capturedHtml.includes('Alex Synthetic'), 'name stripped');
+  assert.ok(stripPiiFromHtml('<input type="password" value="mySecret123">', []).includes('value=""'));
+  assert.ok(stripPiiFromHtml('<input value="mySecret123" type="password">', []).includes('value=""'));
+
+  const updatedLedger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  const driftLogs = updatedLedger.selector_drift_log || [];
+  assert.ok(driftLogs.length >= 3, 'drift log entries persisted');
+  const lastLog = driftLogs[driftLogs.length - 1];
+  assert.equal(lastLog.site, 'greenhouse');
+  assert.equal(lastLog.reason, 'repeated_type2_drift_failure');
+  assert.ok(!JSON.stringify(driftLogs).includes('Alex Synthetic'), 'drift log scrubs PII');
+  assert.ok(rule.id);
 });

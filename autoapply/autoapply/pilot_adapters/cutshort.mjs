@@ -12,22 +12,25 @@ import { matchSkillYears, resolveDeterministicFact, resolveOptionSelection } fro
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
-  getCachedIdentity,
   invalidateCachedIdentity,
   invalidatePortalIdentityInSession,
-  isPortalIdentityVerifiedInSession,
   markPortalIdentityVerifiedInSession,
+  matchYearsToBucket,
   normalize,
   pauseForHumanGate,
+  recordAttemptFailure,
   resolveControlWithLadder,
   reviewedResume,
   setCachedIdentity,
   shouldReuseSharedProfileResume,
   validatePilotRun,
   verifyExpectedHeading,
+  verifyPortalIdentityWithCache,
   verifyPortalProfileIdentity,
   writeAdapterEvidence,
 } from './_shared.mjs';
+
+export { matchYearsToBucket as matchExperienceYearsToBucket };
 
 const closedPattern = /already applied|application (?:has been )?submitted|job (?:expired|closed|no longer accepting)/i;
 
@@ -391,49 +394,58 @@ export function formatNoticeEndDate(cutshortLedger, candidateFacts, nowMs = Date
   return `${dd}-${mm}-${yyyy}`;
 }
 
+function inspectDeclareLabelInDom(labelEl) {
+  if (!labelEl) return { checked: false, classSignature: '', ariaChecked: null, iconVisible: false };
+  const input = labelEl.querySelector('input[type="checkbox"]');
+  if (input) {
+    return { checked: Boolean(input.checked), classSignature: labelEl.className || '', ariaChecked: null, iconVisible: false };
+  }
+  const box = labelEl.querySelector('[aria-checked], [data-checked]')
+    ?? [...labelEl.querySelectorAll('div')].find(d => d.querySelector('img, svg, [role="img"]'))
+    ?? labelEl.querySelector('div > div')
+    ?? labelEl.querySelector('div');
+  const classSignature = [labelEl.className || '', box?.className || ''].join('|');
+  const labelAria = labelEl.getAttribute('aria-checked');
+  const boxAria = box?.getAttribute('aria-checked') ?? null;
+  const ariaChecked = labelAria ?? boxAria;
+  const icon = (box ?? labelEl).querySelector('img, svg, [role="img"]');
+  let iconVisible = false;
+  if (icon) {
+    let visible = true;
+    let cur = icon;
+    while (cur && cur !== labelEl.parentElement) {
+      const st = window.getComputedStyle(cur);
+      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0) {
+        visible = false;
+        break;
+      }
+      if (cur === labelEl) break;
+      cur = cur.parentElement;
+    }
+    if (visible) {
+      const rect = icon.getBoundingClientRect();
+      iconVisible = rect.width > 0 && rect.height > 0;
+    }
+  }
+  const labelData = labelEl.dataset?.checked;
+  const boxData = box?.dataset?.checked;
+  let checked;
+  if (labelAria === 'true' || labelAria === 'false') checked = labelAria === 'true';
+  else if (labelData === 'true' || labelData === 'false') checked = labelData === 'true';
+  else if (boxAria === 'true' || boxAria === 'false') checked = boxAria === 'true';
+  else if (boxData === 'true' || boxData === 'false') checked = boxData === 'true';
+  else if (icon) checked = iconVisible;
+  else {
+    const target = box ?? labelEl;
+    const bg = window.getComputedStyle(target).backgroundColor;
+    checked = target.classList.contains('checked') || labelEl.classList.contains('checked') ||
+      Boolean(bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent');
+  }
+  return { checked, classSignature, ariaChecked, iconVisible };
+}
+
 async function inspectStep2MissingFacts(page, cutshortLedger, candidateFacts) {
   const state = await page.evaluate(() => {
-    const inspectDeclareLabel = labelEl => {
-      if (!labelEl) return false;
-      const input = labelEl.querySelector('input[type="checkbox"]');
-      if (input) return Boolean(input.checked);
-      const labelAria = labelEl.getAttribute('aria-checked');
-      if (labelAria === 'true' || labelAria === 'false') return labelAria === 'true';
-      if (labelEl.dataset?.checked === 'true' || labelEl.dataset?.checked === 'false') {
-        return labelEl.dataset.checked === 'true';
-      }
-      const box = labelEl.querySelector('[aria-checked], [data-checked]')
-        ?? [...labelEl.querySelectorAll('div')].find(d => d.querySelector('img, svg, [role="img"]'))
-        ?? labelEl.querySelector('div > div')
-        ?? labelEl.querySelector('div');
-      if (box) {
-        const boxAria = box.getAttribute('aria-checked');
-        if (boxAria === 'true' || boxAria === 'false') return boxAria === 'true';
-        if (box.dataset?.checked === 'true' || box.dataset?.checked === 'false') {
-          return box.dataset.checked === 'true';
-        }
-      }
-      const icon = (box ?? labelEl).querySelector('img, svg, [role="img"]');
-      if (icon) {
-        let cur = icon;
-        while (cur && cur !== labelEl.parentElement) {
-          const st = window.getComputedStyle(cur);
-          if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0) {
-            return false;
-          }
-          if (cur === labelEl) break;
-          cur = cur.parentElement;
-        }
-        const rect = icon.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      }
-      const target = box ?? labelEl;
-      if (target.classList.contains('checked') || labelEl.classList.contains('checked')) {
-        return true;
-      }
-      const bg = window.getComputedStyle(target).backgroundColor;
-      return Boolean(bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent');
-    };
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const curSal = document.querySelector('input[name="currentSalary"]')?.value ?? '';
     const desSal = document.querySelector('input[name="desiredSalary"]')?.value ?? '';
@@ -446,7 +458,6 @@ async function inspectStep2MissingFacts(page, cutshortLedger, candidateFacts) {
     const declareVisible = Boolean(
       declareLabel && (declareLabel.offsetParent !== null || declareLabel.getBoundingClientRect().height > 0),
     );
-    const declareUnchecked = declareVisible && !inspectDeclareLabel(declareLabel);
     const achEl = document.querySelector('textarea[name="achievements"]');
     const achVisible = Boolean(achEl && (achEl.offsetParent !== null || achEl.getBoundingClientRect().height > 0));
     const achievementsEmpty = achVisible && !(achEl.value ?? '').trim();
@@ -457,10 +468,17 @@ async function inspectStep2MissingFacts(page, cutshortLedger, candidateFacts) {
       desiredSalaryEmpty: !desSal.trim(),
       linkedinEmpty: !linkedin.trim(),
       noticeDateEmpty,
-      declareUnchecked,
+      declareVisible,
       achievementsEmpty,
     };
   });
+  if (state.declareVisible) {
+    const declareSnap = await page.locator('label', { hasText: /I hereby declare/i }).first()
+      .evaluate(inspectDeclareLabelInDom).catch(() => ({ checked: false }));
+    state.declareUnchecked = !declareSnap.checked;
+  } else {
+    state.declareUnchecked = false;
+  }
   const missing = [];
   if (state.isStep2) {
     if (state.currentSalaryEmpty && !cutshortLedger?.current_salary_lpa) missing.push('current_salary_lpa');
@@ -614,55 +632,8 @@ async function completeStep2IfPresent(page, cutshortLedger, candidateFacts, resu
           }
         }
       } else {
-        const getSnapshot = () => declareLabel.evaluate(labelEl => {
-          const box = labelEl.querySelector('[aria-checked], [data-checked]')
-            ?? [...labelEl.querySelectorAll('div')].find(d => d.querySelector('img, svg, [role="img"]'))
-            ?? labelEl.querySelector('div > div')
-            ?? labelEl.querySelector('div');
-          const classSignature = [labelEl.className || '', box?.className || ''].join('|');
-          const labelAria = labelEl.getAttribute('aria-checked');
-          const boxAria = box?.getAttribute('aria-checked') ?? null;
-          const ariaChecked = labelAria ?? boxAria;
-          const icon = (box ?? labelEl).querySelector('img, svg, [role="img"]');
-          let iconVisible = false;
-          if (icon) {
-            let visible = true;
-            let cur = icon;
-            while (cur && cur !== labelEl.parentElement) {
-              const st = window.getComputedStyle(cur);
-              if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0) {
-                visible = false;
-                break;
-              }
-              if (cur === labelEl) break;
-              cur = cur.parentElement;
-            }
-            if (visible) {
-              const rect = icon.getBoundingClientRect();
-              iconVisible = rect.width > 0 && rect.height > 0;
-            }
-          }
-          const labelData = labelEl.dataset?.checked;
-          const boxData = box?.dataset?.checked;
-          let checked;
-          if (labelAria === 'true' || labelAria === 'false') {
-            checked = labelAria === 'true';
-          } else if (labelData === 'true' || labelData === 'false') {
-            checked = labelData === 'true';
-          } else if (boxAria === 'true' || boxAria === 'false') {
-            checked = boxAria === 'true';
-          } else if (boxData === 'true' || boxData === 'false') {
-            checked = boxData === 'true';
-          } else if (icon) {
-            checked = iconVisible;
-          } else {
-            const target = box ?? labelEl;
-            const hasCheckedClass = target.classList.contains('checked') || labelEl.classList.contains('checked');
-            const bg = window.getComputedStyle(target).backgroundColor;
-            checked = hasCheckedClass || Boolean(bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent');
-          }
-          return { checked, classSignature, ariaChecked, iconVisible };
-        }).catch(() => ({ checked: false, classSignature: '', ariaChecked: null, iconVisible: false }));
+        const getSnapshot = () => declareLabel.evaluate(inspectDeclareLabelInDom)
+          .catch(() => ({ checked: false, classSignature: '', ariaChecked: null, iconVisible: false }));
 
         const beforeSnapshot = await getSnapshot();
         if (!beforeSnapshot.checked) {
@@ -703,44 +674,6 @@ async function completeStep2IfPresent(page, cutshortLedger, candidateFacts, resu
   }, null, { timeout: 1500 }).catch(() => null);
   const stillSurvey = /\/profile\/matches\/|view=survey/i.test(page.url());
   return { completed: !stillSurvey, missing: [], modalResumeUpload };
-}
-
-export function matchExperienceYearsToBucket(years, optionLabels = []) {
-  const num = Number(years);
-  if (!Number.isFinite(num) || num < 0 || !Array.isArray(optionLabels) || optionLabels.length === 0) {
-    return null;
-  }
-  const parsed = optionLabels.map(raw => {
-    const label = normalize(raw);
-    const low = label.toLowerCase();
-    if (/not much|none|no experience|fresher|0\s*years?/i.test(low)) {
-      return { label, min: 0, max: 0.49 };
-    }
-    if (/6\s*months?\s*[-–to]+\s*1\s*year|<\s*1\s*year|less than 1/i.test(low)) {
-      return { label, min: 0.5, max: 1 };
-    }
-    const plus = /(\d+(?:\.\d+)?)\s*\+\s*years?|more than\s*(\d+(?:\.\d+)?)\s*years?|>\s*(\d+(?:\.\d+)?)/i.exec(low);
-    if (plus) {
-      const m = Number(plus[1] ?? plus[2] ?? plus[3]);
-      return { label, min: m, max: Infinity };
-    }
-    const range = /(\d+(?:\.\d+)?)\s*[-–to]+\s*(\d+(?:\.\d+)?)\s*years?/i.exec(low);
-    if (range) {
-      return { label, min: Number(range[1]), max: Number(range[2]) };
-    }
-    return null;
-  }).filter(Boolean);
-
-  if (parsed.length === 0) return null;
-  // Prefer upper-matching bucket on exact boundary (e.g. 2y -> "2-3 years" before "1-2 years")
-  const exact = parsed.filter(b => num >= b.min && num <= b.max);
-  if (exact.length > 0) {
-    exact.sort((a, b) => b.min - a.min);
-    return exact[0].label;
-  }
-  const highest = parsed.reduce((acc, b) => (b.min > acc.min ? b : acc), parsed[0]);
-  if (num >= highest.min && highest.max === Infinity) return highest.label;
-  return null;
 }
 
 export function computeRemainingNoticeDays(facts = {}, nowMs = Date.now()) {
@@ -870,7 +803,7 @@ export async function completeCutshortPostApplyQuestionnaire(page, ledger, ledge
       if (!chosen) {
         const skillHit = matchSkillYears(question, facts);
         if (skillHit?.years != null) {
-          const bucket = matchExperienceYearsToBucket(skillHit.years, optionLabels);
+          const bucket = matchYearsToBucket(skillHit.years, optionLabels);
           if (bucket) {
             chosen = bucket;
             source = `deterministic_skill_bucket:${skillHit.skill}`;
@@ -959,6 +892,31 @@ export async function completeCutshortPostApplyQuestionnaire(page, ledger, ledge
         if (det) {
           value = det;
           source = 'deterministic';
+        }
+      }
+      if (!value && command.handoverPostApply === true && typeof requestHandover === 'function') {
+        const reply = await requestHandover({
+          kind: 'form_question',
+          site: 'cutshort',
+          posting_id: evidence?.posting_id,
+          jobUrl: evidence?.job_url,
+          questionText: question,
+          controlType: 'text',
+          options: [],
+        });
+        const rawReply = reply && !reply.abort
+          ? (reply.value ?? reply.answer ?? (Array.isArray(reply.values) ? reply.values[0] : null))
+          : null;
+        if (typeof rawReply === 'string' && rawReply.trim()) {
+          value = rawReply.trim();
+          source = 'handover';
+          if (reply.saveAnswer !== false && reply.saveToBank !== false && ledgerPath) {
+            try {
+              upsertSavedFormAnswer(ledgerPath, {
+                question, answer: value, site: 'cutshort', controlType: 'text', source: 'handover',
+              });
+            } catch {}
+          }
         }
       }
       if (value) {
@@ -1100,23 +1058,9 @@ export async function run({
 
   try {
     await rateGovernor?.acquire?.('cutshort');
-    const sessionCached = command.forceProfileCheck !== true &&
-      command.sessionIdentityCache instanceof Map &&
-      isPortalIdentityVerifiedInSession(command.sessionIdentityCache, 'cutshort', ledger, {
-        allowMixed: command.allowMixedProfile === true,
-      });
-    const cachedIdentity = command.forceProfileCheck !== true
-      ? getCachedIdentity(context, 'cutshort')
-      : null;
-    if (sessionCached) {
-      await benchmark.measure('cutshort.identity_verification', async () => ({ session_cached: true }), { category: 'setup' });
-      evidence.identity_cached = true;
-      evidence.identity_session_cached = true;
-    } else if (cachedIdentity) {
-      evidence.identity_cached = true;
-    } else {
-      await runIdentityVerification();
-    }
+    const { sessionCached, cachedIdentity } = await verifyPortalIdentityWithCache({
+      context, command, ledger, site: 'cutshort', benchmark, evidence, runIdentityVerification,
+    });
 
     let needsIdentityFallback = false;
     await benchmark.measure('cutshort.job_preflight', async () => {
@@ -1410,7 +1354,7 @@ export async function run({
       if (outcome === 'survey_redirect' || /\/profile\/matches\/|view=survey/i.test(page.url())) {
         throw Error('Cutshort repeated survey_redirect instead of confirming submission');
       }
-      const validConfirmSignals = new Set(['confirmed_text', 'applied_button', 'card_dismissed', 'post_save_redirect']);
+      const validConfirmSignals = new Set(['confirmed_text', 'applied_button', 'card_dismissed']);
       if (!validConfirmSignals.has(outcome)) {
         throw Error(`Cutshort apply ended with unconfirmed outcome: ${outcome}`);
       }
@@ -1444,7 +1388,7 @@ export async function run({
 
     await benchmark.measure('cutshort.history_reconciliation', async () => {
       if (command.deferHistoryReconciliation === true &&
-          ['confirmed_text', 'applied_button', 'card_dismissed', 'post_save_redirect'].includes(evidence.confirmation?.signal)) {
+          ['confirmed_text', 'applied_button', 'card_dismissed'].includes(evidence.confirmation?.signal)) {
         evidence.history = { deferred_to_batch_end: true, confirmed_url: page.url() };
         return;
       }
@@ -1481,15 +1425,7 @@ export async function run({
     updatePilotAttempt(ledgerPath, attempt.id, { status: 'submitted', evidencePath });
     return { status: 'submitted', attemptId: attempt.id, job, evidencePath };
   } catch (error) {
-    if (attempt) {
-      evidence.failure_capture = await capture(page, 'cutshort-failure').catch(() => null);
-      evidence.status = 'unconfirmed';
-      evidence.error_type = error.name;
-      evidence.observed_url = page.url();
-      evidence.failed_at = new Date().toISOString();
-      const evidencePath = writeAdapterEvidence(ledgerPath, 'cutshort', attempt, evidence);
-      updatePilotAttempt(ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });
-    }
+    await recordAttemptFailure({ ledgerPath, attempt, site: 'cutshort', page, capture, evidence, error });
     throw error;
   } finally {
     unsubscribeRate?.();

@@ -65,7 +65,9 @@ test('buildOpeningsFirstSearchUrl encodes query, location, remoteOnly, and page'
 test('discoverOpeningsFirstJobs extracts public listings, classifies ATS destinations, and deduplicates cross-source', async t => {
   const env = makeTempEnv(t);
   writeFileSync(env.ledgerPath, JSON.stringify({
-    attempts: [{ key: 'greenhouse:acme:101' }],
+    playwright_attempts: [
+      { id: 'att-0', batch_id: 'b1', site: 'greenhouse', key: 'greenhouse:acme:101', status: 'submitted' },
+    ],
     assisted_ats_queue: [],
   }, null, 2));
 
@@ -224,4 +226,42 @@ test('runAutonomousBatch supports sites:[openingsfirst] and .jsonl targetsFile w
   });
   assert.equal(tfBatch.discovery.some(d => d.site === 'targets_file'), true);
   assert.equal(tfBatch.assisted_ats_queue.length, 1);
+});
+
+test('Audit #19: openingsfirst loadExternalTargetsFile skips jobs already in playwright_attempts (source_key) and sites', async t => {
+  const env = makeTempEnv(t);
+  writeFileSync(env.ledgerPath, JSON.stringify({
+    candidate: 'Test Candidate',
+    email: 'test.candidate@example.test',
+    playwright_attempts: [
+      {
+        id: 'att-1',
+        batch_id: 'b1',
+        site: 'greenhouse',
+        key: 'greenhouse:acme:1001',
+        source_key: 'openingsfirst:of-att-1',
+        status: 'submitted',
+      },
+    ],
+    sites: {
+      lever: {
+        job_url: 'https://jobs.lever.co/beta/20202020-2020-2020-2020-202020202020',
+        submissions: 1,
+        status: 'submitted',
+      },
+    },
+    assisted_ats_queue: [],
+  }, null, 2));
+
+  const jsonlPath = join(env.dir, 'dedup.jsonl');
+  writeFileSync(jsonlPath, [
+    JSON.stringify({ id: 'of-att-1', title: 'Role A', company: 'Acme', url: 'https://boards.greenhouse.io/acme/jobs/9999' }),
+    JSON.stringify({ id: 'of-site-2', title: 'Role B', company: 'Beta', url: 'https://jobs.lever.co/beta/20202020-2020-2020-2020-202020202020' }),
+    JSON.stringify({ id: 'of-fresh-3', title: 'Role C', company: 'Gamma', url: 'https://boards.greenhouse.io/gamma/jobs/3003' }),
+  ].join('\n') + '\n');
+
+  const res = loadExternalTargetsFile(jsonlPath, { ledgerPath: env.ledgerPath });
+  assert.equal(res.skippedSeen, 2);
+  assert.equal(res.tier1Jobs.length, 1);
+  assert.equal(res.tier1Jobs[0].key, 'greenhouse:gamma:3003');
 });

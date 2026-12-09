@@ -10,6 +10,7 @@ import {isAiDirectedField} from '../vendor/career_ops/web/src/lib/apply/ai-direc
 import {toAnswers} from '../vendor/career_ops/web/src/lib/apply/planner-answers.mjs';
 import {eligible,payload,retryDelay} from '../scripts/career_ops_free_probe.mjs';
 import {normalizeFormStructure,fillStructuredControl} from './field_structure.mjs';
+import {fillChoice,fillTextOrNumber} from './dom_primitives.mjs';
 import {
  computeFactKeysHash,
  lookupCachedFactMapping,
@@ -287,14 +288,10 @@ export async function fillVerified(page,form,proposals){
   const locator=page.locator(`[data-co-field="${f.id}"]`);
   if(['explicit_radio_group','linked_autocomplete'].includes(f.structure?.kind)){
    await fillStructuredControl(page,f,answer.value);
-  }else if(f.type==='radio'){
-   const choices=locator;let target=null;
-   for(const option of await choices.all())if(norm(await option.getAttribute('data-co-option'))===norm(answer.value)){if(target)throw Error('Ambiguous radio option');target=option;}
-   if(!target)throw Error('Missing radio option');await target.check();if(!await target.isChecked())throw Error('Radio readback mismatch');
-  }else if(f.type==='select'){
-   await locator.selectOption({label:answer.value});const selected=await locator.locator('option:checked').innerText();if(norm(selected)!==norm(answer.value))throw Error('Select readback mismatch');
+  }else if(f.type==='radio'||f.type==='select'){
+   await fillChoice(page,locator,answer.value,{type:f.type,label:f.label,options:f.options,optionAttr:'data-co-option'});
   }else{
-   await locator.fill(answer.value);if(await locator.inputValue()!==answer.value)throw Error('Value readback mismatch');
+   await fillTextOrNumber(page,locator,answer.value,{inputType:f.inputType,label:f.label});
   }
   filled.push({label:f.label,fact:p.fact,source:p.source});
  }

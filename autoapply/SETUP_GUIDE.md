@@ -154,6 +154,8 @@ node scripts/career_ops_free_probe.mjs
 ```
 
 > If `OPENROUTER_API_KEY` is not set, AutoApply safely skips LLM calls and hands unfamiliar prompts directly back to you or Antigravity / Codex via `handover_required`.
+>
+> **Progressive Crystallization Shadow Mode:** Set `AUTOAPPLY_CRYSTALLIZATION_SHADOW=1` to canary-test candidate Type 1 `crystallized_rules` silently alongside Type 2 OpenRouter resolution before autonomous Type 1 promotion. On any readback mismatch, validation error, or draft-tab user edit, rules automatically demote back to Type 2.
 
 ---
 

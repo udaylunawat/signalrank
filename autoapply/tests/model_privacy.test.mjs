@@ -4,6 +4,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {mapUnfamiliar} from '../autoapply/generic_autofill.mjs';
+import {isFieldEligibleForCrystallization, resolveFieldsWithProgressiveCrystallization} from '../autoapply/crystallizer.mjs';
 
 const model={id:'fixture/privacy:free',architecture:{output_modalities:['text']},supported_parameters:['response_format'],pricing:{prompt:'0',completion:'0'}};
 const field=(id,label,type='text')=>({id,label,type,required:true});
@@ -139,4 +140,69 @@ test('requirements purpose also scrubs PII from labels and options before sendin
  );
  assert.equal(result.status,'passed');
  assert.equal(result.mapping.btn1,'verification_request');
+});
+
+
+test('Fix #8 privacy: EEO/password/OTP/gov-ID stay blocked while non-PII CTC/work-auth reach Type 2', async () => {
+  const fields = [
+    { id: 'f_ctc', label: 'Expected CTC in LPA', type: 'select', options: ['15-20 LPA', '20-25 LPA'] },
+    { id: 'f_auth', label: 'Are you legally authorized to work in India?', type: 'select', options: ['Yes', 'No'] },
+    { id: 'f_eeo', label: 'Race / Ethnicity (EEO)', type: 'select', options: ['Prefer not to say'] },
+    { id: 'f_pwd', label: 'Account Password', type: 'password' },
+    { id: 'f_otp', label: 'Enter 6-digit OTP', type: 'text' },
+    { id: 'f_pan', label: 'PAN Card Number', type: 'text' },
+  ];
+
+  assert.equal(isFieldEligibleForCrystallization(fields[0]), true);
+  assert.equal(isFieldEligibleForCrystallization(fields[1]), true);
+  for (const blocked of fields.slice(2)) {
+    assert.equal(isFieldEligibleForCrystallization(blocked), false);
+  }
+
+  let sentLabels = [];
+  const res = await resolveFieldsWithProgressiveCrystallization({
+    fields,
+    atsFacts: {
+      name: 'Nikita Synthetic',
+      email: 'nikita@example.test',
+      expected_ctc_lpa: 18,
+      work_authorization: 'Yes',
+    },
+    apiKey: 'SYNTHETIC_ONLY',
+    fetcher: async (_url, req) => {
+      const body = JSON.parse(req.body);
+      const userPayload = JSON.parse(body.messages[1].content);
+      sentLabels = userPayload.fields.map(f => f.label);
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                resolutions: [
+                  { field_id: 'f_ctc', mode: 'option_select', selected_option: '15-20 LPA', grounded_fact_keys: ['expected_ctc_lpa'], confidence: 0.95 },
+                  { field_id: 'f_auth', mode: 'option_select', selected_option: 'Yes', grounded_fact_keys: ['work_authorization'], confidence: 0.95 },
+                ],
+              }),
+            },
+          }],
+        }),
+      };
+    },
+  });
+
+  assert.deepEqual(sentLabels, ['Expected CTC in LPA', 'Are you legally authorized to work in India?']);
+  assert.equal(res.resolved.get('f_ctc').value, '15-20 LPA');
+  assert.equal(res.resolved.get('f_auth').value, 'Yes');
+  assert.equal(res.stats.skipped_ineligible, 4);
+});
+
+
+test('Fix #8 compound guard: blocks compound sensitive/legal/demographic fields even when mixed with salary/work-auth', () => {
+  assert.equal(isFieldEligibleForCrystallization({ id: 'c1', label: 'Expected salary and security clearance level', type: 'text' }), false);
+  assert.equal(isFieldEligibleForCrystallization({ id: 'c2', label: 'Medical condition affecting compensation', type: 'text' }), false);
+  assert.equal(isFieldEligibleForCrystallization({ id: 'c3', label: 'Nationality and work authorization', type: 'select', options: ['Yes', 'No'] }), false);
+  assert.equal(isFieldEligibleForCrystallization({ id: 'c4', label: 'Driver\'s license and sponsorship requirement', type: 'text' }), false);
+  assert.equal(isFieldEligibleForCrystallization({ id: 'c5', label: 'Expected CTC in LPA', type: 'select', options: ['15-20 LPA'] }), true);
+  assert.equal(isFieldEligibleForCrystallization({ id: 'c6', label: 'Do you require visa sponsorship?', type: 'select', options: ['Yes', 'No'] }), true);
 });

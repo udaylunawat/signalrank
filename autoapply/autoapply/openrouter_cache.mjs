@@ -1,11 +1,10 @@
 import { createHash } from 'node:crypto';
 import {
   hasQuestionPolarityConflict,
-  jaccardSimilarity,
   normalizeControlType,
   normalizeQuestionKey,
-  tokenizeForFuzzyMatch,
 } from './form_answers.mjs';
+import { matchQuestionCandidate } from './question_matcher.mjs';
 
 export const DEFAULT_OPENROUTER_CACHE_LIMIT = 500;
 export const DEFAULT_NEGATIVE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -204,7 +203,15 @@ export function lookupCachedFactMapping(cacheEntries, {
 
   const isNegativeEntry = entry => entry.fact_id === null && !(typeof entry.selected_option === 'string' && entry.selected_option.length > 0);
 
-  const makeHit = (entry, matchType, score) => ({
+  const match = matchQuestionCandidate(eligible, questionText, {
+    fuzzyThreshold,
+    isNegative: isNegativeEntry,
+    getCandidateTexts: entryCandidateQuestions,
+  });
+  if (!match) return null;
+
+  const { entry, matchType, score } = match;
+  return {
     hit: true,
     id: entry.id,
     factId: entry.fact_id ?? null,
@@ -215,55 +222,7 @@ export function lookupCachedFactMapping(cacheEntries, {
     negative: isNegativeEntry(entry),
     score,
     entry,
-  });
-
-  // Pass 1: Exact raw or normalized match (including aliases)
-  for (const entry of eligible) {
-    for (const candidate of entryCandidateQuestions(entry)) {
-      if ((rawTarget && candidate.raw === rawTarget) || (normalizedTarget && candidate.norm === normalizedTarget)) {
-        return makeHit(entry, 'exact', 1);
-      }
-    }
-  }
-
-  // Pass 2: Containment (positive entries only, norm.length >= 10, substring containment, no polarity conflict)
-  if (normalizedTarget.length >= 10) {
-    for (const entry of eligible) {
-      if (isNegativeEntry(entry)) continue;
-      for (const candidate of entryCandidateQuestions(entry)) {
-        if (!candidate.norm || candidate.norm.length < 10) continue;
-        if (normalizedTarget.includes(candidate.norm) || candidate.norm.includes(normalizedTarget)) {
-          if (!hasPolarityConflict(questionText, candidate.polarityText)) {
-            return makeHit(entry, 'containment', 1);
-          }
-        }
-      }
-    }
-  }
-
-  // Pass 3: Fuzzy Jaccard (positive entries only, shared >= 2, score >= fuzzyThreshold, no polarity conflict)
-  const targetTokens = tokenizeForFuzzyMatch(questionText);
-  if (targetTokens.size >= 2) {
-    let bestHit = null;
-    let bestScore = 0;
-    for (const entry of eligible) {
-      if (isNegativeEntry(entry)) continue;
-      for (const candidate of entryCandidateQuestions(entry)) {
-        const candidateTokens = tokenizeForFuzzyMatch(candidate.polarityText);
-        if (candidateTokens.size < 2) continue;
-        const { score, shared } = jaccardSimilarity(targetTokens, candidateTokens);
-        if (shared >= 2 && score >= fuzzyThreshold && score > bestScore) {
-          if (!hasPolarityConflict(questionText, candidate.polarityText)) {
-            bestScore = score;
-            bestHit = makeHit(entry, 'fuzzy', score);
-          }
-        }
-      }
-    }
-    if (bestHit) return bestHit;
-  }
-
-  return null;
+  };
 }
 
 let modelCatalogCache = new WeakMap();

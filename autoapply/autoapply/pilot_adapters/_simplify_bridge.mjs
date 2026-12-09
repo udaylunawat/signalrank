@@ -19,138 +19,13 @@ export async function detectSimplifyCopilot(page) {
   if (!page || typeof page.evaluate !== 'function') {
     return { detected: false, hasTrigger: false, location: null, triggerText: null };
   }
-  return page.evaluate(() => {
-    const CONTAINER_SELECTOR = '[id*="simplify" i], [class*="simplify" i], [data-simplify]';
-    const CONTROL_SELECTOR = 'button, a, [role="button"], input[type="button"]';
-    const FORBIDDEN_LABEL_RE = /\b(generate\s+with\s+ai|submit|next|continue|apply|register|sign\s*in|create\s*account|report|settings|collapse|resume\s*score|profile)\b/i;
-    const AUTOFILL_THIS_PAGE_RE = /\bautofill\s+this\s+page\b/i;
-    const AUTOFILL_LABEL_RE = /\bautofill\b/i;
-
-    const isVisible = (el) => {
-      if (!el || el.nodeType !== 1) return false;
-      const style = getComputedStyle(el);
-      if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') {
-        return false;
-      }
-      return el.getClientRects().length > 0;
-    };
-
-    const isDisabled = (el) =>
-      Boolean(el.disabled) ||
-      el.getAttribute('aria-disabled') === 'true' ||
-      el.hasAttribute('disabled');
-
-    const getControlLabels = (el) =>
-      [el.getAttribute('aria-label'), el.getAttribute('title'), el.value, el.textContent]
-        .map((s) => String(s ?? '').replace(/\s+/g, ' ').trim())
-        .filter(Boolean);
-
-    const getControlLabel = (el) => getControlLabels(el)[0] || '';
-
-    const isNavTab = (el) => {
-      if (!el) return false;
-      if (el.getAttribute('role') === 'tab') return true;
-      const parent = el.parentElement;
-      if (!parent) return false;
-      const parentRole = parent.getAttribute('role') || '';
-      if (parentRole === 'tablist') return true;
-      const siblings = Array.from(parent.children || []);
-      const hasTabSiblings = siblings.some((sib) => {
-        if (sib === el) return false;
-        const sibLabel = getControlLabel(sib);
-        return /\b(resume\s*score|profile)\b/i.test(sibLabel);
-      });
-      return hasTabSiblings;
-    };
-
-    const scoreAutofillTrigger = (el) => {
-      if (!el || el.nodeType !== 1 || isDisabled(el)) return 0;
-      const tag = el.tagName;
-      const role = el.getAttribute('role') || '';
-      const isControl =
-        tag === 'BUTTON' ||
-        tag === 'A' ||
-        role === 'button' ||
-        (tag === 'INPUT' && el.type === 'button');
-      if (!isControl) return 0;
-      const labels = getControlLabels(el);
-      if (labels.length === 0 || labels.some((l) => FORBIDDEN_LABEL_RE.test(l))) return 0;
-      const id = (el.id || '').toLowerCase();
-      const testId = (el.getAttribute('data-testid') || '').toLowerCase();
-      if (id === 'fill-button' || (testId.includes('autofill') && !isNavTab(el)) || labels.some((l) => AUTOFILL_THIS_PAGE_RE.test(l))) {
-        return 3;
-      }
-      if (!labels.some((l) => AUTOFILL_LABEL_RE.test(l))) return 0;
-      if (!isNavTab(el)) return 2;
-      return 1;
-    };
-
-    let detected = false;
-    let hasTrigger = false;
-    let location = null;
-    let triggerText = null;
-    let bestScore = 0;
-
-    const recordCandidate = (el, inShadow) => {
-      if (!isVisible(el)) return;
-      const score = scoreAutofillTrigger(el);
-      if (score <= 0) return;
-      detected = true;
-      hasTrigger = true;
-      if (score > bestScore) {
-        bestScore = score;
-        location = inShadow ? 'shadow_dom' : (location || 'main_dom');
-        triggerText = getControlLabel(el);
-      }
-    };
-
-    const scanContainerControls = (container, inShadow) => {
-      if (container.matches && container.matches(CONTROL_SELECTOR)) {
-        recordCandidate(container, inShadow);
-      }
-      if (!container.querySelectorAll) return;
-      const controls = container.querySelectorAll(CONTROL_SELECTOR);
-      for (const ctrl of controls) {
-        recordCandidate(ctrl, inShadow);
-      }
-    };
-
-    const scanRoot = (root, inShadow, insideSimplifyContext) => {
-      if (!root || !root.querySelectorAll) return;
-
-      if (insideSimplifyContext) {
-        scanContainerControls(root, inShadow);
-      } else {
-        const containers = root.querySelectorAll(CONTAINER_SELECTOR);
-        for (const container of containers) {
-          if (isVisible(container)) {
-            detected = true;
-            if (!location) location = inShadow ? 'shadow_dom' : 'main_dom';
-          }
-          scanContainerControls(container, inShadow);
-        }
-      }
-
-      // Descend only into elements that actually have an open shadowRoot
-      const all = root.querySelectorAll('*');
-      for (const el of all) {
-        if (el.shadowRoot) {
-          const isHostSimplify =
-            insideSimplifyContext ||
-            (el.matches && el.matches(CONTAINER_SELECTOR)) ||
-            /simplify/i.test(el.tagName || '');
-          if (isHostSimplify && isVisible(el)) {
-            detected = true;
-            if (!location) location = 'shadow_dom';
-          }
-          scanRoot(el.shadowRoot, true, isHostSimplify);
-        }
-      }
-    };
-
-    scanRoot(document, false, false);
-    return { detected, hasTrigger, location, triggerText };
-  }).catch(() => ({ detected: false, hasTrigger: false, location: null, triggerText: null }));
+  const res = await runCooperativeSimplifyAutofill(page, { mode: 'detect_only' });
+  return {
+    detected: Boolean(res?.detected),
+    hasTrigger: Boolean(res?.hasTrigger),
+    location: res?.location ?? null,
+    triggerText: res?.triggerText ?? null,
+  };
 }
 
 /**
@@ -264,8 +139,9 @@ export async function runCooperativeSimplifyAutofill(
           let detected = false;
           let triggerEl = null;
           let triggerScore = 0;
+          let location = null;
 
-          const recordCandidate = (el) => {
+          const recordCandidate = (el, inShadow) => {
             if (!isVisible(el)) return;
             const score = scoreAutofillTrigger(el);
             if (score <= 0) return;
@@ -273,29 +149,33 @@ export async function runCooperativeSimplifyAutofill(
             if (score > triggerScore) {
               triggerScore = score;
               triggerEl = el;
+              location = inShadow ? 'shadow_dom' : (location || 'main_dom');
             }
           };
 
-          const checkContainer = (container) => {
+          const checkContainer = (container, inShadow) => {
             if (container.matches && container.matches(CONTROL_SELECTOR)) {
-              recordCandidate(container);
+              recordCandidate(container, inShadow);
             }
             if (!container.querySelectorAll) return;
             const controls = container.querySelectorAll(CONTROL_SELECTOR);
             for (const ctrl of controls) {
-              recordCandidate(ctrl);
+              recordCandidate(ctrl, inShadow);
             }
           };
 
-          const scanRoot = (root, insideSimplifyContext) => {
+          const scanRoot = (root, inShadow, insideSimplifyContext) => {
             if (!root || !root.querySelectorAll) return;
             if (insideSimplifyContext) {
-              checkContainer(root);
+              checkContainer(root, inShadow);
             } else {
               const containers = root.querySelectorAll(CONTAINER_SELECTOR);
               for (const container of containers) {
-                if (isVisible(container)) detected = true;
-                checkContainer(container);
+                if (isVisible(container)) {
+                  detected = true;
+                  if (!location) location = inShadow ? 'shadow_dom' : 'main_dom';
+                }
+                checkContainer(container, inShadow);
               }
             }
             const all = root.querySelectorAll('*');
@@ -305,14 +185,24 @@ export async function runCooperativeSimplifyAutofill(
                   insideSimplifyContext ||
                   (el.matches && el.matches(CONTAINER_SELECTOR)) ||
                   /simplify/i.test(el.tagName || '');
-                if (isHostSimplify && isVisible(el)) detected = true;
-                scanRoot(el.shadowRoot, isHostSimplify);
+                if (isHostSimplify && isVisible(el)) {
+                  detected = true;
+                  if (!location) location = 'shadow_dom';
+                }
+                scanRoot(el.shadowRoot, true, isHostSimplify);
               }
             }
           };
 
-          scanRoot(document, false);
-          return { detected, triggerEl, triggerScore };
+          scanRoot(document, false, false);
+          return {
+            detected,
+            triggerEl,
+            triggerScore,
+            hasTrigger: Boolean(triggerEl),
+            location,
+            triggerText: triggerEl ? getControlLabel(triggerEl) : null,
+          };
         };
 
         const snapshotFormValues = () => {
@@ -415,7 +305,16 @@ export async function runCooperativeSimplifyAutofill(
         };
 
         const warnings = [];
-        let { detected, triggerEl, triggerScore } = findTrigger();
+        const initialTrigger = findTrigger();
+        if (runMode === 'detect_only') {
+          return {
+            detected: initialTrigger.detected,
+            hasTrigger: initialTrigger.hasTrigger,
+            location: initialTrigger.location,
+            triggerText: initialTrigger.triggerText,
+          };
+        }
+        let { detected, triggerEl, triggerScore } = initialTrigger;
 
         if (detected && !triggerEl) {
           const expandBtn = findExpandButton();

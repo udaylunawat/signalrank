@@ -25,7 +25,12 @@ import {
   matchJoiningDaysToBucket,
   run as runCutshort,
 } from '../autoapply/pilot_adapters/cutshort.mjs';
-import { assertPageJobSuitability } from '../autoapply/pilot_adapters/_shared.mjs';
+import {
+  assertPageJobSuitability,
+  autoReconcileUnconfirmedAttempt,
+  createSessionIdentityCache,
+  markPortalIdentityVerifiedInSession,
+} from '../autoapply/pilot_adapters/_shared.mjs';
 import { run as runHirist } from '../autoapply/pilot_adapters/hirist.mjs';
 import {
   resolveDeterministicFact,
@@ -33,6 +38,7 @@ import {
   run as runNaukri,
 } from '../autoapply/pilot_adapters/naukri.mjs';
 import { run as runInstahyre } from '../autoapply/pilot_adapters/instahyre.mjs';
+import { recordSharedProfileResumeUpload } from '../autoapply/pilot_guard.mjs';
 
 function makeFixtureEnv(t, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'pilot-adapters-'));
@@ -2668,4 +2674,265 @@ test('Workstream 3: sessionIdentityCache verifies Hirist identity on Job #1, ski
   assert.equal(res2.status, 'ready');
   assert.equal(profileHits, 1);
   assert.equal(res2.evidence.identity_session_cached, true);
+});
+
+test('Audit #19: recommendation-card Applied button does not trigger submitted_observed in autoReconcileUnconfirmedAttempt', async t => {
+  const env = makeFixtureEnv(t);
+  const ledger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  const targetUrl = 'https://www.naukri.com/job-listings-target-role-990011223344';
+  ledger.playwright_attempts = [{
+    id: 'att-rec-1',
+    batch_id: env.batchId,
+    site: 'naukri',
+    key: 'naukri:990011223344',
+    url: targetUrl,
+    status: 'unconfirmed',
+  }];
+  writeFileSync(env.ledgerPath, JSON.stringify(ledger, null, 2));
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await ctx.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.hostname.includes('naukri.com')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: `
+          <h1>Target Role</h1>
+          <button id="apply-button">Apply</button>
+          <section class="similar-jobs">
+            <div class="job-card"><button>Applied</button></div>
+          </section>`,
+      });
+    }
+    return route.abort();
+  });
+
+  const res = await autoReconcileUnconfirmedAttempt({
+    context: ctx,
+    ledgerPath: env.ledgerPath,
+    attemptId: 'att-rec-1',
+    site: 'naukri',
+    jobUrl: targetUrl,
+  });
+  assert.equal(res.status_observed, 'not_applied_observed');
+});
+
+test('Audit #19: cutshort non-confirmation redirect (/404) does not mark submitted', async t => {
+  const env = makeFixtureEnv(t);
+  recordSharedProfileResumeUpload(env.ledgerPath, 'cutshort', { resumeSha256: env.resumeSha256 });
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await ctx.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.hostname.includes('cutshort.io')) {
+      if (url.pathname.startsWith('/profile/candidate-settings/profile')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: '<p>Asha Test</p><p>asha.test@example.invalid</p><div data-intercom-target="tc-resume-button">resume.pdf</div><input type="file" accept=".pdf" />',
+        });
+      }
+      if (url.pathname === '/404') {
+        return route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: '<h1>Page Not Found</h1>',
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: `
+          <h1>QA Engineer</h1>
+          <button id="applyNow">Apply Now</button>
+          <div id="modal__content" role="dialog" style="display:none">
+            <p>You are applying for QA Engineer</p>
+            <button id="sendBtn">Send</button>
+          </div>
+          <script>
+            document.getElementById('applyNow').addEventListener('click', () => {
+              document.getElementById('modal__content').style.display = 'block';
+            });
+            document.getElementById('sendBtn').addEventListener('click', () => {
+              history.pushState({}, '', '/404');
+              document.body.innerHTML = '<h1>Page Not Found</h1>';
+            });
+          </script>`,
+      });
+    }
+    return route.abort();
+  });
+
+  await assert.rejects(() => runCutshort({
+    context: ctx,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'cutshort',
+      execute: true,
+      completeModal: true,
+      batchId: env.batchId,
+      skipDashboardResumeUpload: true,
+      jobUrl: 'https://cutshort.io/job/QA-Engineer-404test1',
+      expectedTitle: 'QA Engineer',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+  }), /unconfirmed outcome: post_save_redirect/i);
+  const saved = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  assert.equal(saved.playwright_attempts[0].status, 'unconfirmed');
+});
+
+test('Audit #19: cutshort post-apply text input invokes handover and saves answer', async t => {
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+  await page.route('**/*', route => {
+    if (route.request().url().includes('/profile/conversations/candidate/456')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: `
+          <div id="message_response_type_screening"></div>
+          <form>
+            <ol role="list">
+              <li role="listitem">
+                <legend>Why do you want to join this team?</legend>
+                <textarea name="reason"></textarea>
+              </li>
+            </ol>
+            <button type="button" onclick="this.style.display='none'">Submit</button>
+          </form>`,
+      });
+    }
+    return route.abort();
+  });
+  await page.goto('https://cutshort.io/profile/conversations/candidate/456');
+  const env = makeFixtureEnv(t);
+  const ledger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  let handoverReq = null;
+  const report = await completeCutshortPostApplyQuestionnaire(page, ledger, env.ledgerPath, {
+    posting_id: '456',
+    job_url: 'https://cutshort.io/job/Role-456',
+  }, {
+    command: { handoverPostApply: true },
+    requestHandover: async req => {
+      handoverReq = req;
+      return { value: 'Strong distributed systems experience' };
+    },
+  });
+  assert.equal(handoverReq?.controlType, 'text');
+  assert.equal(report.submitted, true);
+  assert.equal(report.answers[0]?.source, 'handover');
+  const ledgerAfter = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  assert.equal(ledgerAfter.saved_form_answers?.length, 1);
+});
+
+test('Audit #19: instahyre SPA with warm sessionIdentityCache triggers handover on expired login/OTP gate', async t => {
+  const env = makeFixtureEnv(t);
+  const ledger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  const sessionIdentityCache = createSessionIdentityCache();
+  markPortalIdentityVerifiedInSession(sessionIdentityCache, 'instahyre', ledger);
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await ctx.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.hostname.includes('instahyre.com')) {
+      if (url.pathname.includes('/candidate/opportunities')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: '<h1>Login</h1><p>Verify your mobile</p><input type="password" />',
+        });
+      }
+      return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<p>OK</p>' });
+    }
+    return route.abort();
+  });
+
+  let handoverStage = null;
+  await assert.rejects(() => runInstahyre({
+    context: ctx,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    requestHandover: async req => {
+      handoverStage = req.stage;
+      return { abort: true };
+    },
+    command: {
+      site: 'instahyre',
+      execute: false,
+      useSpaOpportunities: true,
+      batchId: env.batchId,
+      jobUrl: 'https://www.instahyre.com/job-446499-sdet/',
+      expectedTitle: 'SDET',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+      sessionIdentityCache,
+    },
+  }), /abort|login|otp/i);
+  assert.equal(handoverStage, 'job_preflight');
+});
+
+test('Audit #19: instahyre SPA card disappearing without 2xx response does not mark submitted', async t => {
+  const env = makeFixtureEnv(t);
+  recordSharedProfileResumeUpload(env.ledgerPath, 'instahyre', { resumeSha256: env.resumeSha256 });
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await ctx.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.hostname.includes('instahyre.com')) {
+      if (url.pathname.includes('/candidate/profile')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: '<p>Asha Test</p><p>asha.test@example.invalid</p>',
+        });
+      }
+      if (url.pathname.includes('/candidate/opportunities')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: `
+            <div class="employer-block">
+              <ul id="job-skills-446500"><li>Playwright</li></ul>
+              <button class="btn-interested" onclick="document.getElementById('candidate-opportunity-modal').style.display='block'">View</button>
+            </div>
+            <div id="candidate-opportunity-modal" class="modal show" style="display:none">
+              <h2>SDET</h2>
+              <button id="modalApply" onclick="document.querySelector('.employer-block').remove(); fetch('/api/v1/candidate_opportunity/446500/apply', { method: 'POST' });">Apply</button>
+            </div>`,
+        });
+      }
+      if (url.pathname === '/api/v1/candidate_opportunity/446500/apply') {
+        return route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"server"}' });
+      }
+    }
+    return route.abort();
+  });
+
+  await assert.rejects(() => runInstahyre({
+    context: ctx,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'instahyre',
+      execute: true,
+      useSpaOpportunities: true,
+      spaApiConfirmTimeoutMs: 300,
+      batchId: env.batchId,
+      jobUrl: 'https://www.instahyre.com/job-446500-sdet/',
+      expectedTitle: 'SDET',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+  }), /without 2xx apply response/i);
+  const saved = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  assert.equal(saved.playwright_attempts[0].status, 'unconfirmed');
 });

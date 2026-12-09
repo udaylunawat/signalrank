@@ -275,7 +275,34 @@ function extractJobsArrayFromApiPayload(payload) {
   return [];
 }
 
-function seenKeysFromLedger(ledger) {
+export function normalizeApplyUrl(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    u.hash = '';
+    return u.toString().replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return s.replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+export function closedAssistedFromLedger(ledger) {
+  const closedKeys = new Set();
+  const closedUrls = new Set();
+  if (Array.isArray(ledger?.assisted_ats_queue)) {
+    for (const entry of ledger.assisted_ats_queue) {
+      if (entry?.status === 'applied_manual' || entry?.status === 'dismissed') {
+        if (entry.key) closedKeys.add(String(entry.key));
+        const normUrl = normalizeApplyUrl(entry.apply_url);
+        if (normUrl) closedUrls.add(normUrl);
+      }
+    }
+  }
+  return { closedKeys, closedUrls };
+}
+
+export function seenKeysFromLedger(ledger) {
   const seen = new Set();
   if (!ledger) return seen;
   for (const attempt of ledger.playwright_attempts ?? []) {
@@ -534,28 +561,7 @@ export async function discoverHiringCafeJobs({
       ? jobFilters.max_per_company_per_batch
       : null;
 
-    const closedAssistedKeys = new Set();
-    const closedAssistedUrls = new Set();
-    const normalizeApplyUrl = rawUrl => {
-      const s = String(rawUrl ?? '').trim();
-      if (!s) return '';
-      try {
-        const u = new URL(s);
-        u.hash = '';
-        return u.toString().replace(/\/+$/, '').toLowerCase();
-      } catch {
-        return s.replace(/\/+$/, '').toLowerCase();
-      }
-    };
-    if (Array.isArray(ledger?.assisted_ats_queue)) {
-      for (const entry of ledger.assisted_ats_queue) {
-        if (entry?.status === 'applied_manual' || entry?.status === 'dismissed') {
-          if (entry.key) closedAssistedKeys.add(String(entry.key));
-          const normUrl = normalizeApplyUrl(entry.apply_url);
-          if (normUrl) closedAssistedUrls.add(normUrl);
-        }
-      }
-    }
+    const { closedKeys: closedAssistedKeys, closedUrls: closedAssistedUrls } = closedAssistedFromLedger(ledger);
 
     for (const raw of rawItems) {
       const normalized = normalizeHiringCafeItem(raw);

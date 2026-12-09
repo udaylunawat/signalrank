@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -339,6 +339,27 @@ test('windows_dpapi throws when powershell returns empty output', () => {
       () => vault.set('acme.wd5.myworkdayjobs.com', 'ada@example.com', 'ValidPass!2027'),
       /Windows DPAPI/
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('Fix #11: encrypted_file and vault-index.json use file locks and preserve 0600 permissions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vault-lock-'));
+  try {
+    const vault = createCredentialVault({
+      pilotDir: dir,
+      backend: 'encrypted_file',
+      env: { AUTOAPPLY_VAULT_PASSPHRASE: 'synthetic-passphrase-1' },
+    });
+    vault.set('acme.wd5.myworkdayjobs.com', 'ada@example.test', 'ValidPass!2027');
+    vault.set('beta.wd5.myworkdayjobs.com', 'ada@example.test', 'ValidPass!2028');
+    assert.equal(vault.listMetadata().length, 2);
+    assert.equal(statSync(join(dir, 'vault.enc.json')).mode & 0o777, 0o600);
+    assert.equal(statSync(join(dir, 'vault-index.json')).mode & 0o777, 0o600);
+    assert.equal(existsSync(join(dir, 'vault.enc.json.lock')), false);
+    assert.equal(existsSync(join(dir, 'vault-index.json.lock')), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

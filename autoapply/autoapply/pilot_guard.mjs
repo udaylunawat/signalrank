@@ -11,6 +11,7 @@ import {
   computeFactKeysHash,
   computeOptionsSignature,
 } from './openrouter_cache.mjs';
+import { parseCalendarDateParts } from './question_matcher.mjs';
 
 const hosts = {
   cutshort: ['cutshort.io', 'www.cutshort.io'],
@@ -48,8 +49,89 @@ const reconciliationStatuses = new Set(['not_applied_observed', 'submitted_obser
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
 export const MAX_BATCH_SITE_LIMIT = 25;
-const LOCK_RETRY_DELAYS_MS = [15, 18, 20, 20, 22, 25];
 const LOCK_WAIT_SAB = new Int32Array(new SharedArrayBuffer(4));
+const DEFAULT_LOCK_TIMEOUT_MS = 1500;
+const DEFAULT_LOCK_STALE_MS = 15000;
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'ESRCH' ? false : true;
+  }
+}
+
+function isLockStale(lockPath, staleMs) {
+  try {
+    const st = statSync(lockPath);
+    if (Date.now() - st.mtimeMs > staleMs) return true;
+    const raw = readFileSync(lockPath, 'utf8');
+    if (!raw.trim()) return false;
+    const parsed = JSON.parse(raw);
+    if (parsed && Number.isInteger(parsed.pid)) {
+      return isProcessAlive(parsed.pid) === false;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export function acquireFileLock(lockPath, {
+  timeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+  staleMs = DEFAULT_LOCK_STALE_MS,
+} = {}) {
+  const resolvedLockPath = resolve(lockPath);
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+  let delayMs = 15;
+  while (true) {
+    try {
+      const fd = openSync(resolvedLockPath, 'wx', 0o600);
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, created_at: Date.now() }));
+      } catch {
+        // best-effort metadata
+      }
+      return { fd, lockPath: resolvedLockPath };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      if (isLockStale(resolvedLockPath, staleMs)) {
+        try {
+          unlinkSync(resolvedLockPath);
+          continue;
+        } catch (unlinkErr) {
+          if (unlinkErr?.code === 'ENOENT') continue;
+        }
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw Error('Pilot ledger is locked; reconcile before continuing');
+      }
+      Atomics.wait(LOCK_WAIT_SAB, 0, 0, Math.min(delayMs, remaining));
+      delayMs = Math.min(50, delayMs + 5);
+    }
+  }
+}
+
+export function releaseFileLock(handle) {
+  if (!handle || typeof handle !== 'object') return;
+  if (handle.fd !== undefined && handle.fd !== null) {
+    try {
+      closeSync(handle.fd);
+    } catch {
+      // ignore already-closed fd
+    }
+  }
+  if (typeof handle.lockPath === 'string' && handle.lockPath) {
+    try {
+      unlinkSync(handle.lockPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  }
+}
 
 export function canonicalJob(site, rawUrl) {
   const url = new URL(rawUrl);
@@ -85,20 +167,7 @@ export function canonicalJob(site, rawUrl) {
 
 function mutate(ledgerPath, operation) {
   const path = resolve(ledgerPath);
-  const lockPath = `${path}.lock`;
-  let lock;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      lock = openSync(lockPath, 'wx', 0o600);
-      break;
-    } catch (err) {
-      if (err?.code === 'EEXIST' && attempt < LOCK_RETRY_DELAYS_MS.length) {
-        Atomics.wait(LOCK_WAIT_SAB, 0, 0, LOCK_RETRY_DELAYS_MS[attempt]);
-        continue;
-      }
-      throw Error('Pilot ledger is locked; reconcile before continuing');
-    }
-  }
+  const lockHandle = acquireFileLock(`${path}.lock`);
   try {
     const ledger = JSON.parse(readFileSync(path, 'utf8'));
     if (!ledger || typeof ledger !== 'object' || Array.isArray(ledger)) {
@@ -120,8 +189,7 @@ function mutate(ledgerPath, operation) {
     }
     return result;
   } finally {
-    closeSync(lock);
-    unlinkSync(lockPath);
+    releaseFileLock(lockHandle);
   }
 }
 
@@ -434,55 +502,8 @@ export function recordReconciliation(ledgerPath, {
   });
 }
 
-const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/;
-const DMY_DATE_RE = /^(\d{2})[-/](\d{2})[-/](\d{4})$/;
-
-function _parseCalendarDateParts(value) {
-  if (value instanceof Date) {
-    const ms = value.getTime();
-    if (!Number.isFinite(ms)) return null;
-    return {
-      year: value.getUTCFullYear(),
-      month: value.getUTCMonth() + 1,
-      day: value.getUTCDate(),
-    };
-  }
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-
-  let year;
-  let month;
-  let day;
-  const isoMatch = ISO_DATE_PREFIX_RE.exec(trimmed);
-  if (isoMatch) {
-    year = Number(isoMatch[1]);
-    month = Number(isoMatch[2]);
-    day = Number(isoMatch[3]);
-  } else {
-    const dmyMatch = DMY_DATE_RE.exec(trimmed);
-    if (!dmyMatch) return null;
-    day = Number(dmyMatch[1]);
-    month = Number(dmyMatch[2]);
-    year = Number(dmyMatch[3]);
-  }
-
-  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
-    return null;
-  }
-  const dt = new Date(Date.UTC(year, month - 1, day));
-  if (
-    dt.getUTCFullYear() !== year ||
-    dt.getUTCMonth() !== month - 1 ||
-    dt.getUTCDate() !== day
-  ) {
-    return null;
-  }
-  return { year, month, day };
-}
-
 export function normalizeDateToIso(value) {
-  const parts = _parseCalendarDateParts(value);
+  const parts = parseCalendarDateParts(value);
   if (!parts) return null;
   const mm = String(parts.month).padStart(2, '0');
   const dd = String(parts.day).padStart(2, '0');
@@ -490,7 +511,7 @@ export function normalizeDateToIso(value) {
 }
 
 export function formatDateDdMmYyyy(value) {
-  const parts = _parseCalendarDateParts(value);
+  const parts = parseCalendarDateParts(value);
   if (!parts) return null;
   const mm = String(parts.month).padStart(2, '0');
   const dd = String(parts.day).padStart(2, '0');
@@ -1284,17 +1305,57 @@ export function upsertOpenRouterMapping(ledgerPath, {
   });
 }
 
+function createEmptyCrystallizationMetrics() {
+  return {
+    tier1_count: 0,
+    tier2_count: 0,
+    tier3_count: 0,
+    total_fields: 0,
+    llm_calls: 0,
+    estimated_cost_usd: 0,
+    promotion_count: 0,
+    demotion_count: 0,
+    readback_attempts: 0,
+    readback_failures: 0,
+    user_overrides: 0,
+    shadow_agreements: 0,
+    shadow_divergences: 0,
+    by_site: {},
+    updated_at: null,
+  };
+}
+
+function ensureCrystallizationMetrics(ledger) {
+  const base = createEmptyCrystallizationMetrics();
+  if (!ledger.crystallization_metrics || typeof ledger.crystallization_metrics !== 'object' || Array.isArray(ledger.crystallization_metrics)) {
+    ledger.crystallization_metrics = base;
+  } else {
+    ledger.crystallization_metrics = {
+      ...base,
+      ...ledger.crystallization_metrics,
+      by_site: ledger.crystallization_metrics.by_site && typeof ledger.crystallization_metrics.by_site === 'object'
+        ? ledger.crystallization_metrics.by_site
+        : {},
+    };
+  }
+  return ledger.crystallization_metrics;
+}
+
 export function upsertCrystallizedRule(ledgerPath, rule = {}, { now = new Date().toISOString() } = {}) {
   return mutate(ledgerPath, (ledger) => {
     if (!Array.isArray(ledger.crystallized_rules)) ledger.crystallized_rules = [];
     const list = ledger.crystallized_rules;
-    const normalized_question = rule.normalized_question || normalizeQuestionKey(rule.question_sample || rule.question || '');
-    const options_signature = rule.options_signature ?? '';
-    const site = rule.site || 'all';
-    const purpose = rule.purpose || 'option_select';
-    const control_type = rule.control_type || 'select';
 
     let existing = rule.id ? list.find((item) => item && item.id === rule.id) : null;
+    const normalized_question = rule.normalized_question
+      || (rule.question_sample || rule.question ? normalizeQuestionKey(rule.question_sample || rule.question) : '')
+      || existing?.normalized_question
+      || '';
+    const options_signature = rule.options_signature ?? existing?.options_signature ?? '';
+    const site = rule.site ?? existing?.site ?? 'all';
+    const purpose = rule.purpose ?? existing?.purpose ?? 'option_select';
+    const control_type = rule.control_type ?? existing?.control_type ?? 'select';
+
     if (!existing) {
       existing = list.find((item) =>
         item
@@ -1317,10 +1378,18 @@ export function upsertCrystallizedRule(ledgerPath, rule = {}, { now = new Date()
       selected_option: rule.selected_option ?? existing?.selected_option ?? null,
       grounded_fact_keys: Array.isArray(rule.grounded_fact_keys) ? [...rule.grounded_fact_keys] : (existing?.grounded_fact_keys || []),
       grounded_fact_hash: rule.grounded_fact_hash ?? existing?.grounded_fact_hash ?? '',
+      question_entities: Array.isArray(rule.question_entities)
+        ? [...new Set(rule.question_entities)]
+        : (Array.isArray(existing?.question_entities) ? [...existing.question_entities] : []),
+      execution_tier: rule.execution_tier ?? existing?.execution_tier ?? 'type1',
       hit_count: Number.isFinite(rule.hit_count) ? rule.hit_count : (existing?.hit_count ?? 1),
       conflict_count: Number.isFinite(rule.conflict_count) ? rule.conflict_count : (existing?.conflict_count ?? 0),
+      user_override_count: Number.isFinite(rule.user_override_count) ? rule.user_override_count : (existing?.user_override_count ?? 0),
+      shadow_agreements: Number.isFinite(rule.shadow_agreements) ? rule.shadow_agreements : (existing?.shadow_agreements ?? 0),
+      shadow_divergences: Number.isFinite(rule.shadow_divergences) ? rule.shadow_divergences : (existing?.shadow_divergences ?? 0),
+      demoted_at: rule.demoted_at !== undefined ? rule.demoted_at : (existing?.demoted_at ?? null),
       pinned: rule.pinned !== undefined ? Boolean(rule.pinned) : Boolean(existing?.pinned),
-      source: 'crystallized_openrouter',
+      source: existing?.source || rule.source || 'crystallized_openrouter',
       updated_at: now,
     };
 
@@ -1332,6 +1401,183 @@ export function upsertCrystallizedRule(ledgerPath, rule = {}, { now = new Date()
     if (list.length > 500) {
       list.sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0));
       ledger.crystallized_rules = list.slice(0, 500);
+    }
+    return structuredClone(sanitized);
+  });
+}
+
+export function demoteCrystallizedRule(ledgerPath, ruleId, {
+  reason = 'readback_failure',
+  isUserOverride = false,
+  now = new Date().toISOString(),
+} = {}) {
+  if (typeof ruleId !== 'string' || !ruleId.trim()) return null;
+  return mutate(ledgerPath, (ledger) => {
+    const list = Array.isArray(ledger.crystallized_rules) ? ledger.crystallized_rules : [];
+    const rule = list.find((item) => item && item.id === ruleId);
+    if (!rule) return null;
+
+    rule.execution_tier = 'type2';
+    rule.demoted_at = now;
+    rule.demote_reason = String(reason || 'readback_failure');
+    rule.conflict_count = (Number(rule.conflict_count) || 0) + 1;
+    if (isUserOverride) {
+      rule.user_override_count = (Number(rule.user_override_count) || 0) + 1;
+    }
+    rule.updated_at = now;
+
+    const metrics = ensureCrystallizationMetrics(ledger);
+    metrics.demotion_count += 1;
+    if (isUserOverride) metrics.user_overrides += 1;
+    metrics.updated_at = now;
+
+    return structuredClone(rule);
+  });
+}
+
+export function recordCrystallizationOutcome(ledgerPath, {
+  ruleId = null,
+  site = null,
+  tier = null,
+  agreed = undefined,
+  overridden = false,
+  readbackFailed = undefined,
+  llmCalls = 0,
+  estimatedCostUsd = 0,
+  promoted = false,
+  demoted = false,
+  now = new Date().toISOString(),
+} = {}) {
+  return mutate(ledgerPath, (ledger) => {
+    const metrics = ensureCrystallizationMetrics(ledger);
+    if (tier === 'type1') {
+      metrics.tier1_count += 1;
+      metrics.total_fields += 1;
+    } else if (tier === 'type2') {
+      metrics.tier2_count += 1;
+      metrics.total_fields += 1;
+    } else if (tier === 'type3') {
+      metrics.tier3_count += 1;
+      metrics.total_fields += 1;
+    }
+
+    if (Number.isFinite(llmCalls) && llmCalls > 0) metrics.llm_calls += llmCalls;
+    if (Number.isFinite(estimatedCostUsd) && estimatedCostUsd > 0) {
+      metrics.estimated_cost_usd = Number((metrics.estimated_cost_usd + estimatedCostUsd).toFixed(6));
+    }
+    if (promoted) metrics.promotion_count += 1;
+    if (demoted) metrics.demotion_count += 1;
+    if (readbackFailed !== undefined) {
+      metrics.readback_attempts += 1;
+      if (readbackFailed) metrics.readback_failures += 1;
+    }
+    if (overridden) metrics.user_overrides += 1;
+    if (agreed === true) metrics.shadow_agreements += 1;
+    if (agreed === false) metrics.shadow_divergences += 1;
+
+    if (typeof site === 'string' && site.trim() && Object.hasOwn(hosts, site.trim().toLowerCase())) {
+      const siteKey = site.trim().toLowerCase();
+      const current = metrics.by_site[siteKey] || {
+        tier1_count: 0,
+        tier2_count: 0,
+        tier3_count: 0,
+        llm_calls: 0,
+        estimated_cost_usd: 0,
+      };
+      if (tier === 'type1') current.tier1_count += 1;
+      if (tier === 'type2') current.tier2_count += 1;
+      if (tier === 'type3') current.tier3_count += 1;
+      if (Number.isFinite(llmCalls) && llmCalls > 0) current.llm_calls += llmCalls;
+      if (Number.isFinite(estimatedCostUsd) && estimatedCostUsd > 0) {
+        current.estimated_cost_usd = Number((current.estimated_cost_usd + estimatedCostUsd).toFixed(6));
+      }
+      metrics.by_site[siteKey] = current;
+    }
+
+    if (typeof ruleId === 'string' && ruleId.trim() && agreed !== undefined) {
+      const list = Array.isArray(ledger.crystallized_rules) ? ledger.crystallized_rules : [];
+      const rule = list.find((item) => item && item.id === ruleId);
+      if (rule) {
+        if (agreed === true) rule.shadow_agreements = (Number(rule.shadow_agreements) || 0) + 1;
+        if (agreed === false) rule.shadow_divergences = (Number(rule.shadow_divergences) || 0) + 1;
+        rule.updated_at = now;
+      }
+    }
+
+    metrics.updated_at = now;
+    return computeDerivedCrystallizationMetrics(metrics);
+  });
+}
+
+function computeDerivedCrystallizationMetrics(raw) {
+  const m = { ...createEmptyCrystallizationMetrics(), ...(raw || {}) };
+  const total = m.total_fields || 0;
+  const readbackAttempts = m.readback_attempts || 0;
+  return {
+    tier1_count: m.tier1_count,
+    tier2_count: m.tier2_count,
+    tier3_count: m.tier3_count,
+    total_fields: total,
+    tier1_share: total > 0 ? Number((m.tier1_count / total).toFixed(4)) : 0,
+    tier2_share: total > 0 ? Number((m.tier2_count / total).toFixed(4)) : 0,
+    tier3_share: total > 0 ? Number((m.tier3_count / total).toFixed(4)) : 0,
+    llm_calls: m.llm_calls,
+    estimated_cost_usd: m.estimated_cost_usd,
+    promotion_count: m.promotion_count,
+    demotion_count: m.demotion_count,
+    readback_attempts: readbackAttempts,
+    readback_failures: m.readback_failures,
+    readback_integrity_rate: readbackAttempts > 0
+      ? Number(((readbackAttempts - m.readback_failures) / readbackAttempts).toFixed(4))
+      : 1,
+    user_overrides: m.user_overrides,
+    shadow_agreements: m.shadow_agreements,
+    shadow_divergences: m.shadow_divergences,
+    by_site: structuredClone(m.by_site || {}),
+    updated_at: m.updated_at,
+  };
+}
+
+export function getCrystallizationMetrics(ledgerPath) {
+  try {
+    const ledger = JSON.parse(readFileSync(resolve(ledgerPath), 'utf8'));
+    return computeDerivedCrystallizationMetrics(ledger?.crystallization_metrics);
+  } catch {
+    return computeDerivedCrystallizationMetrics(null);
+  }
+}
+
+const MAX_SELECTOR_DRIFT_LOG_ENTRIES = 200;
+
+export function appendSelectorDriftLog(ledgerPath, entry = {}, { now = new Date().toISOString() } = {}) {
+  return mutate(ledgerPath, (ledger) => {
+    if (!Array.isArray(ledger.selector_drift_log)) ledger.selector_drift_log = [];
+    let urlHost = null;
+    if (typeof entry.url === 'string' && entry.url.trim()) {
+      try {
+        const u = new URL(entry.url);
+        urlHost = u.hostname;
+      } catch {
+        urlHost = null;
+      }
+    }
+    const rawControlType = entry.control_type ?? entry.controlType;
+    const rawControlKey = entry.control_key ?? entry.fieldSignature ?? entry.selector;
+    const rawHost = entry.url_host ?? entry.host;
+    const rawFixturePath = entry.fixture_path ?? entry.fixturePath;
+    const sanitized = {
+      site: typeof entry.site === 'string' ? entry.site.slice(0, 40) : 'unknown',
+      control_type: typeof rawControlType === 'string' && rawControlType.trim() ? rawControlType.slice(0, 40) : 'unknown',
+      control_key: typeof rawControlKey === 'string' && rawControlKey.trim() ? rawControlKey.slice(0, 120) : 'unknown',
+      reason: typeof entry.reason === 'string' ? entry.reason.slice(0, 120) : 'readback_failure',
+      tier: typeof entry.tier === 'string' ? entry.tier.slice(0, 20) : 'type2',
+      url_host: typeof rawHost === 'string' && rawHost.trim() ? rawHost.slice(0, 100) : urlHost,
+      fixture_path: typeof rawFixturePath === 'string' && rawFixturePath.trim() ? rawFixturePath.slice(0, 200) : null,
+      timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : now,
+    };
+    ledger.selector_drift_log.push(sanitized);
+    if (ledger.selector_drift_log.length > MAX_SELECTOR_DRIFT_LOG_ENTRIES) {
+      ledger.selector_drift_log = ledger.selector_drift_log.slice(-MAX_SELECTOR_DRIFT_LOG_ENTRIES);
     }
     return structuredClone(sanitized);
   });

@@ -6,18 +6,18 @@ import {
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
-  getCachedIdentity,
   invalidateCachedIdentity,
   invalidatePortalIdentityInSession,
-  isPortalIdentityVerifiedInSession,
   markPortalIdentityVerifiedInSession,
   normalize,
   pauseForHumanGate,
+  recordAttemptFailure,
   reviewedResume,
   setCachedIdentity,
   shouldReuseSharedProfileResume,
   validatePilotRun,
   verifyExpectedHeading,
+  verifyPortalIdentityWithCache,
   verifyPortalProfileIdentity,
   writeAdapterEvidence,
 } from './_shared.mjs';
@@ -258,29 +258,41 @@ export async function run({
 
   try {
     await rateGovernor?.acquire?.('instahyre');
-    const sessionCached = command.forceProfileCheck !== true &&
-      command.sessionIdentityCache instanceof Map &&
-      isPortalIdentityVerifiedInSession(command.sessionIdentityCache, 'instahyre', ledger, {
-        allowMixed: command.allowMixedProfile === true,
-      });
-    const cachedIdentity = command.forceProfileCheck !== true
-      ? getCachedIdentity(context, 'instahyre')
-      : null;
-    if (sessionCached) {
-      await benchmark.measure('instahyre.identity_verification', async () => ({ session_cached: true }), { category: 'setup' });
-      evidence.identity_cached = true;
-      evidence.identity_session_cached = true;
-    } else if (cachedIdentity) {
-      evidence.identity_cached = true;
-    } else {
-      await runIdentityVerification();
-    }
+    const { sessionCached, cachedIdentity } = await verifyPortalIdentityWithCache({
+      context, command, ledger, site: 'instahyre', benchmark, evidence, runIdentityVerification,
+    });
 
     let needsIdentityFallback = false;
     let verifiedControl = null;
     await benchmark.measure('instahyre.job_preflight', async () => {
       await rateGovernor?.waitIfCoolingDown?.('instahyre');
       if (command.useSpaOpportunities === true || /\/candidate\/opportunities/i.test(page.url())) {
+        const oppUrl = 'https://www.instahyre.com/candidate/opportunities/?matching=true';
+        if (!/\/candidate\/opportunities/i.test(page.url())) {
+          await page.goto(oppUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        }
+        const gateRes = recordGates(await pauseForHumanGate(page, {
+          site: 'instahyre',
+          stage: 'job_preflight',
+          jobUrl: job.url,
+          expectedPathPrefix: '/candidate/',
+          requestHandover,
+          reloadUrl: oppUrl,
+          notReadyMessage: 'Instahyre mobile OTP verification or login is required',
+          rateGovernor,
+        }));
+        const body = normalize(await page.locator('body').innerText().catch(() => ''));
+        if (isAuthOrOtpGate(page.url(), body, await page.locator('input[type="password"]').count() > 0)) {
+          throw Error('Instahyre mobile OTP verification or login is required');
+        }
+        if (gateRes?.triggered && (cachedIdentity || sessionCached)) {
+          invalidateCachedIdentity(context, 'instahyre');
+          invalidatePortalIdentityInSession(command.sessionIdentityCache, 'instahyre', ledger, {
+            allowMixed: command.allowMixedProfile === true,
+          });
+          needsIdentityFallback = true;
+          return;
+        }
         const button = await openOpportunityModalInSpa(page, job, command.expectedTitle, { rateGovernor });
         verifiedControl = { button, mode: 'spa_modal' };
         return;
@@ -309,6 +321,11 @@ export async function run({
       await runIdentityVerification();
       await benchmark.measure('instahyre.job_preflight_recheck', async () => {
         await rateGovernor?.waitIfCoolingDown?.('instahyre');
+        if (command.useSpaOpportunities === true || /\/candidate\/opportunities/i.test(page.url())) {
+          const button = await openOpportunityModalInSpa(page, job, command.expectedTitle, { rateGovernor });
+          verifiedControl = { button, mode: 'spa_modal' };
+          return;
+        }
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
         verifiedControl = await verifyJob(page, job, command.expectedTitle, { rateGovernor });
       });
@@ -449,7 +466,7 @@ export async function run({
         ).catch(() => null)
         : Promise.resolve(null);
       await apply.click({ timeout: 8000 }).catch(() => apply.evaluate(el => el.click()));
-      const signal = await Promise.race([
+      let signal = await Promise.race([
         page.waitForFunction(({ postingId, isSpa }) => {
           const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
           if (isSpa && !/\/candidate\/opportunities/i.test(location.pathname)) {
@@ -478,6 +495,15 @@ export async function run({
           .then(async h => { const v = await h.jsonValue(); await h.dispose(); return v; }),
         applyRespPromise.then(resp => (resp ? 'spa_api_confirmed' : new Promise(() => {}))),
       ]);
+      if (signal === 'spa_card_applied') {
+        const resp = await Promise.race([
+          applyRespPromise,
+          page.waitForTimeout(command.spaApiConfirmTimeoutMs ?? 5000).then(() => null),
+        ]);
+        if (!resp) {
+          throw Error('Instahyre SPA card disappeared without 2xx apply response');
+        }
+      }
       if (evidence.apply_mode === 'spa_modal') {
         const confirmPath = new URL(page.url()).pathname;
         if (!/\/candidate\/opportunities/i.test(confirmPath) ||
@@ -520,14 +546,7 @@ export async function run({
     updatePilotAttempt(ledgerPath, attempt.id, { status: 'submitted', evidencePath });
     return { status: 'submitted', attemptId: attempt.id, job, evidencePath };
   } catch (error) {
-    if (attempt) {
-      evidence.status = 'unconfirmed';
-      evidence.error_type = error.name;
-      evidence.observed_url = page.url();
-      evidence.failed_at = new Date().toISOString();
-      const evidencePath = writeAdapterEvidence(ledgerPath, 'instahyre', attempt, evidence);
-      updatePilotAttempt(ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });
-    }
+    await recordAttemptFailure({ ledgerPath, attempt, site: 'instahyre', page, capture, evidence, error });
     throw error;
   } finally {
     unsubscribeRate?.();

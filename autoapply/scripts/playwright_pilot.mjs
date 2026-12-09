@@ -10,6 +10,12 @@ import { openApprovedCdpBridge } from '../autoapply/cdp_bridge.mjs';
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import { PortalRateGovernor } from '../autoapply/rate_governor.mjs';
 import { isHostAllowedForSite, updatePortalRateState } from '../autoapply/pilot_guard.mjs';
+import {
+  acquireExecutorLock,
+  readFlagValue,
+  redactSafeText as redactErrorText,
+  releaseExecutorLock,
+} from '../autoapply/apply_launcher.mjs';
 import { autoReconcileUnconfirmedAttempt } from '../autoapply/pilot_adapters/_shared.mjs';
 import { extractForm } from '../vendor/career_ops/web/src/lib/apply/extract.ts';
 
@@ -39,16 +45,7 @@ export const ATS_ALLOWED_HOSTS = [
   'jobs.ashbyhq.com',
 ];
 
-function readFlagValue(argv, index, flagName) {
-  const arg = argv[index];
-  if (arg.startsWith(`${flagName}=`)) {
-    return { value: arg.slice(flagName.length + 1), consumed: 0 };
-  }
-  if (index + 1 >= argv.length || !argv[index + 1]) {
-    throw new Error(`Missing value for ${flagName}`);
-  }
-  return { value: argv[index + 1], consumed: 1 };
-}
+export { redactErrorText };
 
 export function validateDashboardUrl(rawUrl) {
   const trimmed = String(rawUrl ?? '').trim();
@@ -70,16 +67,25 @@ const CAPTURE_MODES = new Set(['minimal', 'balanced', 'full']);
 const PACE_PROFILES = new Set(['conservative', 'balanced', 'fast_test']);
 export const ATS_SITES = new Set(['hiringcafe', 'openingsfirst', 'greenhouse', 'lever', 'ashby', 'workday']);
 
-export function redactErrorText(msg) {
-  return String(msg ?? '')
-    .replace(/(\bhttps?:\/\/[^\s?#]+)\?[^\s#]*/gi, '$1?[redacted-query]')
-    .replace(/\?[A-Za-z0-9_.-]+=[^\s&#]*/g, '?[redacted-query]')
-    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted-email]')
-    .replace(/(?:\+?\d[\d\s().-]{8,}\d)/g, (match) => {
-      const digits = match.replace(/\D/g, '');
-      return digits.length >= 10 ? '[redacted-phone]' : match;
-    })
-    .slice(0, 240);
+export function isPilotPortalUrl(url, { allowedHosts = [], enableAts = false } = {}) {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    const hostSet = allowedHosts instanceof Set
+      ? allowedHosts
+      : new Set([...allowedHosts].map((h) => String(h).trim().toLowerCase()).filter(Boolean));
+    if (hostSet.has(host)) return true;
+    if (enableAts) {
+      return host === 'myworkdayjobs.com'
+        || host.endsWith('.myworkdayjobs.com')
+        || host === 'myworkdaysite.com'
+        || host.endsWith('.myworkdaysite.com');
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function redactForStdout(value) {
@@ -659,7 +665,7 @@ export async function dispatchPilotCommand(command, runtime) {
     validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
     const targetPage = command.newTab === true ? null : requireExistingPage();
     const discoverFn = discoverPortalJobsFn
-      ?? (await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`)).discoverPortalJobs;
+      ?? (await import('../autoapply/autonomous_pilot.mjs')).discoverPortalJobs;
     announce(await discoverFn({
       context,
       page: targetPage,
@@ -714,7 +720,7 @@ export async function dispatchPilotCommand(command, runtime) {
   if (command.op === 'autonomous') {
     validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
     const runBatchFn = runAutonomousBatchFn
-      ?? (await import(`../autoapply/autonomous_pilot.mjs?t=${Date.now()}`)).runAutonomousBatch;
+      ?? (await import('../autoapply/autonomous_pilot.mjs')).runAutonomousBatch;
     const benchmark = new PilotBenchmark();
     const requestHandover = command.handover === false
       ? undefined
@@ -759,7 +765,7 @@ export async function dispatchPilotCommand(command, runtime) {
     const targetPage = command.newTab === true ? null : requireExistingPage();
     const adapter = loadAdapterFn
       ? await loadAdapterFn('openingsfirst')
-      : await import(`../autoapply/pilot_adapters/openingsfirst.mjs?t=${Date.now()}`);
+      : await import('../autoapply/pilot_adapters/openingsfirst.mjs');
     const discovered = await adapter.discoverOpeningsFirstJobs({
       context,
       page: targetPage,
@@ -785,7 +791,7 @@ export async function dispatchPilotCommand(command, runtime) {
     const targetPage = command.newTab === true ? null : requireExistingPage();
     const adapter = loadAdapterFn
       ? await loadAdapterFn(command.site)
-      : await import(`../autoapply/pilot_adapters/${command.site}.mjs?t=${Date.now()}`);
+      : await import(`../autoapply/pilot_adapters/${command.site}.mjs`);
     const benchmark = new PilotBenchmark();
     const requestHandover = command.handover === false
       ? undefined
@@ -857,218 +863,223 @@ export async function runPilot(config) {
   );
 
   mkdirSync(capturesDir, { recursive: true, mode: 0o700 });
-  const setup = new PilotBenchmark();
-  const announce = (value) => process.stdout.write(JSON.stringify(redactForStdout(value)) + '\n');
-
-  let initialLedger = null;
+  const lock = acquireExecutorLock(pilotDir, {
+    ledgerPath,
+    pid: config.pid ?? process.pid,
+    probePid: config.probePid,
+  });
+  let session = null;
+  let capturing = Promise.resolve();
+  let capture = null;
   try {
-    if (existsSync(ledgerPath)) {
-      initialLedger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
-    }
-  } catch {
-    initialLedger = null;
-  }
+    const setup = new PilotBenchmark();
+    const announce = (value) => process.stdout.write(JSON.stringify(redactForStdout(value)) + '\n');
 
-  const effectivePaceProfile = resolveEffectivePaceProfile({
-    paceProfile,
-    paceProfileExplicit,
-    ledgerRateProfile: initialLedger?.rate_profile,
-  });
-
-  const rateGovernor = new PortalRateGovernor({
-    profile: effectivePaceProfile,
-  });
-  if (initialLedger?.portal_rate_state && typeof rateGovernor.hydrateLearnedState === 'function') {
-    rateGovernor.hydrateLearnedState(initialLedger.portal_rate_state);
-  }
-
-  async function persistAndPushRateTelemetry() {
+    let initialLedger = null;
     try {
-      if (existsSync(ledgerPath) && typeof rateGovernor.exportLearnedState === 'function') {
-        const learned = rateGovernor.exportLearnedState();
-        for (const [site, state] of Object.entries(learned)) {
-          updatePortalRateState(ledgerPath, site, state);
-        }
+      if (existsSync(ledgerPath)) {
+        initialLedger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
       }
     } catch {
-      // Do not fail pilot ops if rate telemetry persistence encounters a transient lock.
+      initialLedger = null;
     }
-    if (dashboardUrl) {
-      fetch(`${dashboardUrl}/api/rate-telemetry`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ portals: rateGovernor.snapshot() }),
-      }).catch(() => null);
-    }
-  }
 
-  async function attach() {
-    const bridge = await openApprovedCdpBridge(cdpUrl, {
-      timeoutMs: 180000,
-      allowedHosts,
-      log: announce,
+    const effectivePaceProfile = resolveEffectivePaceProfile({
+      paceProfile,
+      paceProfileExplicit,
+      ledgerRateProfile: initialLedger?.rate_profile,
     });
-    try {
-      const browser = await chromium.connectOverCDP(bridge.wsEndpoint, {
-        timeout: 60000,
-        noDefaults: true,
+
+    const rateGovernor = new PortalRateGovernor({
+      profile: effectivePaceProfile,
+    });
+    if (initialLedger?.portal_rate_state && typeof rateGovernor.hydrateLearnedState === 'function') {
+      rateGovernor.hydrateLearnedState(initialLedger.portal_rate_state);
+    }
+
+    async function persistAndPushRateTelemetry() {
+      try {
+        if (existsSync(ledgerPath) && typeof rateGovernor.exportLearnedState === 'function') {
+          const learned = rateGovernor.exportLearnedState();
+          for (const [site, state] of Object.entries(learned)) {
+            updatePortalRateState(ledgerPath, site, state);
+          }
+        }
+      } catch {
+        // Do not fail pilot ops if rate telemetry persistence encounters a transient lock.
+      }
+      if (dashboardUrl) {
+        fetch(`${dashboardUrl}/api/rate-telemetry`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ portals: rateGovernor.snapshot() }),
+        }).catch(() => null);
+      }
+    }
+
+    async function attach() {
+      const bridge = await openApprovedCdpBridge(cdpUrl, {
+        timeoutMs: 180000,
+        allowedHosts,
+        log: announce,
       });
-      bridge.markHandshakeComplete();
-      const context = browser.contexts()[0];
-      if (!context) throw Error('Existing Chrome context unavailable');
-      return {
-        context,
-        mode: 'user_approved_existing_chrome',
-        close: async () => {
-          await browser.close().catch(() => null);
-          await bridge.close();
-        },
-      };
-    } catch (error) {
-      await bridge.close();
-      throw error;
+      try {
+        const browser = await chromium.connectOverCDP(bridge.wsEndpoint, {
+          timeout: 60000,
+          noDefaults: true,
+        });
+        bridge.markHandshakeComplete();
+        const context = browser.contexts()[0];
+        if (!context) throw Error('Existing Chrome context unavailable');
+        return {
+          context,
+          mode: 'user_approved_existing_chrome',
+          close: async () => {
+            await browser.close().catch(() => null);
+            await bridge.close();
+          },
+        };
+      } catch (error) {
+        await bridge.close();
+        throw error;
+      }
     }
-  }
 
-  const session = await setup.measure(
-    attachExisting ? 'attach_existing_browser' : 'persistent_browser_launch',
-    () => (attachExisting ? attach() : openSession({ profileDir, headless: false })),
-    { category: 'setup' }
-  );
-  const context = session.context;
-  context.setDefaultTimeout(10000);
-  let benchmarkSeq = 0;
-  let capturing = Promise.resolve();
-
-  function portal(url) {
-    try {
-      const u = new URL(url);
-      return u.protocol === 'https:' && normalizedAllowedHosts.has(u.hostname.toLowerCase());
-    } catch {
-      return false;
-    }
-  }
-
-  const capture = createStageCapture({
-    capturesDir,
-    isAllowedPortal: portal,
-    captureMode,
-  });
-
-  function watch(page) {
-    page.on('domcontentloaded', () => {
-      capturing = capturing.then(() => capture(page, 'navigation')).catch(() => null);
-    });
-  }
-
-  if (captureMode === 'full') {
-    context.pages().forEach(watch);
-    context.on('page', watch);
-  }
-  for (const url of attachExisting ? [] : ['https://cutshort.io/', 'https://www.hirist.com/', 'https://www.naukri.com/']) {
-    const page = await context.newPage();
-    await setup.measure(
-      'open_' + new URL(url).hostname,
-      () => page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => null),
+    session = await setup.measure(
+      attachExisting ? 'attach_existing_browser' : 'persistent_browser_launch',
+      () => (attachExisting ? attach() : openSession({ profileDir, headless: false })),
       { category: 'setup' }
     );
+    const context = session.context;
+    context.setDefaultTimeout(10000);
+    let benchmarkSeq = 0;
+
+    function portal(url) {
+      return isPilotPortalUrl(url, { allowedHosts: normalizedAllowedHosts, enableAts });
+    }
+
+    capture = createStageCapture({
+      capturesDir,
+      isAllowedPortal: portal,
+      captureMode,
+    });
+
+    function watch(page) {
+      page.on('domcontentloaded', () => {
+        capturing = capturing.then(() => capture(page, 'navigation')).catch(() => null);
+      });
+    }
+
+    if (captureMode === 'full') {
+      context.pages().forEach(watch);
+      context.on('page', watch);
+    }
+    for (const url of attachExisting ? [] : ['https://cutshort.io/', 'https://www.hirist.com/', 'https://www.naukri.com/']) {
+      const page = await context.newPage();
+      await setup.measure(
+        'open_' + new URL(url).hostname,
+        () => page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => null),
+        { category: 'setup' }
+      );
+    }
+
+    writeFileSync(resolve(pilotDir, 'playwright-setup-timing.json'), JSON.stringify(setup.report(), null, 2), { mode: 0o600 });
+    announce({
+      status: attachExisting ? 'existing_session_connected' : 'manual_login_ready',
+      mode: session.mode,
+      instahyre: 'deferred',
+    });
+
+    const input = createInterface({ input: process.stdin, terminal: false });
+    const commandQueue = [];
+    let queueWake = null;
+    const handoverResolvers = new Map();
+    let inputClosed = false;
+
+    input.on('line', (line) => {
+      if (!line.trim()) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch (error) {
+        announce({ status: 'blocked', error_type: error.name, error_message: String(error.message ?? '').slice(0, 120) });
+        return;
+      }
+      if (parsed?.op === 'answer' && resolveHandoverAnswer(handoverResolvers, parsed)) {
+        return;
+      }
+      commandQueue.push(parsed);
+      if (queueWake) {
+        const wake = queueWake;
+        queueWake = null;
+        wake();
+      }
+    });
+
+    input.on('close', () => {
+      inputClosed = true;
+      for (const [token, resolveHandover] of handoverResolvers.entries()) {
+        handoverResolvers.delete(token);
+        resolveHandover({ op: 'answer', abort: true, reason: 'stdin_closed' });
+      }
+      if (queueWake) {
+        const wake = queueWake;
+        queueWake = null;
+        wake();
+      }
+    });
+
+    async function nextCommand() {
+      while (commandQueue.length === 0) {
+        if (inputClosed) return null;
+        await new Promise((resolveWake) => { queueWake = resolveWake; });
+      }
+      return commandQueue.shift();
+    }
+
+    const handoverDeps = {
+      announce,
+      dashboardUrl,
+      handoverResolvers,
+    };
+
+    const dispatchRuntime = {
+      context,
+      ledgerPath,
+      pilotDir,
+      capture,
+      portal,
+      enableAts,
+      allowAccountCreation,
+      atsMode,
+      simplifyMode,
+      targetsFile,
+      trimTrackers,
+      effectivePaceProfile,
+      rateGovernor,
+      handoverDeps,
+      announce,
+      persistAndPushRateTelemetry,
+      nextBenchmarkSeq: () => ++benchmarkSeq,
+    };
+
+    for (;;) {
+      const command = await nextCommand();
+      if (!command) break;
+      try {
+        const outcome = await dispatchPilotCommand(command, dispatchRuntime);
+        if (outcome?.close) break;
+      } catch (error) {
+        const safeMsg = redactErrorText(error?.message);
+        announce({ status: 'blocked', error_type: error.name, error_message: safeMsg });
+      }
+    }
+  } finally {
+    await capturing.catch(() => null);
+    if (capture) await capture.flush().catch(() => null);
+    if (session) await session.close().catch(() => null);
+    releaseExecutorLock(lock);
   }
-
-  writeFileSync(resolve(pilotDir, 'playwright-setup-timing.json'), JSON.stringify(setup.report(), null, 2), { mode: 0o600 });
-  announce({
-    status: attachExisting ? 'existing_session_connected' : 'manual_login_ready',
-    mode: session.mode,
-    instahyre: 'deferred',
-  });
-
-  const input = createInterface({ input: process.stdin, terminal: false });
-  const commandQueue = [];
-  let queueWake = null;
-  const handoverResolvers = new Map();
-  let inputClosed = false;
-
-  input.on('line', (line) => {
-    if (!line.trim()) return;
-    let parsed;
-    try {
-      parsed = JSON.parse(line);
-    } catch (error) {
-      announce({ status: 'blocked', error_type: error.name, error_message: String(error.message ?? '').slice(0, 120) });
-      return;
-    }
-    if (parsed?.op === 'answer' && resolveHandoverAnswer(handoverResolvers, parsed)) {
-      return;
-    }
-    commandQueue.push(parsed);
-    if (queueWake) {
-      const wake = queueWake;
-      queueWake = null;
-      wake();
-    }
-  });
-
-  input.on('close', () => {
-    inputClosed = true;
-    for (const [token, resolveHandover] of handoverResolvers.entries()) {
-      handoverResolvers.delete(token);
-      resolveHandover({ op: 'answer', abort: true, reason: 'stdin_closed' });
-    }
-    if (queueWake) {
-      const wake = queueWake;
-      queueWake = null;
-      wake();
-    }
-  });
-
-  async function nextCommand() {
-    while (commandQueue.length === 0) {
-      if (inputClosed) return null;
-      await new Promise((resolveWake) => { queueWake = resolveWake; });
-    }
-    return commandQueue.shift();
-  }
-
-  const handoverDeps = {
-    announce,
-    dashboardUrl,
-    handoverResolvers,
-  };
-
-  const dispatchRuntime = {
-    context,
-    ledgerPath,
-    pilotDir,
-    capture,
-    portal,
-    enableAts,
-    allowAccountCreation,
-    atsMode,
-    simplifyMode,
-    targetsFile,
-    trimTrackers,
-    effectivePaceProfile,
-    rateGovernor,
-    handoverDeps,
-    announce,
-    persistAndPushRateTelemetry,
-    nextBenchmarkSeq: () => ++benchmarkSeq,
-  };
-
-  for (;;) {
-    const command = await nextCommand();
-    if (!command) break;
-    try {
-      const outcome = await dispatchPilotCommand(command, dispatchRuntime);
-      if (outcome?.close) break;
-    } catch (error) {
-      const safeMsg = redactErrorText(error?.message);
-      announce({ status: 'blocked', error_type: error.name, error_message: safeMsg });
-    }
-  }
-
-  await capturing;
-  await capture.flush();
-  await session.close();
 }
 
 if (import.meta.url === pathToFileURL(resolve(process.argv[1] || '')).href) {

@@ -2,21 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   CANDIDATE_FACT_FIELDS,
   MAX_BATCH_SITE_LIMIT,
   PORTAL_ALLOWED_HOSTS,
-  advancePilotBatch, canonicalJob, claimPilotAttempt, computePortalReadiness,
-  exportPreferencesSnapshot, formatDateDdMmYyyy,
+  acquireFileLock, advancePilotBatch, appendSelectorDriftLog, canonicalJob, claimPilotAttempt, computePortalReadiness,
+  demoteCrystallizedRule, exportPreferencesSnapshot, formatDateDdMmYyyy, getCrystallizationMetrics,
   hashProfileIdentity, importPreferencesSnapshot, isAttemptKeyBlocked,
   isHostAllowedForSite, isSharedProfileResumeCurrent, markAttemptUnconfirmed,
   matchCandidateIdentity, normalizeDateToIso, normalizeJobFilters,
-  recordReconciliation, recordSelectorDrift, recordSharedProfileResumeUpload,
-  updateCandidatePreferences, updatePilotAttempt, updatePortalRateState,
-  upsertAssistedAtsQueueItems, upsertSavedFormAnswer,
+  recordCrystallizationOutcome, recordReconciliation, recordSelectorDrift, recordSharedProfileResumeUpload,
+  releaseFileLock, updateCandidatePreferences, updatePilotAttempt, updatePortalRateState,
+  upsertAssistedAtsQueueItems, upsertCrystallizedRule, upsertSavedFormAnswer,
 } from '../autoapply/pilot_guard.mjs';
 import {
   assertPageJobSuitability,
@@ -1136,4 +1136,101 @@ test('computePortalReadiness enforces conditional LWD vs notice_days, Cutshort c
     assert.equal(full.portals[site].ready, true);
     assert.equal(full.portals[site].score_pct, 100);
   }
+});
+
+
+test('M1 & Fix #1/#14: acquireFileLock stale recovery, partial upsertCrystallizedRule preservation, demoteCrystallizedRule, metrics, and drift log', (t) => {
+  const { dir, ledgerPath } = fixture(t);
+
+  // Stale lock recovery by dead PID
+  const lockPath = join(dir, 'stale.lock');
+  writeFileSync(lockPath, JSON.stringify({ pid: 999999, created_at: Date.now() }));
+  const handle = acquireFileLock(lockPath, { timeoutMs: 200, staleMs: 15000 });
+  assert.ok(handle.fd >= 0);
+  releaseFileLock(handle);
+  assert.equal(existsSync(lockPath), false);
+
+  // Stale lock recovery by mtime
+  writeFileSync(lockPath, 'unparsed');
+  const oldTime = new Date(Date.now() - 20000);
+  utimesSync(lockPath, oldTime, oldTime);
+  const handle2 = acquireFileLock(lockPath, { timeoutMs: 200, staleMs: 5000 });
+  releaseFileLock(handle2);
+
+  // Partial update by id preserves options_signature, site, purpose, control_type, question_entities
+  const created = upsertCrystallizedRule(ledgerPath, {
+    id: 'rule-1',
+    question_sample: 'Are you open to relocating to Pune?',
+    options_signature: 'sig-yes-no',
+    site: 'greenhouse',
+    purpose: 'option_select',
+    control_type: 'radio',
+    selected_option: 'Yes',
+    grounded_fact_keys: ['city'],
+    grounded_fact_hash: 'hash-1',
+    question_entities: ['city:pune'],
+  });
+  assert.equal(created.execution_tier, 'type1');
+
+  const updated = upsertCrystallizedRule(ledgerPath, {
+    id: 'rule-1',
+    hit_count: 4,
+  });
+  assert.equal(updated.options_signature, 'sig-yes-no');
+  assert.equal(updated.site, 'greenhouse');
+  assert.equal(updated.control_type, 'radio');
+  assert.deepEqual(updated.question_entities, ['city:pune']);
+  assert.equal(updated.hit_count, 4);
+
+  // Demotion circuit breaker
+  const demoted = demoteCrystallizedRule(ledgerPath, 'rule-1', { reason: 'user_edit', isUserOverride: true });
+  assert.equal(demoted.execution_tier, 'type2');
+  assert.ok(demoted.demoted_at);
+  assert.equal(demoted.conflict_count, 1);
+  assert.equal(demoted.user_override_count, 1);
+
+  // Metrics tracking
+  recordCrystallizationOutcome(ledgerPath, { site: 'greenhouse', tier: 'type1', readbackFailed: false, agreed: true });
+  recordCrystallizationOutcome(ledgerPath, { site: 'greenhouse', tier: 'type2', llmCalls: 1, estimatedCostUsd: 0.002, readbackFailed: true });
+  const metrics = getCrystallizationMetrics(ledgerPath);
+  assert.equal(metrics.tier1_count, 1);
+  assert.equal(metrics.tier2_count, 1);
+  assert.equal(metrics.tier1_share, 0.5);
+  assert.equal(metrics.llm_calls, 1);
+  assert.equal(metrics.readback_integrity_rate, 0.5);
+  assert.equal(metrics.demotion_count, 1);
+  assert.equal(metrics.user_overrides, 1);
+  assert.equal(metrics.shadow_agreements, 1);
+
+  // Selector drift log capped at 200
+  for (let i = 0; i < 205; i += 1) {
+    appendSelectorDriftLog(ledgerPath, {
+      site: 'greenhouse',
+      control_type: 'select',
+      control_key: `ctrl-${i}`,
+      reason: 'readback_failure',
+      url: 'https://boards.greenhouse.io/acme/jobs/123?token=secret',
+    });
+  }
+  const ledgerAfter = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(ledgerAfter.selector_drift_log.length, 200);
+  assert.equal(ledgerAfter.selector_drift_log[0].control_key, 'ctrl-5');
+  assert.equal(ledgerAfter.selector_drift_log[199].url_host, 'boards.greenhouse.io');
+});
+
+
+test('appendSelectorDriftLog accepts camelCase aliases from self_heal.mjs (controlType, fieldSignature, host, fixturePath)', (t) => {
+  const { ledgerPath } = fixture(t);
+  const saved = appendSelectorDriftLog(ledgerPath, {
+    site: 'greenhouse',
+    host: 'boards.greenhouse.io',
+    controlType: 'combobox',
+    fieldSignature: 'location_typeahead_v2',
+    reason: 'readback_mismatch',
+    fixturePath: 'fixtures/drift_greenhouse_1.html',
+  });
+  assert.equal(saved.control_type, 'combobox');
+  assert.equal(saved.control_key, 'location_typeahead_v2');
+  assert.equal(saved.url_host, 'boards.greenhouse.io');
+  assert.equal(saved.fixture_path, 'fixtures/drift_greenhouse_1.html');
 });

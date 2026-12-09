@@ -297,6 +297,10 @@ export async function openApprovedCdpBridge(
   const localEndpoint = `ws://127.0.0.1:${address.port}/devtools/browser`;
 
   server.on('connection', socket => {
+    if (clientSocket && clientSocket.readyState === 1) {
+      socket.close(4009, 'Another client is already connected to this CDP bridge');
+      return;
+    }
     clientSocket = socket;
     socket.on('message', raw => {
       const text = typeof raw === 'string' ? raw : raw.toString('utf8');

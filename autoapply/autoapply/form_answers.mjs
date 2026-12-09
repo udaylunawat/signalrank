@@ -1,3 +1,5 @@
+import { parseCalendarDateParts } from './question_matcher.mjs';
+
 const normalizeSpaces = text => String(text ?? '').replace(/\s+/g, ' ').trim();
 
 export function normalizeQuestionKey(questionText) {
@@ -370,58 +372,20 @@ const NON_CURRENT_CTC_RE = /\b(?:expected|desired|target)\b/i;
 const NON_LPA_UNIT_RE = /%|\b(?:percent(?:age)?|usd|eur|gbp|monthly|per\s*month|hourly|per\s*hour)\b|[$€£]/i;
 const YES_NO_CTC_RE = /\b(?:do\s+you\s+have|is\s+there|are\s+you|does\s+your)\b/i;
 
-const LWD_ISO_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/;
-const LWD_DMY_RE = /^(\d{2})[-/](\d{2})[-/](\d{4})$/;
-
 /**
  * Parse a Last Working Day (LWD) date accepting both ISO `YYYY-MM-DD` and `DD-MM-YYYY` / `DD/MM/YYYY`.
  * Returns `{ iso, ddmmyyyy, dateUtc }` or `null` if invalid.
  */
 export function parseLwdDate(value) {
-  let year;
-  let month;
-  let day;
-  if (value instanceof Date) {
-    if (!Number.isFinite(value.getTime())) return null;
-    year = value.getUTCFullYear();
-    month = value.getUTCMonth() + 1;
-    day = value.getUTCDate();
-  } else if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    const isoMatch = LWD_ISO_PREFIX_RE.exec(trimmed);
-    if (isoMatch) {
-      year = Number(isoMatch[1]);
-      month = Number(isoMatch[2]);
-      day = Number(isoMatch[3]);
-    } else {
-      const dmyMatch = LWD_DMY_RE.exec(trimmed);
-      if (!dmyMatch) return null;
-      day = Number(dmyMatch[1]);
-      month = Number(dmyMatch[2]);
-      year = Number(dmyMatch[3]);
-    }
-  } else {
-    return null;
-  }
-
-  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
-    return null;
-  }
-  const dateUtc = new Date(Date.UTC(year, month - 1, day));
-  if (
-    dateUtc.getUTCFullYear() !== year ||
-    dateUtc.getUTCMonth() !== month - 1 ||
-    dateUtc.getUTCDate() !== day
-  ) {
-    return null;
-  }
+  const parts = parseCalendarDateParts(value);
+  if (!parts) return null;
+  const { year, month, day } = parts;
   const mm = String(month).padStart(2, '0');
   const dd = String(day).padStart(2, '0');
   return {
     iso: `${year}-${mm}-${dd}`,
     ddmmyyyy: `${dd}-${mm}-${year}`,
-    dateUtc,
+    dateUtc: new Date(Date.UTC(year, month - 1, day)),
   };
 }
 
@@ -505,61 +469,193 @@ export function resolveSkillExperience(questionText, skillExperienceYears = {}) 
   return null;
 }
 
+const CTC_NOUN_RE = /\b(?:ctc|salary|compensation|package|pay|component|amount|lpa)\b/i;
+const SPECIFIC_TOPIC_RE = /\b(?:in|with|on|using)\s+([a-z0-9.+#-]+(?:\s+[a-z0-9.+#-]+){0,2})/i;
+const GENERIC_EXP_TOPIC_RE = /^(?:years?|yrs?|months?|this\s+(?:role|field|domain|area|industry)|the\s+(?:role|field|domain|area|industry)|total|qa|testing|quality\s+assurance|software\s+testing|test\s+automation|automation\s+testing|sdet)\b/i;
+
+function hasSpecificSkillTopic(q, facts = null) {
+  if (facts?.skill_experience_years && typeof facts.skill_experience_years === 'object') {
+    const known = Object.keys(facts.skill_experience_years).some(skill =>
+      new RegExp(`(?<![a-z0-9])${escapeRegex(skill)}(?![a-z0-9])`, 'i').test(q),
+    );
+    if (known) return true;
+  }
+  const m = SPECIFIC_TOPIC_RE.exec(q);
+  return Boolean(m && !GENERIC_EXP_TOPIC_RE.test(m[1].trim()));
+}
+
+function expandCityAliases(cities) {
+  const expanded = new Set(
+    (Array.isArray(cities) ? cities : [cities])
+      .map(c => normalizeSpaces(c).toLowerCase())
+      .filter(Boolean),
+  );
+  if (expanded.has('bengaluru') || expanded.has('bangalore')) {
+    expanded.add('bengaluru');
+    expanded.add('bangalore');
+  }
+  return expanded;
+}
+
+function matchesAnyWord(text, words) {
+  for (const w of words) {
+    if (new RegExp(`(?<![a-z0-9])${escapeRegex(w)}(?![a-z0-9])`, 'i').test(text)) return true;
+  }
+  return false;
+}
+
+// Single canonical table driving fact resolution, option matching, and handover key inference.
+const CANONICAL_FACT_RULES = [
+  {
+    key: 'offer_ctc_lpa',
+    match: q => !NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q) && /\b(?:offer(?:ed)?\s*(?:in\s*hand\s*)?(?:ctc|salary|compensation|package|lpa)|(?:ctc|salary|package)\s*(?:of\s*)?(?:your\s*)?(?:current\s*)?offer)\b/i.test(q),
+  },
+  {
+    key: 'variable_ctc_lpa',
+    match: q => !NON_CURRENT_CTC_RE.test(q) && !NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q) && /\b(?:variable|bonus|incentive|performance\s*pay)\b/i.test(q) && CTC_NOUN_RE.test(q),
+  },
+  {
+    key: 'fixed_ctc_lpa',
+    match: q => !NON_CURRENT_CTC_RE.test(q) && !NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q) && /\b(?:fixed|base)\b/i.test(q) && CTC_NOUN_RE.test(q),
+  },
+  {
+    key: 'ctc_negotiable',
+    kind: 'yesno',
+    resolveText: false,
+    match: q => /\b(?:ctc|salary|compensation|package)\b.*\bnegotiab|\bnegotiab.*\b(?:ctc|salary|compensation|package)\b/i.test(q),
+  },
+  {
+    key: 'expected_ctc_lpa',
+    inferOnly: true,
+    match: q => !NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q) && /\b(?:expected|desired|target)\b/i.test(q) && CTC_NOUN_RE.test(q),
+  },
+  {
+    key: 'current_ctc_lpa',
+    inferOnly: true,
+    match: q => !NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q) && /\b(?:current|present|existing|total)\b/i.test(q) && CTC_NOUN_RE.test(q),
+  },
+  {
+    key: 'holding_offer',
+    kind: 'yesno',
+    match: q => /\b(?:holding\s+(?:any\s+)?offer|offer\s+in\s+hand|have\s+(?:any\s+)?(?:other\s+)?offer|any\s+existing\s+offer)\b/i.test(q),
+  },
+  {
+    key: 'min_negotiable_notice_days',
+    match: q => /\b(?:min(?:imum)?\s*(?:negotiable\s*)?notice|negotiated\s*notice|earliest\s*(?:possible\s*)?joining\s*(?:in\s*)?days|notice\s*(?:period\s*)?(?:after|with)\s*negotiation)\b/i.test(q),
+  },
+  {
+    key: 'notice_negotiable',
+    kind: 'yesno',
+    resolveText: false,
+    match: q => /\bnotice\b.*\bnegotiab|\bnegotiab.*\bnotice\b/i.test(q),
+  },
+  {
+    key: 'notice_end_date',
+    kind: 'date',
+    match: (q, forInference) => forInference
+      ? /\b(?:last\s*working\s*day|lwd|notice\s*end\s*date)\b/i.test(q)
+      : /\b(?:last\s*working\s*day|lwd|notice\s*end\s*date|joining\s*date|available\s*from)\b/i.test(q),
+  },
+  {
+    key: 'serving_notice',
+    kind: 'yesno',
+    match: (q, forInference) => forInference
+      ? /\b(?:serving\s*notice|have\s*you\s*resigned|currently\s*resigned)\b/i.test(q)
+      : /\b(?:currently\s*serving\s*notice|are\s*you\s*serving\s*notice|have\s*you\s*resigned|resigned\s*\?)\b/i.test(q),
+    matchOption: q => /\b(?:serving\s*notice|resigned)\b/i.test(q),
+  },
+  {
+    key: 'notice_days',
+    inferOnly: true,
+    match: q => /\bnotice\s*period\b|\bhow\s+soon\s+can\s+you\s+join\b|\bdays\s*(?:of\s*)?notice\b/i.test(q),
+  },
+  {
+    key: 'current_company',
+    aliases: ['current_employer'],
+    match: q => !/\b(?:previous|past|former|last)\b/i.test(q) && /\b(?:current\s*(?:company|employer|organi[sz]ation)|present\s*(?:company|employer|organi[sz]ation)|name\s+of\s+(?:your\s+)?current\s*(?:company|employer)|where\s+do\s+you\s+currently\s+work)\b/i.test(q),
+  },
+  {
+    key: 'current_title',
+    aliases: ['current_role'],
+    match: q => !/\b(?:previous|past|former|target|desired|expected)\b/i.test(q) && /\b(?:current\s*(?:job\s*)?(?:title|role|designation|position)|present\s*(?:job\s*)?(?:title|designation|role)|your\s+designation)\b/i.test(q),
+  },
+  {
+    key: 'phone',
+    aliases: ['mobile'],
+    match: q => /\b(?:phone|mobile|contact|whatsapp)\s*(?:no\.?|num(?:ber)?)?\b/i.test(q) && !/\b(?:email|linkedin|address|person|name)\b/i.test(q),
+  },
+  {
+    key: 'highest_degree',
+    kind: 'option',
+    match: q => /\b(?:highest\s*(?:education|degree|qualification)|educational?\s*qualification|degree\s*(?:held|completed))\b/i.test(q),
+  },
+  {
+    key: 'graduation_year',
+    match: q => /\b(?:graduation\s*year|year\s*of\s*(?:graduation|passing|completion)|passing\s*year|pass[\s-]*out\s*year|batch\s*year)\b/i.test(q),
+  },
+  {
+    key: 'college',
+    inferOnly: true,
+    match: q => /\b(?:college|university|institute|alma\s*mater)\b/i.test(q),
+  },
+  {
+    key: 'bgv_consent',
+    kind: 'yesno',
+    unsafeInference: true,
+    match: q => /\b(?:bgv|background\s*(?:verification|check))\b/i.test(q),
+  },
+  {
+    key: 'work_mode',
+    kind: 'option',
+    match: q => /\b(?:work\s*mode|work\s*type|preferred\s*work\s*arrangement|remote\s*or\s*hybrid|wfo|wfh)\b/i.test(q),
+    matchOption: q => /\b(?:work\s*mode|work\s*arrangement|remote|hybrid|onsite|work\s*from\s*office)\b/i.test(q),
+  },
+  {
+    key: 'shift_flexible',
+    kind: 'yesno',
+    unsafeInference: true,
+    match: q => /\b(?:rotational(?:\s*shift)?|night\s*shift|flexible\s*with\s*shift|shift\s*timings?)\b/i.test(q),
+  },
+  {
+    key: 'willing_to_relocate',
+    inferOnly: true,
+    match: q => /\b(?:willing\s+to\s+relocat(?:e|ion)|open\s+to\s+relocat(?:e|ion)|relocat(?:e|ing|ion)\s*\?)\b/i.test(q),
+  },
+  {
+    key: 'city',
+    inferOnly: true,
+    match: q => /\b(?:current\s*(?:city|location)|present\s*(?:city|location)|where\s+are\s+you\s+(?:currently\s+)?(?:based|located))\b/i.test(q),
+  },
+  {
+    key: 'relevant_experience_years',
+    match: (q, _forInference, facts) => /\b(?:relevant\s+(?:years?\s*(?:of\s*)?)?(?:work\s*)?experience|years?\s*(?:of\s*)?relevant\s*(?:work\s*)?experience)\b/i.test(q) && !hasSpecificSkillTopic(q, facts),
+  },
+  {
+    key: 'experience_years',
+    inferOnly: true,
+    match: (q, _forInference, facts) => /\b(?:total\s*(?:years?\s*(?:of\s*)?)?(?:work\s*|it\s*|professional\s*)?experience|years?\s*of\s*(?:total\s*)?(?:work\s*|professional\s*)?experience)\b/i.test(q) && !hasSpecificSkillTopic(q, facts),
+  },
+  { key: 'linkedin_url', match: q => /\blinkedin\b/i.test(q) },
+  { key: 'github_url', match: q => /\bgithub\b/i.test(q) },
+  {
+    key: 'portfolio_url',
+    aliases: ['website_url'],
+    match: q => /\b(?:portfolio|personal\s*website|website\s*url)\b/i.test(q),
+  },
+];
+
+function readFactValue(facts, rule) {
+  const keys = [rule.key, ...(rule.aliases || [])];
+  for (const k of keys) {
+    const val = facts?.[k];
+    if (val != null && String(val).trim() !== '') return val;
+  }
+  return null;
+}
+
 export function resolveExtendedDeterministicFact(questionText, facts = {}, { nowMs = Date.now() } = {}) {
   const q = normalizeSpaces(questionText).toLowerCase();
   if (!q || !facts || typeof facts !== 'object') return null;
-
-  const isLpaNumericCurrentCtc = !NON_CURRENT_CTC_RE.test(q) && !NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q);
-
-  // Offer CTC in hand (check BEFORE generic current/expected CTC)
-  if (!NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q) &&
-      /\b(?:offer(?:ed)?\s*(?:in\s*hand\s*)?(?:ctc|salary|compensation|package|lpa)|(?:ctc|salary|package)\s*(?:of\s*)?(?:your\s*)?(?:current\s*)?offer)\b/i.test(q) &&
-      facts.offer_ctc_lpa != null && String(facts.offer_ctc_lpa).trim() !== '') {
-    return String(facts.offer_ctc_lpa);
-  }
-
-  // Variable / bonus component of CTC (check BEFORE generic current/expected CTC)
-  if (isLpaNumericCurrentCtc &&
-      /\b(?:variable|bonus|incentive|performance\s*pay)\b/i.test(q) &&
-      /\b(?:ctc|salary|compensation|package|pay|component|amount|lpa)\b/i.test(q) &&
-      facts.variable_ctc_lpa != null && String(facts.variable_ctc_lpa).trim() !== '') {
-    return String(facts.variable_ctc_lpa);
-  }
-
-  // Fixed / base component of CTC
-  if (isLpaNumericCurrentCtc &&
-      /\b(?:fixed|base)\b/i.test(q) &&
-      /\b(?:ctc|salary|compensation|package|pay|component|lpa)\b/i.test(q) &&
-      facts.fixed_ctc_lpa != null && String(facts.fixed_ctc_lpa).trim() !== '') {
-    return String(facts.fixed_ctc_lpa);
-  }
-
-  // Holding another offer (Yes/No)
-  if (/\b(?:holding\s+(?:any\s+)?offer|offer\s+in\s+hand|have\s+(?:any\s+)?(?:other\s+)?offer|any\s+existing\s+offer)\b/i.test(q) &&
-      facts.holding_offer != null && String(facts.holding_offer).trim() !== '') {
-    const yn = parseExplicitYesNo(facts.holding_offer);
-    return yn === 'yes' ? 'Yes' : yn === 'no' ? 'No' : String(facts.holding_offer).trim();
-  }
-
-  // Minimum negotiable notice days (check BEFORE generic notice period)
-  if (/\b(?:min(?:imum)?\s*(?:negotiable\s*)?notice|negotiated\s*notice|earliest\s*(?:possible\s*)?joining\s*(?:in\s*)?days|notice\s*(?:period\s*)?(?:after|with)\s*negotiation)\b/i.test(q) &&
-      facts.min_negotiable_notice_days != null && String(facts.min_negotiable_notice_days).trim() !== '') {
-    return String(facts.min_negotiable_notice_days);
-  }
-
-  // Last working day / notice end date
-  if (/\b(?:last\s*working\s*day|lwd|notice\s*end\s*date|joining\s*date|available\s*from)\b/i.test(q) &&
-      facts.notice_end_date) {
-    const parsed = parseLwdDate(facts.notice_end_date);
-    return parsed ? parsed.iso : String(facts.notice_end_date);
-  }
-
-  // Serving notice / resigned status
-  if (/\b(?:currently\s*serving\s*notice|are\s*you\s*serving\s*notice|have\s*you\s*resigned|resigned\s*\?)\b/i.test(q) &&
-      facts.serving_notice != null && String(facts.serving_notice).trim() !== '') {
-    const yn = parseExplicitYesNo(facts.serving_notice);
-    return yn === 'yes' ? 'Yes' : yn === 'no' ? 'No' : String(facts.serving_notice);
-  }
 
   // Remaining notice period days derived from LWD when serving notice
   if (/\b(?:remaining\s*notice|notice\s*(?:period\s*)?(?:remaining|left)|days\s*(?:left|remaining)\s*(?:in\s*)?notice)\b/i.test(q) &&
@@ -569,79 +665,10 @@ export function resolveExtendedDeterministicFact(questionText, facts = {}, { now
     if (remaining !== null) return String(remaining);
   }
 
-  // Current company / employer
-  if (!/\b(?:previous|past|former|last)\b/i.test(q) &&
-      /\b(?:current\s*(?:company|employer|organi[sz]ation)|present\s*(?:company|employer|organi[sz]ation)|name\s+of\s+(?:your\s+)?current\s*(?:company|employer)|where\s+do\s+you\s+currently\s+work)\b/i.test(q)) {
-    const company = facts.current_company ?? facts.current_employer;
-    if (company != null && String(company).trim() !== '') return String(company).trim();
-  }
-
-  // Current title / designation
-  if (!/\b(?:previous|past|former|target|desired|expected)\b/i.test(q) &&
-      /\b(?:current\s*(?:job\s*)?(?:title|role|designation|position)|present\s*(?:job\s*)?(?:title|designation|role)|your\s+designation)\b/i.test(q)) {
-    const title = facts.current_title ?? facts.current_role;
-    if (title != null && String(title).trim() !== '') return String(title).trim();
-  }
-
-  // Phone / mobile / WhatsApp number
-  if (/\b(?:phone|mobile|contact|whatsapp)\s*(?:no\.?|num(?:ber)?)?\b/i.test(q) &&
-      !/\b(?:email|linkedin|address|person|name)\b/i.test(q)) {
-    const phone = facts.phone ?? facts.mobile;
-    if (phone != null && String(phone).trim() !== '') return String(phone).trim();
-  }
-
-  // Highest degree / qualification
-  if (/\b(?:highest\s*(?:education|degree|qualification)|educational?\s*qualification|degree\s*(?:held|completed))\b/i.test(q) &&
-      facts.highest_degree != null && String(facts.highest_degree).trim() !== '') {
-    return String(facts.highest_degree).trim();
-  }
-
-  // Graduation / passing year
-  if (/\b(?:graduation\s*year|year\s*of\s*(?:graduation|passing|completion)|passing\s*year|pass[\s-]*out\s*year|batch\s*year)\b/i.test(q) &&
-      facts.graduation_year != null && String(facts.graduation_year).trim() !== '') {
-    return String(facts.graduation_year).trim();
-  }
-
-  // Explicit BGV consent (NEVER guessed when unset!)
-  if (/\b(?:bgv|background\s*(?:verification|check))\b/i.test(q) &&
-      facts.bgv_consent != null && String(facts.bgv_consent).trim() !== '') {
-    const yn = parseExplicitYesNo(facts.bgv_consent);
-    if (yn === 'yes') return 'Yes';
-    if (yn === 'no') return 'No';
-  }
-
-  // Preferred work mode
-  if (/\b(?:work\s*mode|work\s*type|preferred\s*work\s*arrangement|remote\s*or\s*hybrid|wfo|wfh)\b/i.test(q) &&
-      facts.work_mode) {
-    return String(facts.work_mode);
-  }
-
-  // Shift flexibility
-  if (/\b(?:rotational\s*shift|night\s*shift|flexible\s*with\s*shift|shift\s*timings?)\b/i.test(q) &&
-      facts.shift_flexible) {
-    return String(facts.shift_flexible);
-  }
-
   // Explicit skill experience (handles CamelCase glued phrases and safe canonical aliases)
   if (!/\brelevant\b/i.test(q) && facts.skill_experience_years && typeof facts.skill_experience_years === 'object') {
     const skillYears = resolveSkillExperience(questionText, facts.skill_experience_years);
     if (skillYears !== null) return skillYears;
-  }
-
-  // Relevant experience specifically (skip when a specific named skill or unknown skill/topic is asked)
-  if (/\b(?:relevant\s+(?:years?\s*(?:of\s*)?)?(?:work\s*)?experience|years?\s*(?:of\s*)?relevant\s*(?:work\s*)?experience)\b/i.test(q) &&
-      facts.relevant_experience_years != null && String(facts.relevant_experience_years).trim() !== '') {
-    const hasSpecificSkill = facts.skill_experience_years && typeof facts.skill_experience_years === 'object'
-      && Object.keys(facts.skill_experience_years).some(skill => {
-        const escaped = escapeRegex(skill);
-        return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(q);
-      });
-    const topicMatch = /\b(?:in|with|on|using)\s+([a-z0-9.+#-]+(?:\s+[a-z0-9.+#-]+){0,2})/i.exec(q);
-    const genericTopicRe = /^(?:years?|yrs?|months?|this\s+(?:role|field|domain|area|industry)|the\s+(?:role|field|domain|area|industry)|qa|testing|quality\s+assurance|software\s+testing|test\s+automation|automation\s+testing|sdet)\b/i;
-    const hasUnknownSpecificTopic = Boolean(topicMatch && !genericTopicRe.test(topicMatch[1].trim()));
-    if (!hasSpecificSkill && !hasUnknownSpecificTopic) {
-      return String(facts.relevant_experience_years);
-    }
   }
 
   // Preferred locations list
@@ -652,16 +679,23 @@ export function resolveExtendedDeterministicFact(questionText, facts = {}, { now
     if (locs) return locs.join(', ');
   }
 
-  // LinkedIn / GitHub / Portfolio URLs
-  if (/\blinkedin\b/i.test(q) && facts.linkedin_url) {
-    return String(facts.linkedin_url);
-  }
-  if (/\bgithub\b/i.test(q) && facts.github_url) {
-    return String(facts.github_url);
-  }
-  if (/\b(?:portfolio|personal\s*website|website\s*url)\b/i.test(q)) {
-    const portfolio = facts.portfolio_url ?? facts.website_url;
-    if (portfolio != null && String(portfolio).trim() !== '') return String(portfolio).trim();
+  for (const rule of CANONICAL_FACT_RULES) {
+    if (rule.inferOnly || rule.resolveText === false) continue;
+    if (!rule.match(q, false, facts)) continue;
+    const raw = readFactValue(facts, rule);
+    if (raw === null) continue;
+    if (rule.kind === 'date') {
+      const parsed = parseLwdDate(raw);
+      return parsed ? parsed.iso : String(raw);
+    }
+    if (rule.kind === 'yesno') {
+      const yn = parseExplicitYesNo(raw);
+      if (yn === 'yes') return 'Yes';
+      if (yn === 'no') return 'No';
+      if (rule.unsafeInference) continue;
+      return String(raw).trim();
+    }
+    return String(raw).trim();
   }
 
   return null;
@@ -692,23 +726,13 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
       !/\band\b.*\b(?:on-?site|onsite|in-?office|in-?person|hybrid|shift|travel|commut|work\s+from(?:\s+office)?)\b/i.test(q) &&
       facts.willing_to_relocate != null) {
     const yn = parseExplicitYesNo(facts.willing_to_relocate);
-    const candCity = normalizeSpaces(facts.city).toLowerCase();
-    const candCityAliases = new Set(candCity ? [candCity] : []);
-    if (candCityAliases.has('bengaluru') || candCityAliases.has('bangalore')) {
-      candCityAliases.add('bengaluru');
-      candCityAliases.add('bangalore');
-    }
+    const candCityAliases = expandCityAliases(facts.city);
     const alreadyLivingOptRe = /\b(?:already\s+(?:live|reside|based|located|in)|currently\s+(?:residing|living|based|located))\b/i;
-    const candidateLivesInQuestionCity = candCityAliases.size > 0 && [...candCityAliases].some(c =>
-      new RegExp(`(?<![a-z0-9])${escapeRegex(c)}(?![a-z0-9])`, 'i').test(q),
-    );
+    const candidateLivesInQuestionCity = candCityAliases.size > 0 && matchesAnyWord(q, candCityAliases);
     const filteredOptions = normalizedOptions.filter(opt => {
       if (!alreadyLivingOptRe.test(opt)) return true;
       if (candCityAliases.size === 0) return false;
-      const optMatchesCandCity = [...candCityAliases].some(c =>
-        new RegExp(`(?<![a-z0-9])${escapeRegex(c)}(?![a-z0-9])`, 'i').test(opt),
-      );
-      if (optMatchesCandCity) return true;
+      if (matchesAnyWord(opt, candCityAliases)) return true;
       // Generic "Yes, currently residing" without a named city only applies when the question asks about the candidate's current city
       const optNamesOtherLocation = /\b(?:in|at|to)\s+[a-z]{3,}/i.test(opt);
       return candidateLivesInQuestionCity && !optNamesOtherLocation;
@@ -723,22 +747,12 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
     if (yn === 'yes') {
       const namesTargetDestination = /\b(?:relocat(?:e|ing|ion)|moving)\s+(?:to|in|for)\s+[a-z]/i.test(q);
       if (!namesTargetDestination) return filteredYes ? [filteredYes] : null;
-      const allowedCities = [
+      const expandedCities = expandCityAliases([
         facts.city,
         ...(Array.isArray(facts.relocation_cities) ? facts.relocation_cities : []),
         ...(Array.isArray(facts.preferred_locations) ? facts.preferred_locations : []),
-      ]
-        .map(c => normalizeSpaces(c).toLowerCase())
-        .filter(Boolean);
-      const expandedCities = new Set(allowedCities);
-      if (expandedCities.has('bengaluru') || expandedCities.has('bangalore')) {
-        expandedCities.add('bengaluru');
-        expandedCities.add('bangalore');
-      }
-      const matchedCity = [...expandedCities].some(city =>
-        new RegExp(`(?<![a-z0-9])${escapeRegex(city)}(?![a-z0-9])`, 'i').test(q),
-      );
-      return (matchedCity && filteredYes) ? [filteredYes] : null;
+      ]);
+      return (matchesAnyWord(q, expandedCities) && filteredYes) ? [filteredYes] : null;
     }
     return null;
   }
@@ -789,93 +803,44 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
 
   // Yes/No option handling for explicit boolean/Yes-No candidate facts
   if (normalizedOptions.length === 2 && hasYes && hasNo) {
-    if (/\b(?:serving\s*notice|resigned)\b/i.test(q) && facts.serving_notice != null) {
-      const yn = parseExplicitYesNo(facts.serving_notice);
-      if (yn === 'yes') return [hasYes];
-      if (yn === 'no') return [hasNo];
-      return null;
-    }
-    if (/\b(?:holding\s+(?:any\s+)?offer|offer\s+in\s+hand|have\s+(?:any\s+)?(?:other\s+)?offer|any\s+existing\s+offer)\b/i.test(q) &&
-        facts.holding_offer != null) {
-      const yn = parseExplicitYesNo(facts.holding_offer);
-      if (yn === 'yes') return [hasYes];
-      if (yn === 'no') return [hasNo];
-      return null;
-    }
-    if (/\b(?:bgv|background\s*(?:verification|check))\b/i.test(q) && facts.bgv_consent != null) {
-      const yn = parseExplicitYesNo(facts.bgv_consent);
-      if (yn === 'yes') return [hasYes];
-      if (yn === 'no') return [hasNo];
-      return null;
-    }
-    if (/\b(?:rotational|night\s*shift|shift\s*timings?)\b/i.test(q) && facts.shift_flexible != null) {
-      const yn = parseExplicitYesNo(facts.shift_flexible);
-      if (yn === 'yes') return [hasYes];
-      if (yn === 'no') return [hasNo];
-      return null;
-    }
     if (/\b(?:currently\s+residing|residing\s+in)\b/i.test(q)) {
       const hasOrRelocate = /\bor\b.*\bwilling\s+to\s+relocat(?:e|ing|ion)\b/i.test(q);
-      const candCity = normalizeSpaces(facts.city).toLowerCase();
-      const cityAliases = new Set(candCity ? [candCity] : []);
-      if (cityAliases.has('bengaluru') || cityAliases.has('bangalore')) {
-        cityAliases.add('bengaluru');
-        cityAliases.add('bangalore');
-      }
-      const inCurrentCity = [...cityAliases].some(c =>
-        new RegExp(`(?<![a-z0-9])${escapeRegex(c)}(?![a-z0-9])`, 'i').test(q),
-      );
-      if (!hasOrRelocate) {
-        return inCurrentCity ? [hasYes] : null;
-      }
+      const inCurrentCity = matchesAnyWord(q, expandCityAliases(facts.city));
+      if (!hasOrRelocate) return inCurrentCity ? [hasYes] : null;
       if (inCurrentCity) return [hasYes];
       const yn = parseExplicitYesNo(facts.willing_to_relocate);
       if (yn === 'no') return [hasNo];
       if (yn === 'yes') {
-        const allowedCities = [
+        const expandedCities = expandCityAliases([
           facts.city,
           ...(Array.isArray(facts.relocation_cities) ? facts.relocation_cities : []),
           ...(Array.isArray(facts.preferred_locations) ? facts.preferred_locations : []),
-        ]
-          .map(c => normalizeSpaces(c).toLowerCase())
-          .filter(Boolean);
-        const expandedCities = new Set(allowedCities);
-        if (expandedCities.has('bengaluru') || expandedCities.has('bangalore')) {
-          expandedCities.add('bengaluru');
-          expandedCities.add('bangalore');
-        }
-        const matchedCity = [...expandedCities].some(city =>
-          new RegExp(`(?<![a-z0-9])${escapeRegex(city)}(?![a-z0-9])`, 'i').test(q),
-        );
-        return matchedCity ? [hasYes] : null;
+        ]);
+        return matchesAnyWord(q, expandedCities) ? [hasYes] : null;
       }
       return null;
     }
-    if (/\bnotice\b.*\bnegotiab|\bnegotiab.*\bnotice\b/i.test(q) && facts.notice_negotiable != null) {
-      const yn = parseExplicitYesNo(facts.notice_negotiable);
-      if (yn === 'yes') return [hasYes];
-      if (yn === 'no') return [hasNo];
-      return null;
-    }
-    if (/\b(?:ctc|salary|compensation|package)\b.*\bnegotiab|\bnegotiab.*\b(?:ctc|salary|compensation|package)\b/i.test(q) &&
-        facts.ctc_negotiable != null) {
-      const yn = parseExplicitYesNo(facts.ctc_negotiable);
+    for (const rule of CANONICAL_FACT_RULES) {
+      if (rule.kind !== 'yesno') continue;
+      const matched = rule.matchOption ? rule.matchOption(q) : rule.match(q, false, facts);
+      if (!matched) continue;
+      const raw = readFactValue(facts, rule);
+      if (raw === null) return null;
+      const yn = parseExplicitYesNo(raw);
       if (yn === 'yes') return [hasYes];
       if (yn === 'no') return [hasNo];
       return null;
     }
   }
 
-  // Highest degree / qualification dropdown/radio matching
-  if (/\b(?:highest\s*(?:education|degree|qualification)|educational?\s*qualification)\b/i.test(q) &&
-      facts.highest_degree) {
-    const match = matchOptionValue(facts.highest_degree, normalizedOptions);
-    if (match) return [match];
-  }
-
-  // Work mode options (Remote / Hybrid / Onsite / Work from office)
-  if (/\b(?:work\s*mode|work\s*arrangement|remote|hybrid|onsite|work\s*from\s*office)\b/i.test(q) && facts.work_mode) {
-    const match = matchOptionValue(facts.work_mode, normalizedOptions);
+  // Option-matched canonical facts (highest_degree, work_mode)
+  for (const rule of CANONICAL_FACT_RULES) {
+    if (rule.kind !== 'option') continue;
+    const matched = rule.matchOption ? rule.matchOption(q) : rule.match(q, false, facts);
+    if (!matched) continue;
+    const raw = readFactValue(facts, rule);
+    if (!raw) continue;
+    const match = matchOptionValue(raw, normalizedOptions);
     if (match) return [match];
   }
 
@@ -924,111 +889,10 @@ const UNSAFE_HANDOVER_FACT_RE =
 export function inferCanonicalFactKey(questionText) {
   const q = normalizeSpaces(questionText).toLowerCase();
   if (!q || UNSAFE_HANDOVER_FACT_RE.test(q)) return null;
-
-  // Notice & LWD
-  if (/\b(?:last\s*working\s*day|lwd|notice\s*end\s*date)\b/i.test(q)) {
-    return 'notice_end_date';
+  for (const rule of CANONICAL_FACT_RULES) {
+    if (rule.unsafeInference) continue;
+    if (rule.match(q, true, null)) return rule.key;
   }
-  if (/\b(?:serving\s*notice|have\s*you\s*resigned|currently\s*resigned)\b/i.test(q)) {
-    return 'serving_notice';
-  }
-  if (/\b(?:min(?:imum)?\s*(?:negotiable\s*)?notice|negotiated\s*notice|earliest\s*(?:possible\s*)?joining\s*(?:in\s*)?days)\b/i.test(q)) {
-    return 'min_negotiable_notice_days';
-  }
-  if (/\bnotice\b.*\bnegotiab|\bnegotiab.*\bnotice\b/i.test(q)) {
-    return 'notice_negotiable';
-  }
-  if (/\bnotice\s*period\b|\bhow\s+soon\s+can\s+you\s+join\b|\bdays\s*(?:of\s*)?notice\b/i.test(q)) {
-    return 'notice_days';
-  }
-
-  // Offers & Compensation
-  if (/\b(?:offer(?:ed)?\s*(?:in\s*hand\s*)?(?:ctc|salary|compensation|package|lpa)|(?:ctc|salary|package)\s*(?:of\s*)?(?:your\s*)?(?:current\s*)?offer)\b/i.test(q) &&
-      !NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q)) {
-    return 'offer_ctc_lpa';
-  }
-  if (/\b(?:holding\s+(?:any\s+)?offer|offer\s+in\s+hand|have\s+(?:any\s+)?(?:other\s+)?offer|any\s+existing\s+offer)\b/i.test(q)) {
-    return 'holding_offer';
-  }
-  if (/\b(?:ctc|salary|compensation|package)\b.*\bnegotiab|\bnegotiab.*\b(?:ctc|salary|compensation|package)\b/i.test(q)) {
-    return 'ctc_negotiable';
-  }
-  if (!NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q)) {
-    if (!NON_CURRENT_CTC_RE.test(q) &&
-        /\b(?:variable|bonus|incentive|performance\s*pay)\b/i.test(q) &&
-        /\b(?:ctc|salary|compensation|package|pay|component|amount|lpa)\b/i.test(q)) {
-      return 'variable_ctc_lpa';
-    }
-    if (!NON_CURRENT_CTC_RE.test(q) &&
-        /\b(?:fixed|base)\b/i.test(q) &&
-        /\b(?:ctc|salary|compensation|package|pay|component|lpa)\b/i.test(q)) {
-      return 'fixed_ctc_lpa';
-    }
-    if (/\b(?:expected|desired|target)\b/i.test(q) &&
-        /\b(?:ctc|salary|compensation|package|lpa)\b/i.test(q)) {
-      return 'expected_ctc_lpa';
-    }
-    if (/\b(?:current|present|existing|total)\b/i.test(q) &&
-        /\b(?:ctc|salary|compensation|package|lpa)\b/i.test(q)) {
-      return 'current_ctc_lpa';
-    }
-  }
-
-  // Location & Work Mode
-  if (/\b(?:willing\s+to\s+relocat(?:e|ion)|open\s+to\s+relocat(?:e|ion)|relocat(?:e|ing|ion)\s*\?)\b/i.test(q)) {
-    return 'willing_to_relocate';
-  }
-  if (/\b(?:work\s*mode|work\s*arrangement|preferred\s*work\s*type|remote\s*or\s*hybrid)\b/i.test(q)) {
-    return 'work_mode';
-  }
-  if (/\b(?:current\s*(?:city|location)|present\s*(?:city|location)|where\s+are\s+you\s+(?:currently\s+)?(?:based|located))\b/i.test(q)) {
-    return 'city';
-  }
-
-  // Experience (skip skill-specific questions so we never overwrite total/relevant YoE!)
-  const hasSpecificSkillTopic = /\b(?:in|with|on|using)\s+[a-z0-9.+#-]+/i.test(q) &&
-    !/\b(?:in|with|on|using)\s+(?:years?|yrs?|months?|this\s+(?:role|field|domain)|the\s+(?:role|field|domain)|total)\b/i.test(q);
-  if (!hasSpecificSkillTopic) {
-    if (/\b(?:relevant\s+(?:years?\s*(?:of\s*)?)?(?:work\s*)?experience|years?\s*(?:of\s*)?relevant\s*(?:work\s*)?experience)\b/i.test(q)) {
-      return 'relevant_experience_years';
-    }
-    if (/\b(?:total\s*(?:years?\s*(?:of\s*)?)?(?:work\s*|it\s*|professional\s*)?experience|years?\s*of\s*(?:total\s*)?(?:work\s*|professional\s*)?experience)\b/i.test(q)) {
-      return 'experience_years';
-    }
-  }
-
-  // Identity, Education & Links
-  if (!/\b(?:previous|past|former|last)\b/i.test(q) &&
-      /\b(?:current\s*(?:company|employer|organi[sz]ation)|present\s*(?:company|employer|organi[sz]ation)|where\s+do\s+you\s+currently\s+work)\b/i.test(q)) {
-    return 'current_company';
-  }
-  if (!/\b(?:previous|past|former|target|desired|expected)\b/i.test(q) &&
-      /\b(?:current\s*(?:job\s*)?(?:title|role|designation|position)|present\s*(?:job\s*)?(?:title|designation|role)|your\s+designation)\b/i.test(q)) {
-    return 'current_title';
-  }
-  if (/\b(?:phone|mobile|contact|whatsapp)\s*(?:no\.?|num(?:ber)?)?\b/i.test(q) &&
-      !/\b(?:email|linkedin|address|person|name)\b/i.test(q)) {
-    return 'phone';
-  }
-  if (/\b(?:highest\s*(?:education|degree|qualification)|educational?\s*qualification)\b/i.test(q)) {
-    return 'highest_degree';
-  }
-  if (/\b(?:graduation\s*year|year\s*of\s*(?:graduation|passing|completion)|passing\s*year|pass[\s-]*out\s*year)\b/i.test(q)) {
-    return 'graduation_year';
-  }
-  if (/\b(?:college|university|institute|alma\s*mater)\b/i.test(q)) {
-    return 'college';
-  }
-  if (/\blinkedin\b/i.test(q)) {
-    return 'linkedin_url';
-  }
-  if (/\bgithub\b/i.test(q)) {
-    return 'github_url';
-  }
-  if (/\b(?:portfolio|personal\s*website|website\s*url)\b/i.test(q)) {
-    return 'portfolio_url';
-  }
-
   return null;
 }
 
@@ -1280,7 +1144,7 @@ export function matchesJobFilters(job, filters = {}, { nowMs = Date.now() } = {}
   }
 
   // Past-dated walk-in / virtual interview drive check
-  if (filters.skip_past_interview_dates === true && hasPastInterviewDate(`${title} ${bodySnippet}`)) {
+  if (filters.skip_past_interview_dates === true && hasPastInterviewDate(`${title} ${bodySnippet}`, nowMs)) {
     return { allowed: false, reason: 'past_dated_interview_drive' };
   }
 

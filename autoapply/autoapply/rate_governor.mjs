@@ -319,6 +319,7 @@ export class PortalRateGovernor {
     const afterMs = this._now();
     if (portal.state === 'backing_off' && afterMs >= portal.cooldownUntil) {
       portal.state = 'closed';
+      portal.consecutive429s = 0;
       portal.lastUpdatedAt = afterMs;
     }
   }
@@ -393,6 +394,7 @@ export class PortalRateGovernor {
     portal.lastUpdatedAt = acquiredAt;
     if (portal.state === 'backing_off' && acquiredAt >= portal.cooldownUntil) {
       portal.state = 'closed';
+      portal.consecutive429s = 0;
     }
     return acquiredAt;
   }

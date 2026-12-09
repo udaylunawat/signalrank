@@ -5,7 +5,12 @@ import {
   isAttemptKeyBlocked,
   upsertAssistedAtsQueueItems,
 } from '../pilot_guard.mjs';
-import { classifyAtsDestination } from './hiringcafe.mjs';
+import {
+  classifyAtsDestination,
+  closedAssistedFromLedger,
+  normalizeApplyUrl,
+  seenKeysFromLedger,
+} from './hiringcafe.mjs';
 import { normalize } from './_shared.mjs';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
@@ -34,47 +39,6 @@ export function buildOpeningsFirstSearchUrl({
     url.searchParams.set('page', String(page));
   }
   return url.toString();
-}
-
-function normalizeApplyUrl(raw) {
-  const s = String(raw ?? '').trim();
-  if (!s) return '';
-  try {
-    const u = new URL(s);
-    u.hash = '';
-    return u.toString().replace(/\/+$/, '').toLowerCase();
-  } catch {
-    return s.replace(/\/+$/, '').toLowerCase();
-  }
-}
-
-function seenKeysFromLedger(ledger) {
-  const seen = new Set();
-  if (!ledger || typeof ledger !== 'object') return seen;
-  for (const collection of [ledger.attempts, ledger.jobs, ledger.submissions]) {
-    if (!Array.isArray(collection)) continue;
-    for (const item of collection) {
-      if (item?.key) seen.add(String(item.key));
-      if (item?.source_key) seen.add(String(item.source_key));
-      if (item?.canonical_key) seen.add(String(item.canonical_key));
-    }
-  }
-  return seen;
-}
-
-function closedAssistedFromLedger(ledger) {
-  const closedKeys = new Set();
-  const closedUrls = new Set();
-  if (Array.isArray(ledger?.assisted_ats_queue)) {
-    for (const entry of ledger.assisted_ats_queue) {
-      if (entry?.status === 'applied_manual' || entry?.status === 'dismissed') {
-        if (entry.key) closedKeys.add(String(entry.key));
-        const normUrl = normalizeApplyUrl(entry.apply_url);
-        if (normUrl) closedUrls.add(normUrl);
-      }
-    }
-  }
-  return { closedKeys, closedUrls };
 }
 
 function isUrlPermittedForIngestion(rawUrl, { allowLoopback = false } = {}) {

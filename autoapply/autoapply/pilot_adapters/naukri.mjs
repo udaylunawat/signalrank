@@ -13,20 +13,20 @@ import { computeFactKeysHash } from '../openrouter_cache.mjs';
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
-  getCachedIdentity,
-  getPortalIdentitySessionEntry,
   invalidateCachedIdentity,
   invalidatePortalIdentityInSession,
-  isPortalIdentityVerifiedInSession,
   markPortalIdentityVerifiedInSession,
+  matchYearsToBucket,
   normalize,
   pauseForHumanGate,
+  recordAttemptFailure,
   resolveControlWithLadder,
   reviewedResume,
   setCachedIdentity,
   shouldReuseSharedProfileResume,
   validatePilotRun,
   verifyExpectedHeading,
+  verifyPortalIdentityWithCache,
   verifyPortalProfileIdentity,
   writeAdapterEvidence,
 } from './_shared.mjs';
@@ -347,35 +347,6 @@ function matchOptionByLabel(options, wanted) {
   if (exact) return exact;
   const wordRe = new RegExp(`(?<![a-z0-9])${escapeRegex(wantedLow)}(?![a-z0-9])`, 'i');
   return options.find(o => wordRe.test(normalize(o.label))) || null;
-}
-
-function matchYearsToBucket(numYears, normalizedOptions) {
-  const num = Number(numYears);
-  if (!Number.isFinite(num) || num < 0 || !Array.isArray(normalizedOptions) || normalizedOptions.length === 0) {
-    return null;
-  }
-  const parsedBuckets = normalizedOptions.map(label => {
-    const low = label.toLowerCase();
-    if (/no experience|not much|none|fresher/i.test(low)) return { label, min: 0, max: 0.49 };
-    const lt = /^(?:<|less than|below|under)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
-    if (lt) return { label, min: 0, max: Number(lt[1]) - 0.01 };
-    const upto = /^(?:<=|up\s*to|upto|max(?:imum)?)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
-    if (upto) return { label, min: 0, max: Number(upto[1]) };
-    const gtStrict = /^(?:>|more than|above|over)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
-    if (gtStrict) return { label, min: Number(gtStrict[1]) + 0.01, max: Infinity };
-    const gtPlus = /^(?:>=|at\s*least|minimum)?\s*(\d+(?:\.\d+)?)\s*\+\s*(?:years?|yrs?)\b/i.exec(low);
-    if (gtPlus) return { label, min: Number(gtPlus[1]), max: Infinity };
-    const rng = /(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
-    if (rng) return { label, min: Number(rng[1]), max: Number(rng[2]) };
-    return null;
-  }).filter(Boolean);
-
-  const exact = parsedBuckets.filter(b => num >= b.min && num <= b.max);
-  if (exact.length > 0) {
-    exact.sort((a, b) => b.min - a.min);
-    return exact[0].label;
-  }
-  return null;
 }
 
 export function matchCtcToBucket(ctcLpa, normalizedOptions) {
@@ -817,13 +788,18 @@ async function snapshotChatbotState(page) {
           .filter(Boolean)
       : [];
 
+    for (const stale of drawer.querySelectorAll('[data-autoapply-input-idx]')) {
+      stale.removeAttribute('data-autoapply-input-idx');
+    }
     const textInputs = [...drawer.querySelectorAll('input[type="text"], input[type="number"], textarea, [contenteditable="true"]')]
       .filter(isVisible)
       .map((el, index) => {
+        el.setAttribute('data-autoapply-input-idx', String(index));
         const isEditableDiv = el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA';
         return {
           index,
           tag: el.tagName,
+          inputType: (el.getAttribute('type') || '').toLowerCase(),
           isEditableDiv,
           placeholder: el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || '',
           value: isEditableDiv ? norm(el.innerText) : norm(el.value),
@@ -945,16 +921,23 @@ async function resolveWithOpenRouterIfConfigured(questionText, controlType, opti
   return null;
 }
 
-async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, timeout = 5000 } = {}) {
-  await page.waitForFunction(({
-    prevCount,
-    prevSig,
+async function waitForNaukriDrawerOrConfirmation(page, {
+  mode = 'step_update',
+  prevBotMsgCount = 0,
+  prevSignature = '',
+  timeout = 5000,
+  polling = 15,
+} = {}) {
+  return page.waitForFunction(({
     primarySel,
     fallbackSel,
     controlSel,
     nonAppTextPattern,
     nonAppAttrPattern,
     preexistingAttr,
+    mode: waitMode,
+    prevCount,
+    prevSig,
   }) => {
     if (/\/myapply\/saveApply/i.test(location.pathname)) return true;
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -977,19 +960,14 @@ async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, 
       }
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return false;
-      if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) {
-        return false;
-      }
-      return true;
+      return !(rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight);
     };
     const isExcludedNonAppDialog = el => {
       if (!el) return true;
       const id = String(el.id || '');
       const cls = typeof el.className === 'string' ? el.className : String(el.getAttribute?.('class') || '');
       const ariaLabel = String(el.getAttribute?.('aria-label') || '');
-      if (nonAppAttrRe.test(id) || nonAppAttrRe.test(cls) || nonAppAttrRe.test(ariaLabel)) {
-        return true;
-      }
+      if (nonAppAttrRe.test(id) || nonAppAttrRe.test(cls) || nonAppAttrRe.test(ariaLabel)) return true;
       return nonAppTextRe.test(norm(el.innerText || el.textContent));
     };
     const hasVisibleControl = cand => [...cand.querySelectorAll(controlSel)].some(el => {
@@ -1008,6 +986,17 @@ async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, 
     if ([...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')]
       .some(b => isVisible(b) && /^(?:already )?applied$/i.test(norm(b.innerText)))) {
       return true;
+    }
+    if (waitMode === 'appear') {
+      if ([...document.querySelectorAll(primarySel)].some(c => isContainerVisible(c) && !isExcludedNonAppDialog(c))) {
+        return true;
+      }
+      return [...document.querySelectorAll(fallbackSel)].some(c =>
+        c.getAttribute(preexistingAttr) !== '1' &&
+        isContainerVisible(c) &&
+        !isExcludedNonAppDialog(c) &&
+        hasVisibleControl(c),
+      );
     }
     const drawer =
       [...document.querySelectorAll('[data-autoapply-naukri-drawer="1"]')].find(el => isContainerVisible(el) && !isExcludedNonAppDialog(el)) ||
@@ -1032,9 +1021,20 @@ async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, 
     return Boolean(prevSig && latestMsg && !prevSig.startsWith(`${latestMsg}::`));
   }, {
     ...NAUKRI_DIALOG_CONFIG,
+    mode,
     prevCount: prevBotMsgCount,
     prevSig: prevSignature,
-  }, { timeout, polling: 15 }).catch(() => null);
+  }, { timeout, polling }).then(() => true).catch(() => false);
+}
+
+async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, timeout = 5000 } = {}) {
+  await waitForNaukriDrawerOrConfirmation(page, {
+    mode: 'step_update',
+    prevBotMsgCount,
+    prevSignature,
+    timeout,
+    polling: 15,
+  });
 }
 
 export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
@@ -1061,76 +1061,11 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
       if (round === 0) {
         // Condition-driven wait (up to 4000ms): wakes immediately as soon as EITHER a visible
         // chatbot/questionnaire drawer mounts OR an explicit confirmation/applied state appears.
-        const appeared = await page.waitForFunction(({
-          primarySel,
-          fallbackSel,
-          controlSel,
-          nonAppTextPattern,
-          nonAppAttrPattern,
-          preexistingAttr,
-        }) => {
-          if (/\/myapply\/saveApply/i.test(location.pathname)) return true;
-          const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-          const nonAppTextRe = new RegExp(nonAppTextPattern, 'i');
-          const nonAppAttrRe = new RegExp(nonAppAttrPattern, 'i');
-          const isVis = el => {
-            if (!el || el.getClientRects().length === 0) return false;
-            const st = getComputedStyle(el);
-            if (st.visibility === 'hidden' || st.display === 'none') return false;
-            if (Number.parseFloat(st.opacity) === 0 || st.pointerEvents === 'none') return false;
-            return true;
-          };
-          const isContainerVis = el => {
-            if (!isVis(el)) return false;
-            for (let cur = el.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) {
-              const ps = getComputedStyle(cur);
-              if (ps.display === 'none' || ps.visibility === 'hidden' || Number.parseFloat(ps.opacity) === 0) {
-                return false;
-              }
-            }
-            const rect = el.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0) return false;
-            if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) {
-              return false;
-            }
-            return true;
-          };
-          const isExcludedNonAppDialog = el => {
-            if (!el) return true;
-            const id = String(el.id || '');
-            const cls = typeof el.className === 'string' ? el.className : String(el.getAttribute?.('class') || '');
-            const ariaLabel = String(el.getAttribute?.('aria-label') || '');
-            if (nonAppAttrRe.test(id) || nonAppAttrRe.test(cls) || nonAppAttrRe.test(ariaLabel)) {
-              return true;
-            }
-            return nonAppTextRe.test(norm(el.innerText || el.textContent));
-          };
-          const bodyText = norm(document.body?.innerText);
-          if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(bodyText)) {
-            return true;
-          }
-          if ([...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')]
-            .some(b => isVis(b) && /^(?:already )?applied$/i.test(norm(b.innerText)))) {
-            return true;
-          }
-          if ([...document.querySelectorAll(primarySel)].some(cand => isContainerVis(cand) && !isExcludedNonAppDialog(cand))) {
-            return true;
-          }
-          return [...document.querySelectorAll(fallbackSel)].some(cand =>
-            cand.getAttribute(preexistingAttr) !== '1' &&
-            isContainerVis(cand) &&
-            !isExcludedNonAppDialog(cand) &&
-            [...cand.querySelectorAll(controlSel)].some(el => {
-              if (el.tagName === 'INPUT' && el.type === 'search') return false;
-              if (isVis(el)) return true;
-              if (el.id) {
-                const lbl = cand.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-                if (isVis(lbl)) return true;
-              }
-              return false;
-            }),
-          );
-        }, NAUKRI_DIALOG_CONFIG, { timeout: initialWaitMs, polling: 25 }).then(() => true).catch(() => false);
+        const appeared = await waitForNaukriDrawerOrConfirmation(page, {
+          mode: 'appear',
+          timeout: initialWaitMs,
+          polling: 25,
+        });
         if (appeared) continue;
       }
       trace.push({
@@ -1354,10 +1289,9 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
       await chip.click();
     } else if (controlType === 'text') {
       const answer = selectedValues.values[0];
-      const inputs = drawer.locator('input[type="text"]:visible, input[type="number"]:visible, textarea:visible, [contenteditable="true"]:visible');
       for (const item of controls.textInputs) {
         if (item.value) continue;
-        const inp = inputs.nth(item.index);
+        const inp = drawer.locator(`[data-autoapply-input-idx="${item.index}"]`).first();
         if (item.isEditableDiv) {
           await inp.click();
           await page.keyboard.insertText(answer);
@@ -1367,7 +1301,22 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
             el.dispatchEvent(new Event('change', { bubbles: true }));
           }, answer).catch(() => null);
         } else {
-          await inp.fill(answer);
+          let fillVal = String(answer ?? '').trim();
+          if (item.tag === 'INPUT' && item.inputType === 'number') {
+            const numMatch = /-?\d+(?:\.\d+)?/.exec(fillVal);
+            if (!numMatch) {
+              stepLog.note = 'non_numeric_for_number_input';
+              return 'unverified_questionnaire';
+            }
+            fillVal = numMatch[0];
+          }
+          await inp.fill(fillVal);
+          const actualVal = await inp.inputValue().catch(() => '');
+          if (actualVal.trim() !== fillVal &&
+              !(item.inputType === 'number' && actualVal.trim() !== '' && Number(actualVal) === Number(fillVal))) {
+            stepLog.note = 'text_readback_mismatch';
+            return 'unverified_questionnaire';
+          }
         }
       }
     }
@@ -1583,41 +1532,32 @@ export async function run({
 
   try {
     await rateGovernor?.acquire?.('naukri');
-    const rawSessionEntry = command.forceProfileCheck !== true &&
-      command.sessionIdentityCache instanceof Map
-      ? getPortalIdentitySessionEntry(command.sessionIdentityCache, 'naukri', ledger, {
-        allowMixed: command.allowMixedProfile === true,
-      })
-      : null;
-    const sessionCached = Boolean(
-      rawSessionEntry &&
-      rawSessionEntry.meta?.siteStatus === (ledger.sites?.naukri?.status ?? null) &&
-      (rawSessionEntry.meta?.profileMatchesLedger === true ||
-        (rawSessionEntry.meta?.mixedAuthorized === true && command.allowMixedProfile === true)),
-    );
-    const rawCached = command.forceProfileCheck !== true
-      ? getCachedIdentity(context, 'naukri')
-      : null;
-    const cachedIdentity = rawCached &&
-      (rawCached.profileMatchesLedger === true ||
-        (rawCached.mixedAuthorized === true && command.allowMixedProfile === true)) &&
-      rawCached.candidate === ledger.candidate &&
-      rawCached.email === ledger.email &&
-      rawCached.siteStatus === (ledger.sites?.naukri?.status ?? null)
-      ? rawCached
-      : null;
+    const siteStatus = ledger.sites?.naukri?.status ?? null;
+    const { sessionCached, cachedIdentity, rawSessionEntry } = await verifyPortalIdentityWithCache({
+      context,
+      command,
+      ledger,
+      site: 'naukri',
+      benchmark,
+      evidence,
+      runIdentityVerification,
+      validateSessionEntry: entry =>
+        entry.meta?.siteStatus === siteStatus &&
+        (entry.meta?.profileMatchesLedger === true ||
+          (entry.meta?.mixedAuthorized === true && command.allowMixedProfile === true)),
+      validateCachedIdentity: raw =>
+        (raw.profileMatchesLedger === true ||
+          (raw.mixedAuthorized === true && command.allowMixedProfile === true)) &&
+        raw.candidate === ledger.candidate &&
+        raw.email === ledger.email &&
+        raw.siteStatus === siteStatus,
+    });
     if (sessionCached) {
-      await benchmark.measure('naukri.identity_verification', async () => ({ session_cached: true }), { category: 'setup' });
-      evidence.identity_cached = true;
-      evidence.identity_session_cached = true;
       profileMatchesLedger = rawSessionEntry.meta.profileMatchesLedger;
       observedProfile = rawSessionEntry.meta.observedProfile ?? null;
     } else if (cachedIdentity) {
       profileMatchesLedger = Boolean(cachedIdentity.profileMatchesLedger);
       observedProfile = cachedIdentity.observedProfile ?? null;
-      evidence.identity_cached = true;
-    } else {
-      await runIdentityVerification();
     }
 
     let classification;
@@ -2129,15 +2069,7 @@ export async function run({
     updatePilotAttempt(ledgerPath, attempt.id, { status: 'submitted', evidencePath });
     return { status: 'submitted', attemptId: attempt.id, job, evidencePath };
   } catch (error) {
-    if (attempt) {
-      evidence.failure_capture = await capture(page, 'naukri-failure').catch(() => null);
-      evidence.status = 'unconfirmed';
-      evidence.error_type = error.name;
-      evidence.observed_url = page.url();
-      evidence.failed_at = new Date().toISOString();
-      const evidencePath = writeAdapterEvidence(ledgerPath, 'naukri', attempt, evidence);
-      updatePilotAttempt(ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });
-    }
+    await recordAttemptFailure({ ledgerPath, attempt, site: 'naukri', page, capture, evidence, error });
     const closeBtn = page.locator('[class*="chatbot"] .crossIcon, [class*="chatbot"] [class*="close"], [class*="chatbot_Drawer"] button[aria-label*="close" i]').first();
     if (await closeBtn.isVisible().catch(() => false)) {
       await closeBtn.click({ timeout: 1500 }).catch(() => null);

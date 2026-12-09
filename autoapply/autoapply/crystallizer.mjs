@@ -3,16 +3,16 @@ import {
   computeFactKeysHash,
   computeGroundedFactHash,
   computeOptionsSignature,
-  hasPolarityConflict,
   lookupCachedFactMapping,
 } from './openrouter_cache.mjs';
 import {
-  jaccardSimilarity,
   normalizeControlType,
   normalizeQuestionKey,
-  tokenizeForFuzzyMatch,
 } from './form_answers.mjs';
+import { isAiDirectedField } from '../vendor/career_ops/web/src/lib/apply/ai-directed-field.mjs';
+import { SENSITIVE_PATTERNS } from '../vendor/career_ops/web/src/lib/apply/sensitive-questions.mjs';
 import { protectedField } from './generic_autofill.mjs';
+import { matchQuestionCandidate } from './question_matcher.mjs';
 
 export const DEFAULT_CRYSTALLIZATION_PROMOTION_HITS = 2;
 export const DEFAULT_MIN_CONFIDENCE = 0.8;
@@ -60,7 +60,10 @@ const INDIAN_CITIES = new Set([
   'thiruvananthapuram',
 ]);
 
-const INELIGIBLE_FIELD_PATTERN = /\b(eeo|equal employment|gender|race|ethnicity|veteran|disability|lgbtq|pronouns|consent|agree to|terms and conditions|privacy policy|acknowledge|certify|signature|cover[- ]?letter|essay|why do you want|tell us about|describe your|personal statement|summary of qualifications)\b/i;
+const INELIGIBLE_FIELD_PATTERN = /\b(eeo|equal employment|gender|race|ethnicity|veteran|disability|disabled|hispanic|latino|lgbtq|pronouns?|sexual\s*orientation|protected\s*class|consent|agree(?:\s+to)?|agreement|terms(?:\s+and\s+conditions)?|privacy\s*policy|gdpr|background\s*check|drug\s*test|criminal|felony|conviction|non-?compete|nda|acknowledge|certify|signature|cover[- ]?letter|essay|why do you want|tell us about|describe your|personal statement|summary of qualifications)\b/i;
+const HARD_BLOCKED_PII_PATTERN = /\b(aadhaar|aadhar|pan|pan number|pan card|passport|dob|date of birth|ssn|social security|otp|one[- ]?time password|bank account|ifsc|routing number|password|passcode|citizen(?:ship)?|green\s*card|nationality|residency status|credit card|tax id|driver'?s license)\b/i;
+const BLOCKED_SENSITIVE_CATEGORIES = new Set(['demographic', 'legal', 'consent']);
+const SAFE_CONTEXT_EXEMPT_PATTERN = /\b(ctc|lpa|salary|compensation|work\s*authori[sz]ation|authori[sz]ed\s+to\s+work|legally\s+authori[sz]ed|requires?\s+sponsorship|visa\s+sponsorship|sponsorship)\b/i;
 
 const normalizeSpaces = text => String(text ?? '').replace(/\s+/g, ' ').trim();
 
@@ -109,11 +112,19 @@ export function isFieldEligibleForCrystallization(field) {
   const inputType = String(field.inputType ?? '').toLowerCase();
   if (type === 'file' || type === 'password' || type === 'textarea') return false;
   if (inputType === 'file' || inputType === 'password') return false;
-  if (protectedField(field)) return false;
+  if (isAiDirectedField(field)) return false;
 
   const optionsText = Array.isArray(field.options) ? field.options.map(o => String(o ?? '')).join(' ') : '';
   const combined = [String(field.label ?? ''), optionsText].filter(Boolean).join(' ');
   if (INELIGIBLE_FIELD_PATTERN.test(combined)) return false;
+  if (HARD_BLOCKED_PII_PATTERN.test(combined)) return false;
+  if (SENSITIVE_PATTERNS.some(entry => BLOCKED_SENSITIVE_CATEGORIES.has(entry.category) && entry.pattern.test(combined))) {
+    return false;
+  }
+
+  if (protectedField(field)) {
+    return SAFE_CONTEXT_EXEMPT_PATTERN.test(combined);
+  }
 
   return true;
 }
@@ -194,6 +205,29 @@ function ruleCandidateQuestions(rule) {
  * via exact, alias, or polarity-guarded containment/Jaccard (`>= 0.80`) with
  * matching `options_signature` AND matching `grounded_fact_hash`.
  */
+function extractQuestionEntities(questionText, safeContext = {}) {
+  const text = String(questionText ?? '').toLowerCase();
+  const entities = [];
+  for (const city of INDIAN_CITIES) {
+    if (new RegExp(`\\b${escapeRegex(city)}\\b`, 'i').test(text)) {
+      entities.push(`city:${city}`);
+    }
+  }
+  if (typeof safeContext.city === 'string' && safeContext.city.trim()) {
+    const c = normalizeSpaces(safeContext.city).toLowerCase();
+    if (new RegExp(`\\b${escapeRegex(c)}\\b`, 'i').test(text) && !entities.includes(`city:${c}`)) {
+      entities.push(`city:${c}`);
+    }
+  }
+  return entities;
+}
+
+export function isShadowModeEnabled(options = {}) {
+  if (typeof options?.shadowMode === 'boolean') return options.shadowMode;
+  const envVal = String(process.env.AUTOAPPLY_CRYSTALLIZATION_SHADOW ?? '').trim().toLowerCase();
+  return envVal === '1' || envVal === 'true' || envVal === 'yes';
+}
+
 export function lookupCrystallizedRule(rules, {
   questionText,
   controlType = 'text',
@@ -215,7 +249,8 @@ export function lookupCrystallizedRule(rules, {
 
   const eligible = rules.filter(rule => {
     if (!rule || typeof rule !== 'object') return false;
-    if (Number(rule.conflict_count || 0) > 0) return false;
+    if (rule.execution_tier === 'type2' || rule.execution_tier === 'type3' || rule.demoted_at) return false;
+    if (Number(rule.conflict_count || 0) > 0 || Number(rule.user_override_count || 0) > 0) return false;
 
     const ruleSite = String(rule.site ?? 'all').toLowerCase();
     if (ruleSite !== 'all' && ruleSite !== siteLower) return false;
@@ -244,78 +279,32 @@ export function lookupCrystallizedRule(rules, {
 
   if (eligible.length === 0) return null;
 
-  const buildHit = rule => {
-    const keys = Array.isArray(rule.grounded_fact_keys) && rule.grounded_fact_keys.length > 0
-      ? rule.grounded_fact_keys
-      : [rule.fact_id];
-    const value = typeof rule.selected_option === 'string' && rule.selected_option.trim().length > 0
-      ? rule.selected_option
-      : ctx[rule.fact_id];
-    return {
-      hit: true,
-      rule,
-      value,
-      source: 'crystallized_rule',
-      groundedFactKeys: keys,
-    };
+  const match = matchQuestionCandidate(eligible, questionText, {
+    fuzzyThreshold: DEFAULT_CRYSTALLIZED_FUZZY_THRESHOLD,
+    city: typeof ctx.city === 'string' ? ctx.city : '',
+    getCandidateTexts: ruleCandidateQuestions,
+  });
+  if (!match) return null;
+
+  const rule = match.entry;
+  const keys = Array.isArray(rule.grounded_fact_keys) && rule.grounded_fact_keys.length > 0
+    ? rule.grounded_fact_keys
+    : [rule.fact_id];
+  const value = typeof rule.selected_option === 'string' && rule.selected_option.trim().length > 0
+    ? rule.selected_option
+    : ctx[rule.fact_id];
+  return {
+    hit: true,
+    rule,
+    value,
+    source: 'crystallized_rule',
+    groundedFactKeys: keys,
   };
-
-  // Pass 1: Exact raw or normalized match (including aliases)
-  for (const rule of eligible) {
-    for (const candidate of ruleCandidateQuestions(rule)) {
-      if ((rawTarget && candidate.raw === rawTarget) || (normalizedTarget && candidate.norm === normalizedTarget)) {
-        return buildHit(rule);
-      }
-    }
-  }
-
-  const hasCityConflict = (targetText, candidateText) => {
-    if (typeof ctx.city !== 'string' || !ctx.city.trim()) return false;
-    const cityPattern = new RegExp(`\\b${escapeRegex(ctx.city.trim())}\\b`, 'i');
-    return cityPattern.test(candidateText) && !cityPattern.test(targetText);
-  };
-
-  // Pass 2: Containment (norm.length >= 10, no polarity conflict)
-  if (normalizedTarget.length >= 10) {
-    for (const rule of eligible) {
-      for (const candidate of ruleCandidateQuestions(rule)) {
-        if (!candidate.norm || candidate.norm.length < 10) continue;
-        if (normalizedTarget.includes(candidate.norm) || candidate.norm.includes(normalizedTarget)) {
-          if (!hasPolarityConflict(questionText, candidate.polarityText) && !hasCityConflict(questionText, candidate.polarityText)) {
-            return buildHit(rule);
-          }
-        }
-      }
-    }
-  }
-
-  // Pass 3: Polarity-guarded Jaccard (>= 0.80)
-  const targetTokens = tokenizeForFuzzyMatch(questionText);
-  if (targetTokens.size >= 2) {
-    let bestRule = null;
-    let bestScore = 0;
-    for (const rule of eligible) {
-      for (const candidate of ruleCandidateQuestions(rule)) {
-        const candidateTokens = tokenizeForFuzzyMatch(candidate.polarityText);
-        if (candidateTokens.size < 2) continue;
-        const { score, shared } = jaccardSimilarity(targetTokens, candidateTokens);
-        if (shared >= 2 && score >= DEFAULT_CRYSTALLIZED_FUZZY_THRESHOLD && score > bestScore) {
-          if (!hasPolarityConflict(questionText, candidate.polarityText) && !hasCityConflict(questionText, candidate.polarityText)) {
-            bestScore = score;
-            bestRule = rule;
-          }
-        }
-      }
-    }
-    if (bestRule) return buildHit(bestRule);
-  }
-
-  return null;
 }
 
 /**
- * Returns true when a cache entry is positive, conflict-free, and has reached
- * `minHits` (or is `pinned: true`).
+ * Returns true when a cache entry is positive, conflict-free, override-free,
+ * has a valid grounded_fact_hash, and has reached `minHits` (or is `pinned: true`).
  */
 export function shouldPromoteToCrystallizedRule(entry, {
   minHits = DEFAULT_CRYSTALLIZATION_PROMOTION_HITS,
@@ -325,6 +314,9 @@ export function shouldPromoteToCrystallizedRule(entry, {
     || (typeof entry.selected_option === 'string' && entry.selected_option.trim().length > 0);
   if (!isPositive) return false;
   if (Number(entry.conflict_count || 0) > 0) return false;
+  if (Number(entry.user_override_count || 0) > 0) return false;
+  if (Number(entry.shadow_divergences || 0) > 0) return false;
+  if (typeof entry.grounded_fact_hash !== 'string' || !entry.grounded_fact_hash.trim()) return false;
   return entry.pinned === true || Number(entry.hit_count || 0) >= minHits;
 }
 
@@ -375,8 +367,12 @@ export async function resolveFieldsWithProgressiveCrystallization({
   onCacheHit = null,
   onCacheUpsert = null,
   onRulePromote = null,
+  onShadowResult = null,
+  shadowMode = undefined,
 } = {}) {
   const resolved = new Map();
+  const shadow = isShadowModeEnabled({ shadowMode });
+  const shadowCandidates = new Map();
   const stats = {
     crystallized_hits: 0,
     cache_hits: 0,
@@ -385,6 +381,8 @@ export async function resolveFieldsWithProgressiveCrystallization({
     promoted_count: 0,
     rejected_ungrounded: 0,
     skipped_ineligible: 0,
+    shadow_agreements: 0,
+    shadow_divergences: 0,
   };
 
   const safeContext = buildSafeCandidateContext(atsFacts);
@@ -411,11 +409,18 @@ export async function resolveFieldsWithProgressiveCrystallization({
       site,
     });
     if (ruleHit) {
+      if (shadow) {
+        shadowCandidates.set(field.id, ruleHit);
+        unresolvedForLlm.push(field);
+        continue;
+      }
       resolved.set(field.id, {
         value: ruleHit.value,
         source: 'crystallized_rule',
         groundedFactKeys: ruleHit.groundedFactKeys,
         confidence: 1,
+        ruleId: ruleHit.rule?.id ?? null,
+        executionTier: 'type1',
       });
       stats.crystallized_hits += 1;
       continue;
@@ -460,6 +465,8 @@ export async function resolveFieldsWithProgressiveCrystallization({
           source: 'openrouter_cache',
           groundedFactKeys,
           confidence: 1,
+          ruleId: cacheHit.id ?? null,
+          executionTier: 'type2',
         });
         stats.cache_hits += 1;
 
@@ -470,13 +477,21 @@ export async function resolveFieldsWithProgressiveCrystallization({
         const updatedEntry = {
           ...cacheHit.entry,
           hit_count: Number(cacheHit.entry?.hit_count || 0) + 1,
+          grounded_fact_hash: cacheHit.entry?.grounded_fact_hash || computeGroundedFactHash(safeContext, groundedFactKeys),
         };
         if (shouldPromoteToCrystallizedRule(updatedEntry, { minHits: promotionHits })) {
           const promotedRule = {
             ...updatedEntry,
             crystallized: true,
+            execution_tier: 'type1',
+            conflict_count: 0,
+            user_override_count: 0,
+            shadow_agreements: Number(updatedEntry.shadow_agreements || 0),
+            shadow_divergences: Number(updatedEntry.shadow_divergences || 0),
+            demoted_at: null,
+            question_entities: extractQuestionEntities(questionText, safeContext),
             grounded_fact_keys: groundedFactKeys,
-            grounded_fact_hash: updatedEntry.grounded_fact_hash || computeGroundedFactHash(safeContext, groundedFactKeys),
+            grounded_fact_hash: updatedEntry.grounded_fact_hash,
             options_signature: updatedEntry.options_signature ?? computeOptionsSignature(options),
           };
           if (typeof onRulePromote === 'function') {
@@ -548,6 +563,7 @@ export async function resolveFieldsWithProgressiveCrystallization({
     } catch {
       parsed = null;
     }
+    const llmSucceeded = parsed !== null;
 
     const resolutionById = new Map();
     if (parsed && Array.isArray(parsed.resolutions)) {
@@ -632,19 +648,73 @@ export async function resolveFieldsWithProgressiveCrystallization({
       }
 
       if (accepted) {
+        const shadowCandidate = shadowCandidates.get(field.id);
+        if (shadowCandidate) {
+          const agreed = normalizeSpaces(accepted.value).toLowerCase() === normalizeSpaces(shadowCandidate.value).toLowerCase();
+          if (agreed) {
+            stats.shadow_agreements += 1;
+            resolved.set(field.id, {
+              value: shadowCandidate.value,
+              source: 'crystallized_rule',
+              groundedFactKeys: shadowCandidate.groundedFactKeys,
+              confidence: 1,
+              ruleId: shadowCandidate.rule?.id ?? null,
+              executionTier: 'type1',
+            });
+            stats.crystallized_hits += 1;
+          } else {
+            stats.shadow_divergences += 1;
+            resolved.set(field.id, {
+              value: accepted.value,
+              source: accepted.source,
+              groundedFactKeys: accepted.groundedFactKeys,
+              confidence: accepted.confidence,
+              ruleId: shadowCandidate.rule?.id ?? null,
+              executionTier: 'type2',
+            });
+            stats.llm_resolved += 1;
+          }
+          if (typeof onShadowResult === 'function') {
+            await onShadowResult({
+              ruleId: shadowCandidate.rule?.id ?? null,
+              agreed,
+              field,
+              expected: accepted.value,
+              actual: shadowCandidate.value,
+            });
+          }
+          continue;
+        }
+
         resolved.set(field.id, {
           value: accepted.value,
           source: accepted.source,
           groundedFactKeys: accepted.groundedFactKeys,
           confidence: accepted.confidence,
+          ruleId: null,
+          executionTier: 'type2',
         });
         stats.llm_resolved += 1;
         if (typeof onCacheUpsert === 'function') {
           await onCacheUpsert(accepted.cacheEntry);
         }
       } else {
+        const shadowCandidate = shadowCandidates.get(field.id);
+        if (shadowCandidate) {
+          resolved.set(field.id, {
+            value: shadowCandidate.value,
+            source: 'crystallized_rule',
+            groundedFactKeys: shadowCandidate.groundedFactKeys,
+            confidence: 1,
+            ruleId: shadowCandidate.rule?.id ?? null,
+            executionTier: 'type1',
+          });
+          stats.crystallized_hits += 1;
+          continue;
+        }
         stats.rejected_ungrounded += 1;
-        if (typeof onCacheUpsert === 'function') {
+        // Never write 24h negative cache entries when OpenRouter failed/threw/returned !ok
+        if (llmSucceeded && typeof onCacheUpsert === 'function') {
           await onCacheUpsert({
             purpose: options.length > 0 ? 'option_select' : 'facts',
             site,
@@ -663,7 +733,30 @@ export async function resolveFieldsWithProgressiveCrystallization({
         }
       }
     }
+  } else if (shadowCandidates.size > 0) {
+    for (const [fieldId, shadowCandidate] of shadowCandidates.entries()) {
+      if (!resolved.has(fieldId)) {
+        resolved.set(fieldId, {
+          value: shadowCandidate.value,
+          source: 'crystallized_rule',
+          groundedFactKeys: shadowCandidate.groundedFactKeys,
+          confidence: 1,
+          ruleId: shadowCandidate.rule?.id ?? null,
+          executionTier: 'type1',
+        });
+        stats.crystallized_hits += 1;
+      }
+    }
   }
 
-  return { resolved, stats };
+  const telemetry = {
+    tier1Count: stats.crystallized_hits,
+    tier2Count: stats.cache_hits + stats.llm_resolved,
+    tier3Count: 0,
+    llmCalls: stats.llm_calls,
+    shadowAgreements: stats.shadow_agreements,
+    shadowDivergences: stats.shadow_divergences,
+  };
+
+  return { resolved, stats, telemetry };
 }

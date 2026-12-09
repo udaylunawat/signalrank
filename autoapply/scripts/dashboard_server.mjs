@@ -2,17 +2,7 @@
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertLoopbackHost, startDashboardServer } from '../autoapply/dashboard_server.mjs';
-
-function readFlagValue(argv, index, flagName) {
-  const arg = argv[index];
-  if (arg.startsWith(`${flagName}=`)) {
-    return { value: arg.slice(flagName.length + 1), consumed: 0 };
-  }
-  if (index + 1 >= argv.length || !argv[index + 1]) {
-    throw new Error(`Missing value for ${flagName}`);
-  }
-  return { value: argv[index + 1], consumed: 1 };
-}
+import { readFlagValue } from '../autoapply/apply_launcher.mjs';
 
 export function parseDashboardArgs(argv = process.argv.slice(2), env = process.env) {
   let cliPilotDir = '';

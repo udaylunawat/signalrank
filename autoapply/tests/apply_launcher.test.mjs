@@ -1179,3 +1179,86 @@ test('parseApplyArgs & runOneCommandApply support --export-passwords-csv without
   assert.equal(exportedPath, resolve('/tmp/exported-creds.csv'));
   assert.ok(logs.some((l) => l.includes('chrome://password-manager/settings')));
 });
+
+test('Dashboard onControl rejects auto_reconcile while runInFlight is true and discover_hiringcafe does not mutate options.enableAts', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'apply-control-guard-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pdf = writeSyntheticPdf(root, 'ctrl-resume.pdf').path;
+  const pilotDir = join(root, 'private', 'pilot');
+  const logs = [];
+  const recordedCommands = [];
+  let reconcileCalls = 0;
+  let releaseRun = null;
+
+  const parsed = parseApplyArgs([
+    '--resume', pdf,
+    '--pilot-dir', pilotDir,
+    '--profile-dir', join(root, 'private', 'profile'),
+    '--port', '0',
+    '--no-open',
+    '--skip-onboarding',
+    '--name', 'Alex Example',
+    '--email', 'alex.example@example.invalid',
+  ], {}, { rootDir: root });
+  parsed.waitOnly = true;
+
+  const outcome = await runOneCommandApply(parsed, {
+    resolvePlaywright: () => 'playwright-ok',
+    waitForExit: false,
+    registerSignals: false,
+    openSessionFn: async () => ({
+      context: { pages: () => [] },
+      close: async () => {},
+    }),
+    runAutonomousBatchFn: async ({ command }) => {
+      recordedCommands.push({ sites: command.sites, enableAts: command.enableAts });
+      if (command.sites.includes('hirist')) {
+        await new Promise((r) => { releaseRun = r; });
+      }
+      return { status: 'batch_preflight_complete', execute: false, sites: {} };
+    },
+    autoReconcileFn: async () => {
+      reconcileCalls += 1;
+      return { reconciled: true };
+    },
+    log: (l) => logs.push(l),
+    logErr: (l) => logs.push(`ERR:${l}`),
+  });
+
+  try {
+    // 1. discover_hiringcafe enables ATS only for that run, leaving subsequent run_batch with enableAts=false
+    await fetch(`${outcome.dashboardUrl}/api/control`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'discover_hiringcafe', payload: {} }),
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 2. Start a dry_run on hirist and hold it in flight, then send auto_reconcile
+    await fetch(`${outcome.dashboardUrl}/api/control`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'dry_run', payload: { sites: ['hirist'] } }),
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    await fetch(`${outcome.dashboardUrl}/api/control`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'auto_reconcile',
+        payload: { attemptId: 'att-1', site: 'hirist', jobUrl: 'https://www.hirist.com/j/1' },
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    releaseRun?.();
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.equal(reconcileCalls, 0);
+    assert.ok(logs.some((l) => l.includes('Cannot auto_reconcile while a batch run is in progress')));
+    assert.deepEqual(recordedCommands[0], { sites: ['hiringcafe'], enableAts: true });
+    assert.deepEqual(recordedCommands[1], { sites: ['hirist'], enableAts: false });
+  } finally {
+    releaseRun?.();
+    await outcome.shutdown();
+  }
+});

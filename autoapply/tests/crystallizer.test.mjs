@@ -7,6 +7,7 @@ import {
   SAFE_CONTEXT_KEYS,
   buildSafeCandidateContext,
   isFieldEligibleForCrystallization,
+  isShadowModeEnabled,
   lookupCrystallizedRule,
   resolveFieldsWithProgressiveCrystallization,
   shouldPromoteToCrystallizedRule,
@@ -377,4 +378,185 @@ test('long-question city guard prevents >= 0.80 Jaccard match across different c
     options,
     safeContext: safePune,
   }), null);
+});
+
+
+test('Fix #6: transient OpenRouter failure (!ok or throw) never writes 24h negative cache entries', async () => {
+  const upserted = [];
+  const fields = [{ id: 'f1', label: 'Preferred work mode?', type: 'select', options: ['Hybrid', 'Remote'] }];
+
+  // HTTP 503 failure
+  const r503 = await resolveFieldsWithProgressiveCrystallization({
+    fields,
+    atsFacts: SYNTHETIC_FACTS,
+    apiKey: 'SYNTHETIC_KEY',
+    fetcher: async () => ({ ok: false, status: 503 }),
+    onCacheUpsert: entry => upserted.push(entry),
+  });
+  assert.equal(r503.resolved.size, 0);
+  assert.equal(upserted.length, 0);
+
+  // Network throw
+  const rThrow = await resolveFieldsWithProgressiveCrystallization({
+    fields,
+    atsFacts: SYNTHETIC_FACTS,
+    apiKey: 'SYNTHETIC_KEY',
+    fetcher: async () => { throw new Error('network timeout'); },
+    onCacheUpsert: entry => upserted.push(entry),
+  });
+  assert.equal(rThrow.resolved.size, 0);
+  assert.equal(upserted.length, 0);
+
+  // Valid JSON that intentionally omits the field DOES write negative cache
+  await resolveFieldsWithProgressiveCrystallization({
+    fields,
+    atsFacts: SYNTHETIC_FACTS,
+    apiKey: 'SYNTHETIC_KEY',
+    fetcher: async () => ({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: JSON.stringify({ resolutions: [] }) } }] }),
+    }),
+    onCacheUpsert: entry => upserted.push(entry),
+  });
+  assert.equal(upserted.length, 1);
+  assert.equal(upserted[0].fact_id, null);
+});
+
+test('Fix #8: SAFE_CONTEXT_KEYS salary/work-auth fields reach Type 2 while EEO/OTP/gov-ID stay blocked', async () => {
+  const ctcField = { id: 'f_ctc', label: 'Expected CTC in LPA', type: 'select', options: ['15-20 LPA', '20-25 LPA'] };
+  const authField = { id: 'f_auth', label: 'Are you legally authorized to work in India?', type: 'select', options: ['Yes', 'No'] };
+  assert.equal(isFieldEligibleForCrystallization(ctcField), true);
+  assert.equal(isFieldEligibleForCrystallization(authField), true);
+
+  assert.equal(isFieldEligibleForCrystallization({ id: 'e1', label: 'Gender / Race (EEO)', type: 'select', options: ['Prefer not to say'] }), false);
+  assert.equal(isFieldEligibleForCrystallization({ id: 'e2', label: 'Aadhaar Number', type: 'text' }), false);
+  assert.equal(isFieldEligibleForCrystallization({ id: 'e3', label: 'PAN Card Number', type: 'text' }), false);
+  assert.equal(isFieldEligibleForCrystallization({ id: 'e4', label: 'One-Time Password (OTP)', type: 'text' }), false);
+  assert.equal(isFieldEligibleForCrystallization({ id: 'e5', label: 'I agree to the terms and conditions', type: 'checkbox' }), false);
+});
+
+test('M1: promotion gate rejects user_override_count > 0, shadow_divergences > 0, or missing fact_hash', () => {
+  const safePune = buildSafeCandidateContext(SYNTHETIC_FACTS);
+  const hash = computeGroundedFactHash(safePune, ['city']);
+  assert.equal(shouldPromoteToCrystallizedRule({
+    selected_option: 'Yes',
+    hit_count: 3,
+    conflict_count: 0,
+    user_override_count: 0,
+    shadow_divergences: 0,
+    grounded_fact_hash: hash,
+  }), true);
+
+  assert.equal(shouldPromoteToCrystallizedRule({
+    selected_option: 'Yes',
+    hit_count: 3,
+    conflict_count: 0,
+    user_override_count: 1,
+    grounded_fact_hash: hash,
+  }), false);
+
+  assert.equal(shouldPromoteToCrystallizedRule({
+    selected_option: 'Yes',
+    hit_count: 3,
+    conflict_count: 0,
+    user_override_count: 0,
+    shadow_divergences: 1,
+    grounded_fact_hash: hash,
+  }), false);
+
+  assert.equal(shouldPromoteToCrystallizedRule({
+    selected_option: 'Yes',
+    hit_count: 3,
+    conflict_count: 0,
+    user_override_count: 0,
+    grounded_fact_hash: '',
+  }), false);
+});
+
+test('M1: shadow mode compares Type 1 vs Type 2, tracks agreements/divergences, and exposes telemetry', async () => {
+  const safePune = buildSafeCandidateContext(SYNTHETIC_FACTS);
+  const options = ['Yes', 'No'];
+  const rule = {
+    id: 'rule-shadow-1',
+    question_sample: 'Are you open to relocating to Pune?',
+    normalized_question: 'are you open to relocating to pune',
+    control_type: 'select',
+    options_signature: computeOptionsSignature(options),
+    selected_option: 'Yes',
+    grounded_fact_keys: ['city'],
+    grounded_fact_hash: computeGroundedFactHash(safePune, ['city']),
+    execution_tier: 'type1',
+    conflict_count: 0,
+    user_override_count: 0,
+  };
+  const fields = [{ id: 'f1', label: 'Are you open to relocating to Pune?', type: 'select', options }];
+
+  assert.equal(isShadowModeEnabled({ shadowMode: true }), true);
+  assert.equal(isShadowModeEnabled({ shadowMode: false }), false);
+
+  // Agreement
+  const shadowEvents = [];
+  const agreeRes = await resolveFieldsWithProgressiveCrystallization({
+    fields,
+    atsFacts: SYNTHETIC_FACTS,
+    crystallizedRules: [rule],
+    apiKey: 'SYNTHETIC_KEY',
+    shadowMode: true,
+    fetcher: async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              resolutions: [{
+                field_id: 'f1',
+                mode: 'option_select',
+                selected_option: 'Yes',
+                grounded_fact_keys: ['city'],
+                confidence: 0.95,
+              }],
+            }),
+          },
+        }],
+      }),
+    }),
+    onShadowResult: ev => shadowEvents.push(ev),
+  });
+  assert.equal(agreeRes.resolved.get('f1').value, 'Yes');
+  assert.equal(agreeRes.resolved.get('f1').ruleId, 'rule-shadow-1');
+  assert.equal(agreeRes.resolved.get('f1').executionTier, 'type1');
+  assert.equal(agreeRes.telemetry.shadowAgreements, 1);
+  assert.equal(agreeRes.telemetry.shadowDivergences, 0);
+  assert.equal(shadowEvents[0].agreed, true);
+
+  // Divergence -> uses Type 2 value and records divergence
+  const divRes = await resolveFieldsWithProgressiveCrystallization({
+    fields,
+    atsFacts: SYNTHETIC_FACTS,
+    crystallizedRules: [rule],
+    apiKey: 'SYNTHETIC_KEY',
+    shadowMode: true,
+    fetcher: async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              resolutions: [{
+                field_id: 'f1',
+                mode: 'option_select',
+                selected_option: 'No',
+                grounded_fact_keys: ['city'],
+                confidence: 0.95,
+              }],
+            }),
+          },
+        }],
+      }),
+    }),
+  });
+  assert.equal(divRes.resolved.get('f1').value, 'No');
+  assert.equal(divRes.resolved.get('f1').executionTier, 'type2');
+  assert.equal(divRes.telemetry.shadowAgreements, 0);
+  assert.equal(divRes.telemetry.shadowDivergences, 1);
 });

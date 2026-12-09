@@ -394,3 +394,34 @@ test('P2 #16: rejects maxPerMinute <= 0, clears expired backing_off in waitIfCoo
   await assert.rejects(() => waitPromise, /aborted/);
   assert.ok(Date.now() - start < 1000);
 });
+
+
+test('Fix #13: resets consecutive429s on backing_off expiration and serializes concurrent acquire()', async () => {
+  const clock = makeClock();
+  const gov = new PortalRateGovernor({ profile: 'fast_test', now: clock.now, sleep: clock.sleep });
+
+  // One 429 -> backing_off with consecutive429s = 1
+  gov.recordResponse('greenhouse', { status: 429, retryAfterHeader: '2' });
+  assert.equal(gov.snapshot().greenhouse.consecutive429s, 1);
+  assert.equal(gov.snapshot().greenhouse.state, 'backing_off');
+
+  // Cooldown expires -> waitIfCoolingDown resets consecutive429s to 0
+  clock.advance(3000);
+  await gov.waitIfCoolingDown('greenhouse');
+  assert.equal(gov.snapshot().greenhouse.state, 'closed');
+  assert.equal(gov.snapshot().greenhouse.consecutive429s, 0);
+
+  // Same via acquire() directly
+  gov.recordResponse('lever', { status: 429, retryAfterHeader: '2' });
+  assert.equal(gov.snapshot().lever.consecutive429s, 1);
+  clock.advance(3000);
+  await gov.acquire('lever');
+  assert.equal(gov.snapshot().lever.state, 'closed');
+  assert.equal(gov.snapshot().lever.consecutive429s, 0);
+
+  // Concurrent Promise.all([acquire(), acquire()])
+  const [t1, t2] = await Promise.all([gov.acquire('ashby'), gov.acquire('ashby')]);
+  assert.ok(Number.isFinite(t1));
+  assert.ok(Number.isFinite(t2));
+  assert.equal(gov.snapshot().ashby.counts.last1m, 2);
+});

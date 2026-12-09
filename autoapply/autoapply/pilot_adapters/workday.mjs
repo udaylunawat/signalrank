@@ -1,32 +1,22 @@
 import { basename, dirname } from 'node:path';
 import { createCredentialVault, generateStrongAtsPassword } from '../credential_vault.mjs';
-import { findSavedFormAnswer } from '../form_answers.mjs';
-import { mapUnfamiliar } from '../generic_autofill.mjs';
-import { computeFactKeysHash } from '../openrouter_cache.mjs';
-import { resolveFieldsWithProgressiveCrystallization } from '../crystallizer.mjs';
 import {
   claimPilotAttempt,
-  recordOpenRouterMappingHit,
-  recordSavedFormAnswerUse,
   updatePilotAttempt,
   upsertAssistedAtsQueueItems,
-  upsertCrystallizedRule,
-  upsertOpenRouterMapping,
-  upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
 import {
   buildAtsFacts,
   defaultConfirmSubmission,
-  extractAtsFormFields,
-  isEeoField,
-  isEssayOrCoverLetterField,
   isExplicitDraftApproval,
-  isLegalConsentField,
   matchBestOption,
-  resolveAtsDeterministicField,
+  observeDraftUserEdits,
+  resolveAndFillAtsStep,
+  snapshotFilledFields,
+  uploadIsolatedResume,
   verifyAndRepairFilledFields,
 } from './_ats_engine.mjs';
-import { runCooperativeSimplifyAutofill, shouldPreserveSimplifyValue } from './_simplify_bridge.mjs';
+import { runCooperativeSimplifyAutofill } from './_simplify_bridge.mjs';
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
@@ -37,9 +27,6 @@ import {
   validatePilotRun,
   writeAdapterEvidence,
 } from './_shared.mjs';
-
-const DECLINE_OPTION_RE = /\b(?:decline|prefer\s+not|do\s+not\s+wish|don'?t\s+wish|choose\s+not|not\s+to\s+say)\b/i;
-const SENSITIVE_FIELD_RE = /\b(?:password|ssn|social\s+security|aadhaar|aadhar|pan\s+number|passport|bank\s+account|credit\s+card|phone|mobile)\b/i;
 
 function matchOption(options, raw) {
   return matchBestOption(options, raw);
@@ -156,91 +143,6 @@ async function detectWorkdayAccountWall(page) {
   }).catch(() => ({ detected: false, wallType: null }));
 }
 
-async function isWorkdaySignInWall(page) {
-  const res = await detectWorkdayAccountWall(page);
-  return res.detected;
-}
-
-async function fillWorkdayControl(page, field, value) {
-  const locator = page.locator(`[data-autoapply-field="${field.fieldId}"]`);
-  const valStr = normalize(value);
-
-  if (field.type === 'text' || field.type === 'textarea') {
-    await locator.first().fill(valStr);
-    const readback = normalize(await locator.first().inputValue());
-    if (readback !== valStr) throw Error(`Workday readback mismatch on "${field.label}"`);
-    return readback;
-  }
-  if (field.type === 'select') {
-    const match = matchOption(field.options, valStr) || valStr;
-    await locator.first().selectOption({ label: match });
-    const selected = normalize(await locator.first().locator('option:checked').innerText());
-    if (selected.toLowerCase() !== match.toLowerCase()) throw Error(`Workday select mismatch on "${field.label}"`);
-    return selected;
-  }
-  if (field.type === 'radio') {
-    const match = matchOption(field.options, valStr) || valStr;
-    for (const radio of await locator.all()) {
-      const optLabel = normalize(await radio.getAttribute('data-autoapply-option'));
-      if (optLabel.toLowerCase() === match.toLowerCase()) {
-        await radio.check({ force: true });
-        if (!await radio.isChecked()) throw Error(`Workday radio mismatch on "${field.label}"`);
-        return match;
-      }
-    }
-    throw Error(`Missing Workday radio option "${match}" for "${field.label}"`);
-  }
-  if (field.type === 'checkbox') {
-    const shouldCheck = /^(?:yes|true|agree|accept|1)$/i.test(valStr);
-    if (shouldCheck) {
-      await locator.first().check({ force: true });
-      return 'Yes';
-    }
-    await locator.first().uncheck({ force: true });
-    return 'No';
-  }
-  if (field.type === 'combobox') {
-    const trigger = locator.first();
-    await trigger.click().catch(() => null);
-    const tagName = await trigger.evaluate(el => el.tagName).catch(() => '');
-    if (tagName === 'INPUT') {
-      await trigger.fill(valStr);
-    } else {
-      const searchInput = page.locator(
-        '[role="listbox"] input, [data-automation-id="searchBox"] input, input[aria-autocomplete="list"]',
-      ).first();
-      if (await searchInput.isVisible().catch(() => false)) {
-        await searchInput.fill(valStr);
-      }
-    }
-    const optionLoc = page.locator('[role="option"]:visible');
-    await optionLoc.first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => null);
-    const optCount = await optLocCount(optionLoc);
-    if (optCount > 0) {
-      const optTexts = [];
-      for (let i = 0; i < optCount; i += 1) {
-        optTexts.push(normalize(await optionLoc.nth(i).innerText().catch(() => '')));
-      }
-      const best = matchOption(optTexts, valStr) || valStr;
-      const idx = optTexts.findIndex(t => t.toLowerCase() === best.toLowerCase());
-      if (idx >= 0) {
-        await optionLoc.nth(idx).click();
-        const readback = tagName === 'INPUT'
-          ? normalize(await trigger.inputValue().catch(() => ''))
-          : normalize(await trigger.innerText().catch(() => ''));
-        return readback || best;
-      }
-    }
-    await page.keyboard.press('Enter').catch(() => null);
-    return valStr;
-  }
-  throw Error(`Unsupported Workday control type: ${field.type}`);
-}
-
-async function optLocCount(loc) {
-  return loc.count().catch(() => 0);
-}
-
 /**
  * Guarded Workday (Tier-2) ATS adapter:
  * - Strictly refuses auto-account-creation / password filling; pauses in Dashboard Assistance Inbox
@@ -282,7 +184,7 @@ export async function run({
 
   const { ledger, job } = validatePilotRun(ledgerPath, site, command);
   const resume = reviewedResume(command);
-  const { atsFacts, openRouterRegistry } = buildAtsFacts(ledger);
+  const { atsFacts } = buildAtsFacts(ledger);
 
   const ownsPage = !existingPage;
   let keepOpen = false;
@@ -421,10 +323,9 @@ export async function run({
           const vault = getVault();
           const existingCred = await vault.get(page.url(), candidateEmail);
           const password = existingCred?.password || generateStrongAtsPassword();
-          if (!existingCred?.password) {
-            await vault.set(page.url(), candidateEmail, password, { loginUrl: page.url() });
+          if (existingCred?.password) {
+            credentialStored = true;
           }
-          credentialStored = true;
 
           const emailInput = page.locator('[data-automation-id="email"]:visible, input[type="email"]:visible').first();
           if (await emailInput.isVisible().catch(() => false)) {
@@ -470,10 +371,7 @@ export async function run({
 
           const bodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
           if (/already\s+(?:exists|registered)/i.test(bodyText)) {
-            if (!existingCred?.password) {
-              await Promise.resolve(vault.remove(page.url(), candidateEmail)).catch(() => null);
-              credentialStored = false;
-            } else {
+            if (existingCred?.password) {
               const signInLink = page.locator(
                 '[data-automation-id="signInLink"]:visible, button:has-text("Sign In"):visible, a:has-text("Sign In"):visible',
               ).first();
@@ -486,10 +384,18 @@ export async function run({
           } else {
             const afterCreate = await detectWorkdayAccountWall(page);
             if (!afterCreate.detected) {
+              if (!existingCred?.password) {
+                await vault.set(page.url(), candidateEmail, password, { loginUrl: page.url() });
+                credentialStored = true;
+              }
               accountCreated = true;
               break;
             }
             if (afterCreate.wallType === 'email_otp') {
+              if (!existingCred?.password) {
+                await vault.set(page.url(), candidateEmail, password, { loginUrl: page.url() });
+                credentialStored = true;
+              }
               accountCreated = true;
               continue;
             }
@@ -595,249 +501,44 @@ export async function run({
       if (!resumeUpload) {
         const fileInput = page.locator('input[data-automation-id="file-upload-input-ref"], input[type="file"]').first();
         if (await fileInput.count() > 0) {
-          await fileInput.setInputFiles(resume.path);
-          const expectedName = basename(resume.path);
-          const readback = await fileInput.evaluate(el => {
-            const f = el.files?.[0];
-            return f ? { name: f.name, size: f.size } : null;
+          resumeUpload = await uploadIsolatedResume(page, resume, {
+            resumeSelector: ['input[data-automation-id="file-upload-input-ref"]', 'input[type="file"]'],
           });
-          if (!readback || readback.name !== expectedName || readback.size !== resume.buffer.length) {
-            throw Error(`Workday resume upload readback mismatch (expected ${expectedName})`);
-          }
-          resumeUpload = {
-            fileName: readback.name,
-            bytes: readback.size,
-            sha256: resume.sha256,
-            shared_profile_asset: false,
-          };
           await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))).catch(() => null);
         }
       }
 
-      // Extract & resolve visible fields on current wizard step
-      const fields = await extractAtsFormFields(page, { formSelector: 'main, form, body' });
-      const pending = new Map();
-      const preservedFieldIds = new Set();
-      const filledRecords = [];
-      const unresolved = [];
-
-      for (const field of fields) {
-        if (isEeoField(field.label)) {
-          const declineOpt = field.options.find(opt => DECLINE_OPTION_RE.test(opt));
-          if (atsFacts.eeo_default_decline === true && declineOpt) {
-            pending.set(field.fieldId, { value: declineOpt, source: 'eeo_policy:decline' });
-          } else if (!field.required) {
-            skippedOptional.push({ step, label: field.label, reason: 'optional_eeo_untouched' });
-          } else {
-            pending.set(field.fieldId, { needsHandover: true, reason: 'required_eeo_review' });
-          }
-          continue;
-        }
-        if (isLegalConsentField(field.label)) {
-          if (field.required) {
-            pending.set(field.fieldId, { needsHandover: true, reason: 'required_legal_consent' });
-          } else {
-            skippedOptional.push({ step, label: field.label, reason: 'optional_consent_untouched' });
-          }
-          continue;
-        }
-        if (stepSimplify.triggered) {
-          const loc = page.locator(`[data-autoapply-field="${field.fieldId}"]`).first();
-          let currentVal = '';
-          if (field.type === 'text' || field.type === 'textarea' || field.type === 'combobox') {
-            currentVal = normalize(await loc.inputValue().catch(() => ''));
-          } else if (field.type === 'select') {
-            currentVal = normalize(await loc.locator('option:checked').innerText().catch(() => ''));
-          }
-          if (currentVal) {
-            const detPreview = await resolveAtsDeterministicField(field, atsFacts);
-            if (shouldPreserveSimplifyValue(field, currentVal, detPreview)) {
-              preservedFieldIds.add(field.fieldId);
-              filledRecords.push({ field, expectedValue: currentVal });
-              filledSummary.push({
-                step,
-                label: field.label,
-                type: field.type,
-                source: 'simplify_preserved',
-                value_preview: SENSITIVE_FIELD_RE.test(field.label) ? '[redacted]' : currentVal,
-              });
-              continue;
-            }
-          }
-        }
-        if (isEssayOrCoverLetterField(field)) {
-          const saved = findSavedFormAnswer(ledger.saved_form_answers, field.label, { site, controlType: 'text' });
-          if (saved) {
-            recordSavedFormAnswerUse(ledgerPath, saved.id, { alias: field.label });
-            pending.set(field.fieldId, { value: saved.values[0], source: 'saved_qa:essay' });
-          } else if (field.required) {
-            pending.set(field.fieldId, { needsHandover: true, reason: 'required_essay_prompt' });
-          } else {
-            skippedOptional.push({ step, label: field.label, reason: 'optional_essay_skipped' });
-          }
-          continue;
-        }
-
-        const qaType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type) ? 'radio' : field.type;
-        const savedHit = findSavedFormAnswer(ledger.saved_form_answers, field.label, {
-          site, controlType: qaType, optionLabels: field.options,
-        });
-        if (savedHit) {
-          recordSavedFormAnswerUse(ledgerPath, savedHit.id, { alias: field.label });
-          pending.set(field.fieldId, { value: savedHit.values[0], source: `saved_qa:${savedHit.matchType}` });
-          continue;
-        }
-
-        const wdHit = resolveWorkdaySpecificFact(field, atsFacts);
-        if (wdHit) {
-          pending.set(field.fieldId, wdHit);
-          continue;
-        }
-
-        const detHit = await resolveAtsDeterministicField(field, atsFacts);
-        if (detHit) {
-          pending.set(field.fieldId, detHit);
-          continue;
-        }
-        unresolved.push(field);
-      }
-
-      const effectiveOpenRouterKey = command.openRouterApiKey ?? command.openRouterKey ?? process.env.OPENROUTER_API_KEY ?? '';
-      if (unresolved.length > 0) {
-        const crystRes = await resolveFieldsWithProgressiveCrystallization({
-          fields: unresolved.map((f) => ({ ...f, id: f.fieldId || f.id })),
-          atsFacts,
-          site,
-          jobContext: { title: command.expectedTitle },
-          crystallizedRules: Array.isArray(ledger.crystallized_rules) ? ledger.crystallized_rules : [],
-          openRouterMappings: Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [],
-          apiKey: effectiveOpenRouterKey,
-          ...(typeof command.openRouterFetcher === 'function' ? { fetcher: command.openRouterFetcher } : {}),
-          ...(command.openRouterEndpoint ? { endpoint: command.openRouterEndpoint } : {}),
-          onCacheHit: (hit, field) => recordOpenRouterMappingHit(ledgerPath, hit.id, { alias: field?.label }),
-          onCacheUpsert: (entry) => upsertOpenRouterMapping(ledgerPath, entry),
-          onRulePromote: (rule) => upsertCrystallizedRule(ledgerPath, rule),
-        });
+      // Extract & resolve visible fields on current wizard step via shared 3-tier runner
+      const stepRes = await resolveAndFillAtsStep({
+        page,
+        site,
+        command,
+        ledger,
+        ledgerPath,
+        atsFacts,
+        simplifyResult: stepSimplify,
+        formSelector: 'main, form, body',
+        step,
+        leaveDraftOpen,
+        requestHandover,
+        extraResolver: resolveWorkdaySpecificFact,
+      });
+      if (stepRes.crystallizationStats) {
         for (const k of Object.keys(crystallizationStats)) {
-          crystallizationStats[k] += Number(crystRes.stats?.[k] || 0);
-        }
-        for (const [fieldId, res] of crystRes.resolved.entries()) {
-          pending.set(fieldId, { value: res.value, source: res.source });
-        }
-        if (crystRes.resolved.size > 0) {
-          unresolved.splice(0, unresolved.length, ...unresolved.filter((f) => !crystRes.resolved.has(f.fieldId)));
+          crystallizationStats[k] += Number(stepRes.crystallizationStats[k] || 0);
         }
       }
+      filledSummary.push(...stepRes.filledSummary);
+      skippedOptional.push(...stepRes.skippedOptional);
+      unresolvedRequired.push(...stepRes.unresolvedRequired);
 
-      if (unresolved.length > 0 && Object.keys(openRouterRegistry).length > 0) {
-        const cacheEntries = Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [];
-        const mapped = await mapUnfamiliar(
-          unresolved.map(f => ({ id: f.fieldId, label: f.label, type: f.type === 'combobox' ? 'select' : f.type, options: f.options })),
-          openRouterRegistry,
-          {
-            key: effectiveOpenRouterKey,
-            fetcher: command.openRouterFetcher,
-            modelId: command.openRouterModelId,
-            cacheEntries,
-            site,
-            onCacheHit: (f, hit) => {
-              if (hit?.entry?.id) recordOpenRouterMappingHit(ledgerPath, hit.entry.id, { alias: f.label });
-            },
-            onCacheStore: (f, info) => {
-              upsertOpenRouterMapping(ledgerPath, {
-                question: f.label,
-                controlType: ['select', 'radio', 'checkbox', 'text'].includes(f.type) ? f.type : 'text',
-                options: f.options,
-                factId: info.factId,
-                factKeysHash: info.factKeysHash || computeFactKeysHash(openRouterRegistry),
-                site,
-                purpose: info.purpose || 'facts',
-                modelId: info.modelId,
-              });
-            },
-          },
-        );
-        if (mapped?.status === 'passed' && mapped.mapping) {
-          for (const field of unresolved) {
-            const factId = mapped.mapping[field.fieldId];
-            if (factId && Object.hasOwn(openRouterRegistry, factId)) {
-              const rawVal = String(openRouterRegistry[factId]);
-              const resolvedVal = ['select', 'combobox', 'radio', 'checkbox'].includes(field.type)
-                ? (matchOption(field.options, rawVal) || rawVal)
-                : rawVal;
-              const fromCache = mapped.cache_hit_details?.some(d => d.fieldId === field.fieldId);
-              pending.set(field.fieldId, {
-                value: resolvedVal,
-                source: fromCache ? `openrouter_cache:${factId}` : `openrouter:${factId}`,
-              });
-            }
-          }
-        }
-      }
-
-      for (const field of fields) {
-        if (preservedFieldIds.has(field.fieldId)) continue;
-        if (skippedOptional.some(s => s.step === step && s.label === field.label)) continue;
-        let res = pending.get(field.fieldId);
-        if (!res || res.needsHandover) {
-          if (!field.required) {
-            skippedOptional.push({ step, label: field.label, reason: 'optional_unresolved' });
-            continue;
-          }
-          if (typeof requestHandover !== 'function') {
-            if (leaveDraftOpen) {
-              unresolvedRequired.push({ step, label: field.label, type: field.type, options: field.options });
-              continue;
-            }
-            throw Error(`Required Workday field could not be resolved: ${field.label}`);
-          }
-          const handoverControlType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type)
-            ? 'radio'
-            : (field.type === 'checkbox' ? 'checkbox' : 'text');
-          const allowAutoSave = !isEeoField(field.label) &&
-            !isLegalConsentField(field.label) &&
-            !isEssayOrCoverLetterField(field) &&
-            !SENSITIVE_FIELD_RE.test(field.label);
-          const reply = await requestHandover({
-            kind: 'form_question',
-            site,
-            stage: `workday_step_${step}`,
-            jobUrl: command.jobUrl,
-            observedUrl: page.url(),
-            questionText: field.label,
-            controlType: handoverControlType,
-            options: field.options,
-            saveAnswer: allowAutoSave,
-            reason: res?.reason || 'unknown_required_workday_field',
-          });
-          if (reply?.abort) throw Error(`Workday aborted during field handover: ${reply?.reason || 'user_aborted'}`);
-          const provided = Array.isArray(reply?.values) && reply.values.length > 0
-            ? reply.values[0]
-            : (reply?.value ?? reply?.answer ?? '');
-          if (!normalize(provided)) throw Error(`No value provided for required Workday field: ${field.label}`);
-          if (allowAutoSave && reply?.saveAnswer !== false && reply?.saveToBank !== false) {
-            upsertSavedFormAnswer(ledgerPath, {
-              question: field.label,
-              answer: normalize(provided),
-              site,
-              controlType: handoverControlType,
-              source: reply?.source || 'handover',
-            });
-          }
-          res = { value: normalize(provided), source: 'handover' };
-        }
-        const written = await fillWorkdayControl(page, field, res.value);
-        filledRecords.push({ field, expectedValue: written });
-        filledSummary.push({
-          step,
-          label: field.label,
-          type: field.type,
-          source: res.source,
-          value_preview: SENSITIVE_FIELD_RE.test(field.label) ? '[redacted]' : written,
-        });
-      }
-
-      await verifyAndRepairFilledFields(page, filledRecords);
+      await verifyAndRepairFilledFields(page, stepRes.filledRecords, {
+        ledgerPath,
+        site,
+        host: (() => { try { return new URL(command.jobUrl).hostname; } catch { return '127.0.0.1'; } })(),
+        fixtureDir: command.fixtureDir || null,
+        piiValues: [atsFacts.full_name, atsFacts.email, atsFacts.phone].filter(Boolean),
+      });
 
       // Check whether this step is the final Review & Submit step (use :visible for multi-step DOMs)
       const submitBtn = page.locator(
@@ -878,6 +579,7 @@ export async function run({
           if (typeof requestHandover !== 'function') {
             throw Error('Workday draft mode requires requestHandover for review_before_submit');
           }
+          const draftSnapshot = snapshotFilledFields(stepRes.filledRecords);
           const review = await requestHandover({
             kind: 'review_before_submit',
             site,
@@ -891,6 +593,14 @@ export async function run({
             skippedOptional,
             instructions: 'Inspect the filled Workday application in Chrome, then click Approve & Submit or Abort.',
           });
+          const obs = await observeDraftUserEdits(page, draftSnapshot, { ledgerPath, site });
+          for (const ov of obs.overrides) {
+            const rec = stepRes.filledRecords.find((r) => r.field?.fieldId === ov.fieldId);
+            if (rec) {
+              rec.expectedValue = ov.userValue;
+              rec.ruleId = null;
+            }
+          }
           if (!isExplicitDraftApproval(review)) {
             return {
               status: 'draft_aborted',

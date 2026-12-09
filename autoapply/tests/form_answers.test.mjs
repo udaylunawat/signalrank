@@ -30,6 +30,7 @@ import {
   updateCandidatePreferences,
   upsertSavedFormAnswer,
 } from '../autoapply/pilot_guard.mjs';
+import { resolveFieldsWithProgressiveCrystallization } from '../autoapply/crystallizer.mjs';
 
 function makeLedgerFixture(t, initialLedger = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'form-answers-'));
@@ -1106,4 +1107,101 @@ test('Indian Rupee annual salary range matching selects matching LPA bracket wit
     ),
     ['Above ₹50 LPA'],
   );
+});
+
+test('matchesJobFilters forwards nowMs to hasPastInterviewDate deterministically', () => {
+  const job = {
+    title: 'Senior SDET',
+    bodySnippet: 'Walk-in interview on 15 Dec 2026 in Bengaluru.',
+  };
+  const beforeDrive = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const afterDrive = Date.UTC(2026, 11, 20, 0, 0, 0);
+  assert.equal(matchesJobFilters(job, { skip_past_interview_dates: true }, { nowMs: beforeDrive }).allowed, true);
+  const rejected = matchesJobFilters(job, { skip_past_interview_dates: true }, { nowMs: afterDrive });
+  assert.equal(rejected.allowed, false);
+  assert.equal(rejected.reason, 'past_dated_interview_drive');
+});
+
+test('M5 crystallization economics benchmark: Type-1 deterministic share reaches 100% and LLM calls drop to 0 across repeated runs', async () => {
+  const fields = [
+    { id: 'f_reloc', label: 'Are you open to relocating to Bengaluru for this role?', type: 'radio', options: ['Yes', 'No'] },
+    { id: 'f_ctc', label: 'What is your expected annual compensation in INR?', type: 'select', options: ['20-30 LPA', '30-40 LPA', '40+ LPA'] },
+    { id: 'f_notice', label: 'How many days notice must you serve?', type: 'text', options: [] },
+    { id: 'f_mode', label: 'Which working arrangement do you prefer?', type: 'select', options: ['Remote', 'Hybrid', 'Onsite'] },
+  ];
+  const atsFacts = {
+    city: 'Bengaluru',
+    willing_to_relocate: 'Yes',
+    expected_ctc_lpa: 35,
+    notice_days: 30,
+    work_mode: 'Hybrid',
+  };
+  const openRouterMappings = [];
+  const crystallizedRules = [];
+  const mockedFetcher = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            resolutions: [
+              { field_id: 'f_reloc', mode: 'option_select', selected_option: 'Yes', fact_id: 'willing_to_relocate', grounded_fact_keys: ['willing_to_relocate'], confidence: 0.95 },
+              { field_id: 'f_ctc', mode: 'option_select', selected_option: '30-40 LPA', fact_id: 'expected_ctc_lpa', grounded_fact_keys: ['expected_ctc_lpa'], confidence: 0.94 },
+              { field_id: 'f_notice', mode: 'fact_map', selected_option: null, fact_id: 'notice_days', grounded_fact_keys: ['notice_days'], confidence: 0.96 },
+              { field_id: 'f_mode', mode: 'option_select', selected_option: 'Hybrid', fact_id: 'work_mode', grounded_fact_keys: ['work_mode'], confidence: 0.95 },
+            ],
+          }),
+        },
+      }],
+    }),
+  });
+
+  // Run 1: Cold start -> 1 batched Type-2 OpenRouter call, 0% Type-1
+  const run1 = await resolveFieldsWithProgressiveCrystallization({
+    fields,
+    atsFacts,
+    site: 'greenhouse',
+    apiKey: 'test-key-synthetic',
+    fetcher: mockedFetcher,
+    crystallizedRules,
+    openRouterMappings,
+    onCacheUpsert: (entry) => openRouterMappings.push({ ...entry, hit_count: 1 }),
+  });
+  assert.equal(run1.stats.llm_calls, 1);
+  assert.equal(run1.stats.crystallized_hits, 0);
+  assert.equal(run1.resolved.size, 4);
+
+  // Run 2: Warm Type-2 cache -> 0 LLM calls, promotes to Type-1 at hit_count=2
+  const run2 = await resolveFieldsWithProgressiveCrystallization({
+    fields,
+    atsFacts,
+    site: 'greenhouse',
+    apiKey: 'test-key-synthetic',
+    fetcher: mockedFetcher,
+    crystallizedRules,
+    openRouterMappings,
+    promotionHits: 2,
+    onCacheHit: (entry) => { entry.hit_count = (entry.hit_count || 1) + 1; },
+    onRulePromote: (rule) => crystallizedRules.push(rule),
+  });
+  assert.equal(run2.stats.llm_calls, 0);
+  assert.equal(run2.stats.cache_hits, 4);
+  assert.equal(run2.stats.promoted_count, 4);
+  assert.equal(crystallizedRules.length, 4);
+
+  // Run 3: Crystallized Type-1 -> 100% Type-1 share, 0 LLM calls
+  const run3 = await resolveFieldsWithProgressiveCrystallization({
+    fields,
+    atsFacts,
+    site: 'greenhouse',
+    apiKey: 'test-key-synthetic',
+    fetcher: mockedFetcher,
+    crystallizedRules,
+    openRouterMappings,
+  });
+  assert.equal(run3.stats.llm_calls, 0);
+  assert.equal(run3.stats.crystallized_hits, 4);
+  assert.equal(run3.telemetry.tier1Count, 4);
+  assert.equal(run3.telemetry.tier2Count, 0);
 });

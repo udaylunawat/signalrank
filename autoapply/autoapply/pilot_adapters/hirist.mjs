@@ -1,6 +1,4 @@
-import { createHash } from 'node:crypto';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename } from 'node:path';
 import {
   canonicalJob, claimPilotAttempt, hashProfileIdentity, isHostAllowedForSite,
   matchCandidateIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
@@ -8,33 +6,23 @@ import {
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
-  getCachedIdentity,
   invalidateCachedIdentity,
   invalidatePortalIdentityInSession,
-  isPortalIdentityVerifiedInSession,
   markPortalIdentityVerifiedInSession,
   pauseForHumanGate,
+  recordAttemptFailure,
   resolveControlWithLadder,
+  reviewedResume,
   setCachedIdentity,
   shouldReuseSharedProfileResume,
   validatePilotRun,
+  verifyPortalIdentityWithCache,
   verifyPortalProfileIdentity,
+  writeAdapterEvidence,
 } from './_shared.mjs';
 
 const successMessage = 'Your application has been submitted successfully!';
 const normalize = text => String(text).replace(/\s+/g, ' ').trim();
-
-function reviewedResume(command) {
-  const path = resolve(command.resumePath);
-  if (!statSync(path).isFile() || !/\.pdf$/i.test(path)) {
-    throw Error('Reviewed local PDF required');
-  }
-  const buffer = readFileSync(path);
-  const sha256 = createHash('sha256').update(buffer).digest('hex');
-  if (!buffer.subarray(0, 5).equals(Buffer.from('%PDF-')) ||
-      sha256 !== command.resumeSha256) throw Error('Reviewed resume hash mismatch');
-  return { path, buffer, sha256 };
-}
 
 const HIRIST_APPLY_TIERS = [
   {
@@ -111,12 +99,6 @@ async function historyRow(page, title, postingId) {
   }, { expectedTitle: title, expectedId: postingId }, { timeout: 1800 });
   try { return await handle.jsonValue(); }
   finally { await handle.dispose(); }
-}
-
-function writeEvidence(ledgerPath, attempt, evidence) {
-  const path = join(dirname(resolve(ledgerPath)), `hirist-${attempt.id}-${evidence.status}-evidence.json`);
-  writeFileSync(path, `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-  return path;
 }
 
 export async function run({
@@ -225,23 +207,9 @@ export async function run({
 
   try {
     await rateGovernor?.acquire?.('hirist');
-    const sessionCached = command.forceProfileCheck !== true &&
-      command.sessionIdentityCache instanceof Map &&
-      isPortalIdentityVerifiedInSession(command.sessionIdentityCache, 'hirist', ledger, {
-        allowMixed: command.allowMixedProfile === true,
-      });
-    const cachedIdentity = command.forceProfileCheck !== true
-      ? getCachedIdentity(context, 'hirist')
-      : null;
-    if (sessionCached) {
-      await benchmark.measure('hirist.identity_verification', async () => ({ session_cached: true }), { category: 'setup' });
-      evidence.identity_cached = true;
-      evidence.identity_session_cached = true;
-    } else if (cachedIdentity) {
-      evidence.identity_cached = true;
-    } else {
-      await runIdentityVerification();
-    }
+    const { sessionCached, cachedIdentity } = await verifyPortalIdentityWithCache({
+      context, command, ledger, site: 'hirist', benchmark, evidence, runIdentityVerification,
+    });
 
     let needsIdentityFallback = false;
     await benchmark.measure('hirist.job_preflight', async () => {
@@ -442,19 +410,11 @@ export async function run({
     evidence.history_capture = await capture(page, 'hirist-applied-history');
     if (resolvedGates.length > 0) evidence.human_gates = resolvedGates;
     evidence.status = 'submitted';
-    const evidencePath = writeEvidence(ledgerPath, attempt, evidence);
+    const evidencePath = writeAdapterEvidence(ledgerPath, 'hirist', attempt, evidence);
     updatePilotAttempt(ledgerPath, attempt.id, { status: 'submitted', evidencePath });
     return { status: 'submitted', attemptId: attempt.id, job, evidencePath };
   } catch (error) {
-    if (attempt) {
-      evidence.failure_capture = await capture(page, 'hirist-failure').catch(() => null);
-      evidence.status = 'unconfirmed';
-      evidence.error_type = error.name;
-      evidence.observed_url = page.url();
-      evidence.failed_at = new Date().toISOString();
-      const evidencePath = writeEvidence(ledgerPath, attempt, evidence);
-      updatePilotAttempt(ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });
-    }
+    await recordAttemptFailure({ ledgerPath, attempt, site: 'hirist', page, capture, evidence, error });
     throw error;
   } finally {
     unsubscribeRate?.();

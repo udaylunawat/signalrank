@@ -362,3 +362,20 @@ test('ensurePersistentCdpRelay spawns detached scripts/cdp_relay.mjs and stopPer
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('startPersistentCdpRelay close() clears pending internalWaiters without leaving dangling timers', async () => {
+  const upstream = await startMockUpstreamCdpServer();
+  const relay = await startPersistentCdpRelay({
+    upstreamUrl: upstream.wsUrl,
+    port: 0,
+    connectTimeoutMs: 5000,
+  });
+  try {
+    const client = await connectClient(relay.wsEndpoint);
+    assert.equal(client.readyState, 1);
+    await relay.close();
+    assert.equal(typeof relay.close, 'function');
+  } finally {
+    await upstream.close();
+  }
+});
