@@ -1055,3 +1055,96 @@ test('probeLoopbackCdpUrl handles Chrome 136+ 404, rejects non-CDP 404s, and pre
   });
   assert.equal(cdpRefused, null);
 });
+
+test('parseApplyArgs supports --persistent-cdp, --no-persistent-cdp, and --stop-cdp-relay without --resume', () => {
+  const defaultOpts = parseApplyArgs(['--resume', '/tmp/resume.pdf']);
+  assert.equal(defaultOpts.persistentCdp, true);
+  assert.equal(defaultOpts.stopCdpRelay, false);
+
+  const noPersistOpts = parseApplyArgs(['--resume', '/tmp/resume.pdf', '--no-persistent-cdp']);
+  assert.equal(noPersistOpts.persistentCdp, false);
+
+  const stopOpts = parseApplyArgs(['--stop-cdp-relay']);
+  assert.equal(stopOpts.stopCdpRelay, true);
+  assert.equal(stopOpts.resumePath, '');
+});
+
+test('runOneCommandApply handles --stop-cdp-relay and reuses ensurePersistentCdpRelayFn when attaching', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'apply-persist-cdp-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pilotDir = join(root, 'private', 'pilot');
+  mkdirSync(pilotDir, { recursive: true });
+
+  const stopLogs = [];
+  const stopRes = await runOneCommandApply(
+    parseApplyArgs(['--stop-cdp-relay', '--pilot-dir', pilotDir], {}, { rootDir: root }),
+    {
+      stopPersistentCdpRelayFn: async () => ({ stopped: true, pid: 12345 }),
+      log: (line) => stopLogs.push(line),
+    },
+  );
+  assert.equal(stopRes.stopped, true);
+  assert.equal(stopRes.pid, 12345);
+  assert.equal(stopRes.exitCode, 0);
+  assert.ok(stopLogs.some((l) => l.includes('Stopped persistent Chrome CDP relay')));
+
+  const pdf = writeSyntheticPdf(root, 'resume.pdf');
+  const attachLogs = [];
+  let bridgeTarget = null;
+  const opts = parseApplyArgs(
+    [
+      '--resume',
+      pdf.path,
+      '--pilot-dir',
+      pilotDir,
+      '--sites',
+      'naukri',
+      '--per-site-limit',
+      '1',
+      '--port',
+      '0',
+      '--no-open',
+      '--skip-onboarding',
+    ],
+    {},
+    { rootDir: root },
+  );
+
+  const outcome = await runOneCommandApply(opts, {
+    resolvePlaywright: () => 'ok',
+    probeLoopbackCdpUrlFn: async () => 'ws://127.0.0.1:9222/devtools/browser',
+    probePersistentCdpRelayFn: async () => null,
+    ensurePersistentCdpRelayFn: async () => ({
+      wsEndpoint: 'ws://127.0.0.1:9228/devtools/browser',
+      reused: false,
+      spawned: true,
+    }),
+    openApprovedCdpBridgeFn: async (ws) => {
+      bridgeTarget = ws;
+      return {
+        wsEndpoint: 'ws://127.0.0.1:59998/devtools/browser/proxy-relay',
+        markHandshakeComplete: () => {},
+        close: async () => {},
+      };
+    },
+    connectOverCdpFn: async () => ({
+      contexts: () => [{ setDefaultTimeout() {}, pages: () => [] }],
+      close: async () => {},
+    }),
+    runAutonomousBatchFn: async () => ({
+      status: 'batch_preflight_complete',
+      execute: false,
+      jobs_discovered: 0,
+      jobs_processed: 0,
+      jobs_ready: 0,
+      portal_statuses: {},
+    }),
+    waitForExit: false,
+    registerSignals: false,
+    log: (line) => attachLogs.push(line),
+  });
+  await outcome.shutdown();
+
+  assert.equal(bridgeTarget, 'ws://127.0.0.1:9228/devtools/browser');
+  assert.ok(attachLogs.some((l) => l.includes('Started persistent Chrome CDP relay')));
+});

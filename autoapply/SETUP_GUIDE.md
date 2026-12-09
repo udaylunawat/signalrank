@@ -507,3 +507,10 @@ Evidence JSONs, HTML snapshots, full-page screenshots, and per-run timing files 
    node apply.mjs --resume ~/Documents/resume.pdf --enable-ats --targets-file ./targets.jsonl --ats-mode=draft
    ```
 4. **Safety Modes:** Keep `--ats-mode=draft` (default) to review every ATS/Workday application in the Dashboard before clicking **Approve & Submit Draft**. Workday Sign-In, Create Account, and Email OTP screens always pause for manual human completion.
+
+## Allow-Once Persistent CDP Relay (Chrome 136+)
+
+AutoApply's `--persistent-cdp` mode (enabled by default) keeps a single loopback-only CDP relay (`127.0.0.1:9228`) connected to Chrome's `chrome://inspect/#remote-debugging` endpoint (`127.0.0.1:9222`). Approve Chrome's native **Allow** prompt once, and subsequent `apply.mjs` runs reuse the session automatically.
+
+- Disable per run: `--no-persistent-cdp`
+- Stop the background relay: `node apply.mjs --stop-cdp-relay`

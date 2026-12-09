@@ -113,3 +113,11 @@ AutoApply supports discovering direct company ATS roles from **HiringCafe** (`hi
 - **Draft vs. Submit (`--ats-mode=draft|submit`):** Defaults to `draft` (fills all fields and pauses for human review before final Submit). Use `--ats-mode=submit` only for explicitly authorized autonomous submissions.
 - **Simplify Copilot (`--simplify=auto|prefer|off`):** Defaults to `auto`. When attached to an existing Chrome CDP window (`attachMode: 'auto'`), AutoApply detects Simplify Copilot, triggers its autofill, preserves valid non-sensitive values, fills remaining gaps deterministically, and uploads your isolated per-JD resume PDF.
 - **OpeningsFirst & MCP Interop (`--targets-file <path>`):** Supports public `openingsfirst.com` listings, your already-signed-in Chrome CDP session (pausing cleanly on member gates), or a local `.json`/`.jsonl` export from the OpeningsFirst MCP server via `--targets-file`.
+
+## Allow-Once Persistent CDP Relay (Chrome 136+)
+
+When attaching to an existing Chrome window with `chrome://inspect/#remote-debugging`, AutoApply automatically starts a loopback-only persistent CDP relay (`127.0.0.1:9228`) by default (`--persistent-cdp`). You click **Allow** in Chrome **once**, and subsequent `apply.mjs` runs reuse that approved upstream session without triggering another Allow dialog.
+
+- `--persistent-cdp` (default: enabled): Reuse one Allow-Once Chrome CDP relay across runs.
+- `--no-persistent-cdp`: Disable the persistent relay and connect directly per run.
+- `--stop-cdp-relay`: Stop the background persistent Chrome CDP relay and exit.

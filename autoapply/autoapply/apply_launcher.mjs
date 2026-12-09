@@ -121,6 +121,8 @@ export function formatApplyHelp() {
     '  --low-memory / --no-low-memory Force or disable 1-tab Low Memory Mode (auto on <= 8 GiB RAM)',
     '  --attach                       Strictly require attaching to an existing Chrome CDP window (default: auto-attach if listening, else fallback)',
     '  --cdp-url <ws://...>           Strict loopback CDP WebSocket URL (default probe: AUTOAPPLY_CDP_URL / 127.0.0.1:9222 / 9228)',
+    '  --persistent-cdp / --no-persistent-cdp Reuse one Allow-Once Chrome CDP relay across runs (default: true)',
+    '  --stop-cdp-relay               Stop the background persistent Chrome CDP relay and exit',
     '  --new-browser / --managed-profile Always launch a separate managed persistent Chrome window instead of attaching to existing Chrome',
     '  --pilot-dir <dir>              Private pilot ledger & capture dir (default: <autoapply>/private/pilot)',
     '  --profile-dir <dir>            Managed Chrome profile dir (default: <autoapply>/private/browser-profile)',
@@ -167,6 +169,8 @@ export function parseApplyArgs(
   let openBrowser = true;
   let skipOnboarding = false;
   let fastReconcile = true;
+  let persistentCdp = true;
+  let stopCdpRelay = false;
   let enableAts = false;
   let atsMode = 'draft';
   let simplifyMode = 'auto';
@@ -289,6 +293,12 @@ export function parseApplyArgs(
       const { value, consumed } = readFlagValue(argv, i, '--port');
       portRaw = value;
       i += consumed;
+    } else if (arg === '--persistent-cdp') {
+      persistentCdp = true;
+    } else if (arg === '--no-persistent-cdp') {
+      persistentCdp = false;
+    } else if (arg === '--stop-cdp-relay') {
+      stopCdpRelay = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -307,7 +317,7 @@ export function parseApplyArgs(
   const attach = attachMode === 'strict' ? true : attachMode === 'auto' ? 'auto' : false;
 
   const effectiveResumeRaw = (resumePath || env?.AUTOAPPLY_RESUME_PATH || '').trim();
-  if (!help && !effectiveResumeRaw) {
+  if (!help && !stopCdpRelay && !effectiveResumeRaw) {
     throw new Error(
       'Missing required --resume <path-to-resume.pdf>. Run `node apply.mjs --help` for usage.',
     );
@@ -398,6 +408,8 @@ export function parseApplyArgs(
     openBrowser,
     skipOnboarding,
     fastReconcile,
+    persistentCdp,
+    stopCdpRelay,
     enableAts,
     atsMode,
     simplifyMode,
@@ -834,6 +846,18 @@ export async function runOneCommandApply(options, deps = {}) {
   const log = deps.log ?? ((line) => process.stdout.write(`${line}\n`));
   const logErr = deps.logErr ?? ((line) => process.stderr.write(`${line}\n`));
 
+  if (options.stopCdpRelay) {
+    const stopRelayFn = deps.stopPersistentCdpRelayFn
+      ?? (await import('./cdp_relay.mjs')).stopPersistentCdpRelay;
+    const res = await stopRelayFn({ pilotDir: options.pilotDir });
+    if (res.stopped) {
+      log(`Stopped persistent Chrome CDP relay (pid ${res.pid})`);
+    } else {
+      log('No active persistent Chrome CDP relay found.');
+    }
+    return { stopped: res.stopped, pid: res.pid, exitCode: 0 };
+  }
+
   const preflight = runPreflightChecks({
     resumePath: options.resumePath,
     nodeVersion: deps.nodeVersion ?? process.versions.node,
@@ -1009,7 +1033,7 @@ export async function runOneCommandApply(options, deps = {}) {
         const probeCdpFn = deps.probeLoopbackCdpUrlFn ?? probeLoopbackCdpUrl;
         const discoveredWs = await probeCdpFn(options.cdpUrl);
         if (discoveredWs || effectiveAttachMode === 'strict') {
-          const targetWs = discoveredWs || options.cdpUrl;
+          let targetWs = discoveredWs || options.cdpUrl;
           const openBridgeFn = deps.openApprovedCdpBridgeFn
             ?? (await import('./cdp_bridge.mjs')).openApprovedCdpBridge;
           const connectOverCdpFn = deps.connectOverCdpFn
@@ -1019,6 +1043,42 @@ export async function runOneCommandApply(options, deps = {}) {
             });
           let bridge = null;
           try {
+            if (
+              options.persistentCdp !== false &&
+              (!deps.openApprovedCdpBridgeFn || deps.ensurePersistentCdpRelayFn)
+            ) {
+              const targetPort = (() => {
+                try {
+                  return new URL(targetWs).port;
+                } catch {
+                  return '';
+                }
+              })();
+              if (targetPort !== '9228') {
+                const cdpRelayMod = (!deps.probePersistentCdpRelayFn || !deps.ensurePersistentCdpRelayFn)
+                  ? await import('./cdp_relay.mjs')
+                  : null;
+                const probeRelayFn = deps.probePersistentCdpRelayFn ?? cdpRelayMod.probePersistentCdpRelay;
+                const ensureRelayFn = deps.ensurePersistentCdpRelayFn ?? cdpRelayMod.ensurePersistentCdpRelay;
+                const runningRelay = await probeRelayFn(9228);
+                if (runningRelay?.wsEndpoint) {
+                  targetWs = runningRelay.wsEndpoint;
+                  log('Reusing persistent Chrome CDP session (no Allow prompt needed)');
+                } else {
+                  const relay = await ensureRelayFn({
+                    upstreamUrl: targetWs,
+                    relayPort: 9228,
+                    pilotDir: options.pilotDir,
+                  });
+                  targetWs = relay.wsEndpoint;
+                  log(
+                    relay.reused
+                      ? 'Reusing persistent Chrome CDP session (no Allow prompt needed)'
+                      : 'Started persistent Chrome CDP relay on 127.0.0.1:9228 (future runs reuse this Allow approval)',
+                  );
+                }
+              }
+            }
             bridge = await openBridgeFn(targetWs, {
               timeoutMs: 180000,
             });
