@@ -22,8 +22,9 @@ export async function detectSimplifyCopilot(page) {
   return page.evaluate(() => {
     const CONTAINER_SELECTOR = '[id*="simplify" i], [class*="simplify" i], [data-simplify]';
     const CONTROL_SELECTOR = 'button, a, [role="button"], input[type="button"]';
-    const FORBIDDEN_LABEL_RE = /\b(submit|next|continue|apply|register|sign\s*in|create\s*account)\b/i;
-    const AUTOFILL_LABEL_RE = /\bautofill(?:\s+this\s+page)?\b/i;
+    const FORBIDDEN_LABEL_RE = /\b(generate\s+with\s+ai|submit|next|continue|apply|register|sign\s*in|create\s*account|report|settings|collapse|resume\s*score|profile)\b/i;
+    const AUTOFILL_THIS_PAGE_RE = /\bautofill\s+this\s+page\b/i;
+    const AUTOFILL_LABEL_RE = /\bautofill\b/i;
 
     const isVisible = (el) => {
       if (!el || el.nodeType !== 1) return false;
@@ -39,19 +40,31 @@ export async function detectSimplifyCopilot(page) {
       el.getAttribute('aria-disabled') === 'true' ||
       el.hasAttribute('disabled');
 
-    const getControlLabel = (el) =>
-      (
-        el.getAttribute('aria-label') ||
-        el.getAttribute('title') ||
-        el.value ||
-        el.textContent ||
-        ''
-      )
-        .replace(/\s+/g, ' ')
-        .trim();
+    const getControlLabels = (el) =>
+      [el.getAttribute('aria-label'), el.getAttribute('title'), el.value, el.textContent]
+        .map((s) => String(s ?? '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
 
-    const isAutofillTrigger = (el) => {
-      if (!el || el.nodeType !== 1 || isDisabled(el)) return false;
+    const getControlLabel = (el) => getControlLabels(el)[0] || '';
+
+    const isNavTab = (el) => {
+      if (!el) return false;
+      if (el.getAttribute('role') === 'tab') return true;
+      const parent = el.parentElement;
+      if (!parent) return false;
+      const parentRole = parent.getAttribute('role') || '';
+      if (parentRole === 'tablist') return true;
+      const siblings = Array.from(parent.children || []);
+      const hasTabSiblings = siblings.some((sib) => {
+        if (sib === el) return false;
+        const sibLabel = getControlLabel(sib);
+        return /\b(resume\s*score|profile)\b/i.test(sibLabel);
+      });
+      return hasTabSiblings;
+    };
+
+    const scoreAutofillTrigger = (el) => {
+      if (!el || el.nodeType !== 1 || isDisabled(el)) return 0;
       const tag = el.tagName;
       const role = el.getAttribute('role') || '';
       const isControl =
@@ -59,36 +72,46 @@ export async function detectSimplifyCopilot(page) {
         tag === 'A' ||
         role === 'button' ||
         (tag === 'INPUT' && el.type === 'button');
-      if (!isControl) return false;
-      const label = getControlLabel(el);
-      if (!label || FORBIDDEN_LABEL_RE.test(label)) return false;
-      return AUTOFILL_LABEL_RE.test(label);
+      if (!isControl) return 0;
+      const labels = getControlLabels(el);
+      if (labels.length === 0 || labels.some((l) => FORBIDDEN_LABEL_RE.test(l))) return 0;
+      const id = (el.id || '').toLowerCase();
+      const testId = (el.getAttribute('data-testid') || '').toLowerCase();
+      if (id === 'fill-button' || (testId.includes('autofill') && !isNavTab(el)) || labels.some((l) => AUTOFILL_THIS_PAGE_RE.test(l))) {
+        return 3;
+      }
+      if (!labels.some((l) => AUTOFILL_LABEL_RE.test(l))) return 0;
+      if (!isNavTab(el)) return 2;
+      return 1;
     };
 
     let detected = false;
     let hasTrigger = false;
     let location = null;
     let triggerText = null;
+    let bestScore = 0;
+
+    const recordCandidate = (el, inShadow) => {
+      if (!isVisible(el)) return;
+      const score = scoreAutofillTrigger(el);
+      if (score <= 0) return;
+      detected = true;
+      hasTrigger = true;
+      if (score > bestScore) {
+        bestScore = score;
+        location = inShadow ? 'shadow_dom' : (location || 'main_dom');
+        triggerText = getControlLabel(el);
+      }
+    };
 
     const scanContainerControls = (container, inShadow) => {
       if (container.matches && container.matches(CONTROL_SELECTOR)) {
-        if (isVisible(container) && isAutofillTrigger(container)) {
-          detected = true;
-          hasTrigger = true;
-          location = inShadow ? 'shadow_dom' : (location || 'main_dom');
-          if (!triggerText) triggerText = getControlLabel(container);
-        }
+        recordCandidate(container, inShadow);
       }
       if (!container.querySelectorAll) return;
       const controls = container.querySelectorAll(CONTROL_SELECTOR);
       for (const ctrl of controls) {
-        if (isVisible(ctrl) && isAutofillTrigger(ctrl)) {
-          detected = true;
-          hasTrigger = true;
-          location = inShadow ? 'shadow_dom' : (location || 'main_dom');
-          if (!triggerText) triggerText = getControlLabel(ctrl);
-          break;
-        }
+        recordCandidate(ctrl, inShadow);
       }
     };
 
@@ -138,9 +161,9 @@ export async function runCooperativeSimplifyAutofill(
   page,
   {
     mode = 'auto',
-    settleTimeoutMs = 3000,
-    quietWindowMs = 120,
-    preferWaitMs = 900,
+    settleTimeoutMs = 4500,
+    quietWindowMs = 200,
+    preferWaitMs = 2000,
   } = {},
 ) {
   const totalStart = Date.now();
@@ -176,8 +199,9 @@ export async function runCooperativeSimplifyAutofill(
         const t0 = performance.now();
         const CONTAINER_SELECTOR = '[id*="simplify" i], [class*="simplify" i], [data-simplify]';
         const CONTROL_SELECTOR = 'button, a, [role="button"], input[type="button"]';
-        const FORBIDDEN_LABEL_RE = /\b(submit|next|continue|apply|register|sign\s*in|create\s*account)\b/i;
-        const AUTOFILL_LABEL_RE = /\bautofill(?:\s+this\s+page)?\b/i;
+        const FORBIDDEN_LABEL_RE = /\b(generate\s+with\s+ai|submit|next|continue|apply|register|sign\s*in|create\s*account|report|settings|collapse|resume\s*score|profile)\b/i;
+        const AUTOFILL_THIS_PAGE_RE = /\bautofill\s+this\s+page\b/i;
+        const AUTOFILL_LABEL_RE = /\bautofill\b/i;
 
         const isVisible = (el) => {
           if (!el || el.nodeType !== 1) return false;
@@ -193,19 +217,29 @@ export async function runCooperativeSimplifyAutofill(
           el.getAttribute('aria-disabled') === 'true' ||
           el.hasAttribute('disabled');
 
-        const getControlLabel = (el) =>
-          (
-            el.getAttribute('aria-label') ||
-            el.getAttribute('title') ||
-            el.value ||
-            el.textContent ||
-            ''
-          )
-            .replace(/\s+/g, ' ')
-            .trim();
+        const getControlLabels = (el) =>
+          [el.getAttribute('aria-label'), el.getAttribute('title'), el.value, el.textContent]
+            .map((s) => String(s ?? '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean);
 
-        const isAutofillTrigger = (el) => {
-          if (!el || el.nodeType !== 1 || isDisabled(el)) return false;
+        const getControlLabel = (el) => getControlLabels(el)[0] || '';
+
+        const isNavTab = (el) => {
+          if (!el) return false;
+          if (el.getAttribute('role') === 'tab') return true;
+          const parent = el.parentElement;
+          if (!parent) return false;
+          const parentRole = parent.getAttribute('role') || '';
+          if (parentRole === 'tablist') return true;
+          const siblings = Array.from(parent.children || []);
+          return siblings.some((sib) => {
+            if (sib === el) return false;
+            return /\b(resume\s*score|profile)\b/i.test(getControlLabel(sib));
+          });
+        };
+
+        const scoreAutofillTrigger = (el) => {
+          if (!el || el.nodeType !== 1 || isDisabled(el)) return 0;
           const tag = el.tagName;
           const role = el.getAttribute('role') || '';
           const isControl =
@@ -213,31 +247,43 @@ export async function runCooperativeSimplifyAutofill(
             tag === 'A' ||
             role === 'button' ||
             (tag === 'INPUT' && el.type === 'button');
-          if (!isControl) return false;
-          const label = getControlLabel(el);
-          if (!label || FORBIDDEN_LABEL_RE.test(label)) return false;
-          return AUTOFILL_LABEL_RE.test(label);
+          if (!isControl) return 0;
+          const labels = getControlLabels(el);
+          if (labels.length === 0 || labels.some((l) => FORBIDDEN_LABEL_RE.test(l))) return 0;
+          const id = (el.id || '').toLowerCase();
+          const testId = (el.getAttribute('data-testid') || '').toLowerCase();
+          if (id === 'fill-button' || (testId.includes('autofill') && !isNavTab(el)) || labels.some((l) => AUTOFILL_THIS_PAGE_RE.test(l))) {
+            return 3;
+          }
+          if (!labels.some((l) => AUTOFILL_LABEL_RE.test(l))) return 0;
+          if (!isNavTab(el)) return 2;
+          return 1;
         };
 
         const findTrigger = () => {
           let detected = false;
           let triggerEl = null;
+          let triggerScore = 0;
+
+          const recordCandidate = (el) => {
+            if (!isVisible(el)) return;
+            const score = scoreAutofillTrigger(el);
+            if (score <= 0) return;
+            detected = true;
+            if (score > triggerScore) {
+              triggerScore = score;
+              triggerEl = el;
+            }
+          };
 
           const checkContainer = (container) => {
             if (container.matches && container.matches(CONTROL_SELECTOR)) {
-              if (isVisible(container) && isAutofillTrigger(container)) {
-                detected = true;
-                if (!triggerEl) triggerEl = container;
-              }
+              recordCandidate(container);
             }
             if (!container.querySelectorAll) return;
             const controls = container.querySelectorAll(CONTROL_SELECTOR);
             for (const ctrl of controls) {
-              if (isVisible(ctrl) && isAutofillTrigger(ctrl)) {
-                detected = true;
-                if (!triggerEl) triggerEl = ctrl;
-                return;
-              }
+              recordCandidate(ctrl);
             }
           };
 
@@ -250,7 +296,6 @@ export async function runCooperativeSimplifyAutofill(
               for (const container of containers) {
                 if (isVisible(container)) detected = true;
                 checkContainer(container);
-                if (triggerEl) return;
               }
             }
             const all = root.querySelectorAll('*');
@@ -262,24 +307,26 @@ export async function runCooperativeSimplifyAutofill(
                   /simplify/i.test(el.tagName || '');
                 if (isHostSimplify && isVisible(el)) detected = true;
                 scanRoot(el.shadowRoot, isHostSimplify);
-                if (triggerEl) return;
               }
             }
           };
 
           scanRoot(document, false);
-          return { detected, triggerEl };
+          return { detected, triggerEl, triggerScore };
         };
 
         const snapshotFormValues = () => {
           const out = {};
-          const controls = document.querySelectorAll('input, textarea, select');
+          const controls = document.querySelectorAll('input, textarea, select, [role="combobox"]');
           let idx = 0;
           for (const el of controls) {
             if (el.type === 'file' || el.type === 'hidden' || el.type === 'submit' || el.type === 'button') continue;
             const key = el.getAttribute('data-autoapply-field') || el.id || el.name || `idx_${idx++}`;
             if (el.type === 'checkbox' || el.type === 'radio') {
               if (el.checked) out[key] = el.value || 'checked';
+            } else if (el.getAttribute('role') === 'combobox') {
+              const val = (el.value || el.getAttribute('aria-valuetext') || el.textContent || '').replace(/\s+/g, ' ').trim();
+              if (val) out[key] = val;
             } else {
               const val = (el.value || '').trim();
               if (val) out[key] = val;
@@ -289,7 +336,7 @@ export async function runCooperativeSimplifyAutofill(
         };
 
         const warnings = [];
-        let { detected, triggerEl } = findTrigger();
+        let { detected, triggerEl, triggerScore } = findTrigger();
 
         if (runMode === 'prefer' && (!detected || !triggerEl)) {
           await new Promise((resolve) => {
@@ -305,6 +352,7 @@ export async function runCooperativeSimplifyAutofill(
               const res = findTrigger();
               detected = res.detected;
               triggerEl = res.triggerEl;
+              triggerScore = res.triggerScore;
               if (detected && triggerEl) finish();
             });
             const target = document.body || document.documentElement;
@@ -358,9 +406,41 @@ export async function runCooperativeSimplifyAutofill(
         document.addEventListener('change', markActivity, { capture: true, passive: true });
 
         let clicked = false;
+        let usedTabFallbackWithoutAction = false;
         try {
-          triggerEl.click();
-          clicked = true;
+          if (triggerScore === 1) {
+            triggerEl.click();
+            await new Promise((resolve) => {
+              const start = Date.now();
+              const poll = () => {
+                const next = findTrigger();
+                if (next.triggerEl && next.triggerScore >= 2) {
+                  triggerEl = next.triggerEl;
+                  triggerScore = next.triggerScore;
+                  resolve();
+                  return;
+                }
+                if (Date.now() - start >= 400) {
+                  resolve();
+                  return;
+                }
+                setTimeout(poll, 20);
+              };
+              setTimeout(poll, 20);
+            });
+            if (triggerScore >= 2) {
+              triggerEl.click();
+              lastActivity = Date.now();
+              clicked = true;
+            } else {
+              usedTabFallbackWithoutAction = true;
+              clicked = true;
+            }
+          } else {
+            triggerEl.click();
+            lastActivity = Date.now();
+            clicked = true;
+          }
         } catch {
           clicked = false;
         }
@@ -419,7 +499,7 @@ export async function runCooperativeSimplifyAutofill(
         return {
           mode: runMode,
           detected: true,
-          triggered: true,
+          triggered: usedTabFallbackWithoutAction ? populatedSelectors.length > 0 : true,
           filledFieldCount: populatedSelectors.length,
           populatedSelectors,
           snapshotBefore,

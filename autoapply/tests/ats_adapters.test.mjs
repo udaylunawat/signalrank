@@ -1094,3 +1094,102 @@ test('P1-2, P1-8, P1-10, P1-11: rateGovernor acquire/telemetry, handover control
   const ledgerAfter = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
   assert.equal(ledgerAfter.saved_form_answers.length, 1, 'Essay and consent must NOT be auto-saved');
 });
+
+test('leaveDraftOpen: true fills Simplify first, deterministic gaps, uploads isolated PDF, keeps page open without clicking Submit', async (t) => {
+  const env = makeEnv(t);
+  let postHits = 0;
+  const attachRoute = await startLoopback(t, (url, req) => {
+    if (req.method === 'POST') {
+      postHits += 1;
+      return { body: '<h1>Submitted</h1>' };
+    }
+    return {
+      body: `
+      <html><body>
+        <form method="post" action="/submit">
+          <label for="first_name">First Name *</label>
+          <input id="first_name" name="first_name" required />
+          <label for="email">Email *</label>
+          <input id="email" name="email" type="email" required />
+          <label for="source">How did you hear about us? *</label>
+          <select id="source" name="source" required>
+            <option value="">Select...</option>
+            <option value="HiringCafe">HiringCafe</option>
+            <option value="Other">Other</option>
+          </select>
+          <label for="country">Country *</label>
+          <input id="country" name="country" required />
+          <label for="resume">Resume *</label>
+          <input id="resume" name="resume" type="file" />
+          <button type="submit">Submit Application</button>
+        </form>
+        <div class="simplify-jobs-shadow-root"></div>
+        <script>
+          const host = document.querySelector('.simplify-jobs-shadow-root');
+          const sr = host.attachShadow({ mode: 'open' });
+          sr.innerHTML = '<button id="fill-button" aria-label="Autofill this page">Autofill This Page</button>';
+          sr.getElementById('fill-button').addEventListener('click', () => {
+            document.getElementById('first_name').value = 'Asha';
+          });
+        </script>
+      </body></html>
+    `,
+    };
+  });
+
+  const context = await sharedBrowser.newContext();
+  await attachRoute(context, ['boards.greenhouse.io']);
+  try {
+    const jobUrl = 'https://boards.greenhouse.io/acme/jobs/999';
+    const res = await runGreenhouse({
+      context,
+      ledgerPath: env.ledgerPath,
+      command: {
+        jobUrl,
+        expectedTitle: 'Staff Engineer',
+        atsMode: 'draft',
+        leaveDraftOpen: true,
+        execute: true,
+        batchId: env.batchId,
+        resumePath: env.resume.path,
+        resumeSha256: env.resume.sha256,
+        simplifyMode: 'auto',
+        simplifyQuietWindowMs: 25,
+      },
+    });
+    assert.equal(res.status, 'draft_ready');
+    assert.equal(res.tab_kept_open, true);
+    assert.equal(res.submitted, false);
+    assert.equal(res.simplify_assisted, true);
+    assert.equal(res.resume_upload?.sha256, env.resume.sha256);
+    assert.equal(postHits, 0);
+    const openPages = context.pages();
+    assert.equal(openPages.length, 1);
+    assert.equal(openPages[0].isClosed(), false);
+    assert.equal(await openPages[0].locator('#source').inputValue(), 'HiringCafe');
+    assert.equal(await openPages[0].locator('#country').inputValue(), 'India');
+
+    assert.equal(await resolveAtsDeterministicField({ label: 'Country of work authorization', type: 'text', nameAttr: '', idAttr: '' }, { city: 'Pune', phone: '+919999999999' }), null);
+    assert.equal(await resolveAtsDeterministicField({ label: 'Country of citizenship', type: 'text', nameAttr: '', idAttr: '' }, { city: 'Pune', phone: '+919999999999' }), null);
+
+    await assert.rejects(
+      () => runGreenhouse({
+        context,
+        ledgerPath: env.ledgerPath,
+        command: {
+          jobUrl,
+          expectedTitle: 'Staff Engineer',
+          atsMode: 'submit',
+          leaveDraftOpen: true,
+          execute: true,
+          batchId: env.batchId,
+          resumePath: env.resume.path,
+          resumeSha256: env.resume.sha256,
+        },
+      }),
+      /leaveDraftOpen is only valid when atsMode === "draft"/,
+    );
+  } finally {
+    await context.close();
+  }
+});

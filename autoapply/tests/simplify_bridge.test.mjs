@@ -802,3 +802,97 @@ test('15. Latency benchmark: full Simplify detect+trigger+settle+ATS-fill+verify
     await context.close();
   }
 });
+
+test('16. Real CWS Simplify Shadow DOM: clicks #fill-button ("Autofill This Page"), never nav tab or Generate with AI', async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    await page.setContent(`
+      <form>
+        <input id="first_name" type="text" />
+        <div role="combobox" id="country_combo" aria-valuetext=""></div>
+      </form>
+      <div class="simplify-jobs-shadow-root"></div>
+      <div class="simplify-jobs-shadow-root" id="essay-host"></div>
+      <script>
+        window.__clicks = [];
+        const mainHost = document.querySelector('.simplify-jobs-shadow-root');
+        const sr = mainHost.attachShadow({ mode: 'open' });
+        sr.innerHTML = \`
+          <div role="tablist">
+            <button id="nav-autofill">Autofill</button>
+            <button id="nav-score">Resume Score</button>
+            <button id="nav-profile">Profile</button>
+          </div>
+          <button id="fill-button" aria-label="Autofill this page">Autofill This Page</button>
+        \`;
+        sr.getElementById('nav-autofill').addEventListener('click', () => window.__clicks.push('nav-autofill'));
+        sr.getElementById('fill-button').addEventListener('click', () => {
+          window.__clicks.push('fill-button');
+          document.getElementById('first_name').value = 'Asha';
+          document.getElementById('country_combo').setAttribute('aria-valuetext', 'India');
+        });
+        const essayHost = document.getElementById('essay-host');
+        const essaySr = essayHost.attachShadow({ mode: 'open' });
+        essaySr.innerHTML = '<button id="gen-ai">Generate with AI</button>';
+        essaySr.getElementById('gen-ai').addEventListener('click', () => window.__clicks.push('gen-ai'));
+      </script>
+    `);
+
+    const det = await detectSimplifyCopilot(page);
+    assert.equal(det.detected, true);
+    assert.equal(det.hasTrigger, true);
+    assert.equal(det.location, 'shadow_dom');
+    assert.match(det.triggerText, /autofill this page/i);
+
+    const res = await runCooperativeSimplifyAutofill(page, { mode: 'auto', quietWindowMs: 30, settleTimeoutMs: 500 });
+    assert.equal(res.triggered, true);
+    assert.equal(res.filledFieldCount, 2);
+    const clicks = await page.evaluate(() => window.__clicks);
+    assert.deepEqual(clicks, ['fill-button']);
+  } finally {
+    await context.close();
+  }
+});
+
+test('17. Real CWS Simplify Shadow DOM: clicking Autofill nav tab reveals #fill-button and both are clicked in sequence', async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    await page.setContent(`
+      <form><input id="first_name" type="text" /></form>
+      <div class="simplify-jobs-shadow-root"></div>
+      <script>
+        window.__clicks = [];
+        const mainHost = document.querySelector('.simplify-jobs-shadow-root');
+        const sr = mainHost.attachShadow({ mode: 'open' });
+        sr.innerHTML = \`
+          <div id="tabs">
+            <button id="nav-autofill">Autofill</button>
+            <button id="nav-score">Resume Score</button>
+          </div>
+          <div id="panel"></div>
+        \`;
+        sr.getElementById('nav-autofill').addEventListener('click', () => {
+          window.__clicks.push('nav-autofill');
+          setTimeout(() => {
+            const panel = sr.getElementById('panel');
+            panel.innerHTML = '<button id="fill-button" aria-label="Autofill this page">Autofill This Page</button>';
+            sr.getElementById('fill-button').addEventListener('click', () => {
+              window.__clicks.push('fill-button');
+              document.getElementById('first_name').value = 'Asha';
+            });
+          }, 40);
+        });
+      </script>
+    `);
+
+    const res = await runCooperativeSimplifyAutofill(page, { mode: 'auto', quietWindowMs: 30, settleTimeoutMs: 800 });
+    assert.equal(res.triggered, true);
+    assert.equal(res.filledFieldCount, 1);
+    const clicks = await page.evaluate(() => window.__clicks);
+    assert.deepEqual(clicks, ['nav-autofill', 'fill-button']);
+  } finally {
+    await context.close();
+  }
+});

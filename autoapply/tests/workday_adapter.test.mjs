@@ -1049,3 +1049,73 @@ test('Workday adapter rolls back newly generated vault entry on "already exists"
   assert.equal(handovers[0].kind, 'workday_account_required');
   assert.equal((await vault.listMetadata()).length, 0);
 });
+
+test('Workday leaveDraftOpen: true fills cooperatively, uploads isolated PDF, pauses on Submit, keeps page open', async (t) => {
+  const env = makeEnv(t);
+  let postHits = 0;
+  const attachRoute = await startLoopback(t, (url, req) => {
+    if (req.method === 'POST') {
+      postHits += 1;
+      return { body: '<h1>Submitted</h1>' };
+    }
+    return {
+      body: `
+      <html><body>
+        <form method="post" action="/submit">
+          <div data-automation-id="step-1">
+            <label for="wd-first">First Name *</label>
+            <input id="wd-first" name="first_name" required />
+            <label for="wd-email">Email *</label>
+            <input id="wd-email" name="email" type="email" required />
+            <label for="wd-resume">Resume</label>
+            <input id="wd-resume" name="resume" type="file" />
+            <button type="submit" data-automation-id="bottom-navigation-next-button">Submit</button>
+          </div>
+        </form>
+        <div class="simplify-jobs-shadow-root"></div>
+        <script>
+          const host = document.querySelector('.simplify-jobs-shadow-root');
+          const sr = host.attachShadow({ mode: 'open' });
+          sr.innerHTML = '<button id="fill-button" aria-label="Autofill this page">Autofill This Page</button>';
+          sr.getElementById('fill-button').addEventListener('click', () => {
+            document.getElementById('wd-first').value = 'Asha';
+          });
+        </script>
+      </body></html>
+    `,
+    };
+  });
+
+  const context = await sharedBrowser.newContext();
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  try {
+    const jobUrl = 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/ML-Engineer_R999';
+    const res = await runWorkday({
+      context,
+      ledgerPath: env.ledgerPath,
+      command: {
+        jobUrl,
+        expectedTitle: 'ML Engineer',
+        atsMode: 'draft',
+        leaveDraftOpen: true,
+        execute: true,
+        batchId: env.batchId,
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+        simplifyMode: 'auto',
+        simplifyQuietWindowMs: 25,
+      },
+    });
+    assert.equal(res.status, 'draft_ready');
+    assert.equal(res.tab_kept_open, true);
+    assert.equal(res.submitted, false);
+    assert.equal(res.simplify_assisted, true);
+    assert.equal(res.resume_upload?.sha256, env.resumeSha256);
+    assert.equal(postHits, 0);
+    const openPages = context.pages();
+    assert.equal(openPages.length, 1);
+    assert.equal(openPages[0].isClosed(), false);
+  } finally {
+    await context.close();
+  }
+});

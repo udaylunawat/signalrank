@@ -218,6 +218,10 @@ export async function run({
   if (!['draft', 'submit'].includes(atsMode)) {
     throw Error(`Unsupported atsMode "${atsMode}"; expected "draft" or "submit"`);
   }
+  const leaveDraftOpen = command.leaveDraftOpen === true;
+  if (leaveDraftOpen && atsMode !== 'draft') {
+    throw Error('leaveDraftOpen is only valid when atsMode === "draft"');
+  }
 
   const allowAccountCreation = command.execute === true && command.allowAccountCreation === true;
   const allowVaultSignIn = command.execute === true && command.allowVaultSignIn === true;
@@ -239,6 +243,7 @@ export async function run({
   const { atsFacts, openRouterRegistry } = buildAtsFacts(ledger);
 
   const ownsPage = !existingPage;
+  let keepOpen = false;
   const page = existingPage ?? await context.newPage();
   page.setDefaultTimeout(20000);
   const detachTracker = command.trimTrackers === true ? await attachSafeTrackerTrimming(page) : null;
@@ -487,6 +492,7 @@ export async function run({
 
     const filledSummary = [];
     const skippedOptional = [];
+    const unresolvedRequired = [];
     let resumeUpload = null;
     const maxSteps = 8;
 
@@ -675,6 +681,10 @@ export async function run({
             continue;
           }
           if (typeof requestHandover !== 'function') {
+            if (leaveDraftOpen) {
+              unresolvedRequired.push({ step, label: field.label, type: field.type, options: field.options });
+              continue;
+            }
             throw Error(`Required Workday field could not be resolved: ${field.label}`);
           }
           const handoverControlType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type)
@@ -735,6 +745,31 @@ export async function run({
 
       if (await submitBtn.isVisible().catch(() => false)) {
         if (atsMode === 'draft') {
+          if (leaveDraftOpen) {
+            await submitBtn.scrollIntoViewIfNeeded().catch(() => null);
+            keepOpen = true;
+            return {
+              status: unresolvedRequired.length === 0 ? 'draft_ready' : 'draft_needs_input',
+              site,
+              key: job.key,
+              url: page.url(),
+              ats_mode: 'draft',
+              simplify_detected: simplifyDetected,
+              simplify_assisted: simplifyAssisted,
+              simplify_filled_count: simplifyFilledCount,
+              submitted: false,
+              tab_kept_open: true,
+              steps_completed: step,
+              filled_fields: filledSummary,
+              unresolved_required: unresolvedRequired,
+              skipped_optional: skippedOptional,
+              resume_upload: resumeUpload,
+              account_created: accountCreated,
+              auto_signed_in: autoSignedIn,
+              credential_vault_backend: credentialVaultBackend,
+              credential_stored: credentialStored,
+            };
+          }
           if (typeof requestHandover !== 'function') {
             throw Error('Workday draft mode requires requestHandover for review_before_submit');
           }
@@ -920,6 +955,6 @@ export async function run({
   } finally {
     if (typeof detachTelemetry === 'function') detachTelemetry();
     if (detachTracker) await detachTracker();
-    if (ownsPage) await page.close().catch(() => null);
+    if (ownsPage && !keepOpen) await page.close().catch(() => null);
   }
 }

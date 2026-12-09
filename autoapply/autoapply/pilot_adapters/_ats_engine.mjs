@@ -227,6 +227,32 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
       return { value: atsFacts.city, source: 'deterministic_ats:city' };
     }
   }
+  if ((/\b(?:how\s+did\s+you\s+hear|where\s+did\s+you\s+hear|referral\s*source|application\s*source|job\s*source)\b/i.test(label) || /^source\b/i.test(label)) &&
+      !/open\s*source|code|data|fund|income|name|email|referr(?:er|ed\s+by)/i.test(label)) {
+    const preferredSources = ['HiringCafe', 'Job Board', 'Online Job Board', 'Website', 'Other'];
+    if (isOptionControl) {
+      for (const candidateOpt of preferredSources) {
+        const opt = matchBestOption(field.options, candidateOpt);
+        if (opt) return { value: opt, source: 'deterministic_ats:source' };
+      }
+    } else {
+      return { value: 'HiringCafe', source: 'deterministic_ats:source' };
+    }
+  }
+  if (/\bcountry(?:\s*\/\s*region)?\b/i.test(label) &&
+      !/\b(?:code|citizen|birth|visa|authori[sz]|passport|tax|sponsor|legal|permit|eligib|relocat|previous|former)/i.test(label)) {
+    const indianCities = /\b(pune|mumbai|bengaluru|bangalore|hyderabad|chennai|delhi|noida|gurugram|kolkata)\b/i;
+    const countryVal = atsFacts.country
+      || ((indianCities.test(String(atsFacts.city || '')) || String(atsFacts.phone || '').trim().startsWith('+91')) ? 'India' : null);
+    if (countryVal) {
+      if (isOptionControl) {
+        const opt = matchBestOption(field.options, countryVal);
+        if (opt) return { value: opt, source: 'deterministic_ats:country' };
+      } else {
+        return { value: countryVal, source: 'deterministic_ats:country' };
+      }
+    }
+  }
 
   // Fallback to shared deterministic Q&A resolvers (CTC, notice period, relocation, skill years, work mode)
   if (isOptionControl && Array.isArray(field.options) && field.options.length > 0) {
@@ -777,12 +803,17 @@ export async function runTier1AtsApplication({
   if (!['draft', 'submit'].includes(atsMode)) {
     throw Error(`Unsupported atsMode "${atsMode}"; expected "draft" or "submit"`);
   }
+  const leaveDraftOpen = command.leaveDraftOpen === true;
+  if (leaveDraftOpen && atsMode !== 'draft') {
+    throw Error('leaveDraftOpen is only valid when atsMode === "draft"');
+  }
 
   const { ledger, job } = validatePilotRun(ledgerPath, site, command);
   const resume = reviewedResume(command);
   const { atsFacts, openRouterRegistry } = buildAtsFacts(ledger);
 
   const ownsPage = !existingPage;
+  let keepOpen = false;
   const page = existingPage ?? await context.newPage();
   page.setDefaultTimeout(20000);
   const detachTracker = command.trimTrackers === true ? await attachSafeTrackerTrimming(page) : null;
@@ -910,6 +941,7 @@ export async function runTier1AtsApplication({
     const filledSummary = [];
     const filledRecords = [];
     const skippedOptional = [];
+    const unresolvedRequired = [];
     const unresolvedForOpenRouter = [];
     const pendingResolutions = new Map();
     const preservedFieldIds = new Set();
@@ -1073,6 +1105,10 @@ export async function runTier1AtsApplication({
           continue;
         }
         if (typeof requestHandover !== 'function') {
+          if (leaveDraftOpen) {
+            unresolvedRequired.push({ label: field.label, type: field.type, options: field.options });
+            continue;
+          }
           throw Error(`Required ATS field could not be resolved: ${field.label}`);
         }
         const handoverControlType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type)
@@ -1140,6 +1176,38 @@ export async function runTier1AtsApplication({
 
     // 9. Draft-before-submit review gate (fail-closed: requires explicit approval)
     if (atsMode === 'draft') {
+      if (leaveDraftOpen) {
+        resumeUpload = await uploadIsolatedResume(page, resume, { resumeSelector: hooks.resumeSelector });
+        if (typeof hooks.afterResumeUpload === 'function') {
+          await hooks.afterResumeUpload(page, { resume });
+        }
+        await verifyAndRepairFilledFields(page, filledRecords);
+        const submitBtn = typeof hooks.submitLocator === 'function'
+          ? await hooks.submitLocator(page)
+          : await resolveFirstMatchingLocator(page, ['button[type="submit"]', 'input[type="submit"]'], { visible: true });
+        if (submitBtn) {
+          await submitBtn.scrollIntoViewIfNeeded().catch(() => null);
+        }
+        keepOpen = true;
+        return {
+          status: unresolvedRequired.length === 0 ? 'draft_ready' : 'draft_needs_input',
+          site,
+          key: job.key,
+          url: page.url(),
+          ats_mode: 'draft',
+          submitted: false,
+          tab_kept_open: true,
+          extension_overlay_detected: extensionOverlayDetected,
+          simplify_detected: Boolean(simplifyResult?.detected || extensionOverlayDetected),
+          simplify_assisted: Boolean(simplifyResult?.triggered),
+          simplify_filled_count: Number(simplifyResult?.filledFieldCount || 0),
+          deterministic_filled_count: filledSummary.length,
+          filled_fields: filledSummary,
+          unresolved_required: unresolvedRequired,
+          skipped_optional: skippedOptional,
+          resume_upload: resumeUpload,
+        };
+      }
       if (typeof requestHandover !== 'function') {
         throw Error('Draft mode requires requestHandover for review_before_submit confirmation');
       }
@@ -1329,7 +1397,7 @@ export async function runTier1AtsApplication({
   } finally {
     if (typeof detachTelemetry === 'function') detachTelemetry();
     if (detachTracker) await detachTracker();
-    if (ownsPage) await page.close().catch(() => null);
+    if (ownsPage && !keepOpen) await page.close().catch(() => null);
   }
 }
 
