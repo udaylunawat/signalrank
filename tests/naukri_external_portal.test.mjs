@@ -685,6 +685,22 @@ test('Hirist, Cutshort, and Instahyre support external company portal handoffs a
     if (url.hostname === 'cutshort.io' && url.pathname === '/job/ext-role-CS999') {
       return { body: '<h1>Cutshort External Role</h1><a href="https://jobs.lever.co/cutco/22222222-3333-4444-5555-666666666666">Apply externally</a>' };
     }
+    if (url.hostname === 'cutshort.io' && url.pathname === '/profile/conversations/candidate/thread-1') {
+      return {
+        body: `<div id="message_response_type_screening"></div>
+          <div>
+            <form onsubmit="event.preventDefault(); this.querySelector('button').style.display='none';">
+              <ol role="list">
+                <li role="listitem">
+                  <label for="q_portfolio">Share your GitHub handle or testing blog URL</label>
+                  <input id="q_portfolio" type="text" />
+                </li>
+              </ol>
+              <button type="submit">Submit</button>
+            </form>
+          </div>`,
+      };
+    }
     if (url.hostname === 'www.instahyre.com' && url.pathname === '/candidate/opportunities/') {
       return { body: '<p>Opportunities</p>' };
     }
@@ -754,20 +770,7 @@ test('Hirist, Cutshort, and Instahyre support external company portal handoffs a
   // Cutshort post-apply questionnaire text input handover + saved_form_answers persistence
   const qPage = await ctx.newPage();
   t.after(() => qPage.close());
-  await qPage.setContent(`
-    <div id="message_response_type_screening"></div>
-    <div>
-      <form onsubmit="event.preventDefault(); this.querySelector('button').style.display='none';">
-        <ol role="list">
-          <li role="listitem">
-            <label for="q_portfolio">Share your GitHub handle or testing blog URL</label>
-            <input id="q_portfolio" type="text" />
-          </li>
-        </ol>
-        <button type="submit">Submit</button>
-      </form>
-    </div>
-  `);
+  await qPage.goto('https://cutshort.io/profile/conversations/candidate/thread-1', { waitUntil: 'domcontentloaded' });
   const csEnv = makeFixtureEnv(t);
   const qReport = await completeCutshortPostApplyQuestionnaire(
     qPage,
