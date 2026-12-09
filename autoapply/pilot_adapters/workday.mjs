@@ -1,26 +1,19 @@
 import { basename } from 'node:path';
-import { findSavedFormAnswer } from '../form_answers.mjs';
-import { mapUnfamiliar } from '../generic_autofill.mjs';
-import { computeFactKeysHash } from '../openrouter_cache.mjs';
 import {
   claimPilotAttempt,
-  recordOpenRouterMappingHit,
-  recordSavedFormAnswerUse,
   updatePilotAttempt,
   upsertAssistedAtsQueueItems,
-  upsertOpenRouterMapping,
-  upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
+import {
+  detectSimplifyCopilot,
+  toPublicSimplifyReport,
+} from '../simplify_copilot.mjs';
 import {
   buildAtsFacts,
   defaultConfirmSubmission,
-  extractAtsFormFields,
-  isEeoField,
-  isEssayOrCoverLetterField,
+  fillAtsFieldsSimplifyFirst,
   isExplicitDraftApproval,
-  isLegalConsentField,
   matchBestOption,
-  resolveAtsDeterministicField,
 } from './_ats_engine.mjs';
 import {
   assertPageJobSuitability,
@@ -31,9 +24,6 @@ import {
   validatePilotRun,
   writeAdapterEvidence,
 } from './_shared.mjs';
-
-const DECLINE_OPTION_RE = /\b(?:decline|prefer\s+not|do\s+not\s+wish|don'?t\s+wish|choose\s+not|not\s+to\s+say)\b/i;
-const SENSITIVE_FIELD_RE = /\b(?:password|ssn|social\s+security|aadhaar|aadhar|pan\s+number|passport|bank\s+account|credit\s+card|phone|mobile)\b/i;
 
 function matchOption(options, raw) {
   return matchBestOption(options, raw);
@@ -171,7 +161,10 @@ export async function run({
       await rateGovernor.acquire(site);
     }
 
-    await page.goto(command.jobUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    const reuseCurrent = command.useCurrentPage === true && Boolean(existingPage) && page.url() !== 'about:blank';
+    if (!reuseCurrent) {
+      await page.goto(command.jobUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    }
     await page.locator(
       '[data-automation-id="adventureButton"], [data-automation-id="autofillWithResume"], [data-automation-id="signInContent"], [data-automation-id="bottom-navigation-next-button"], input[data-automation-id="file-upload-input-ref"]',
     ).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
@@ -180,7 +173,7 @@ export async function run({
     const cookieBtn = page.locator('button[data-automation-id="legalNoticeAcceptButton"], button:has-text("Decline")').first();
     if (await cookieBtn.isVisible().catch(() => false)) {
       await cookieBtn.click().catch(() => null);
-      await page.waitForTimeout(250);
+      await page.waitForTimeout(100);
     }
 
     await assertPageJobSuitability(page, {
@@ -207,6 +200,7 @@ export async function run({
     }
 
     // Mandatory human-in-the-loop Sign-In / Account-Creation gate (NEVER auto-register or fill passwords!)
+    const allowAccountCreation = command.allowAccountCreation === true;
     if (await isWorkdaySignInWall(page)) {
       if (typeof requestHandover !== 'function') {
         upsertAssistedAtsQueueItems(ledgerPath, [{
@@ -215,14 +209,16 @@ export async function run({
           ats: 'workday',
           title: command.expectedTitle,
           apply_url: command.jobUrl,
-          reason: 'workday_signin_requires_human_handover',
+          reason: allowAccountCreation
+            ? 'workday_account_creation_requires_human_handover'
+            : 'workday_signin_requires_human_handover',
           status: 'manual_apply_recommended',
         }]);
         throw Error('Workday sign-in or account creation requires human handover; routed to assisted queue');
       }
       await pauseForHumanGate(page, {
         site,
-        stage: 'workday_signin',
+        stage: allowAccountCreation ? 'workday_account_creation' : 'workday_signin',
         jobUrl: command.jobUrl,
         requestHandover,
         rateGovernor,
@@ -231,20 +227,85 @@ export async function run({
     }
 
     if (command.execute !== true) {
+      const simplifyCheck = command.simplifyFirst === false
+        ? { detected: false, ready: false, location: null }
+        : await detectSimplifyCopilot(page);
       return {
         status: 'ready',
         site,
         key: job.key,
         url: page.url(),
         ats_mode: atsMode,
+        allow_account_creation: allowAccountCreation,
         shared_profile_asset: false,
+        simplify_detected: simplifyCheck.detected,
+        simplify_ready: simplifyCheck.ready,
+        simplify: toPublicSimplifyReport({
+          enabled: command.simplifyFirst !== false,
+          detected: simplifyCheck.detected,
+          triggered: false,
+          settled: false,
+          status: command.simplifyFirst === false ? 'disabled' : (simplifyCheck.detected ? 'detected_preflight' : 'not_detected'),
+          location: simplifyCheck.location,
+        }),
       };
     }
 
     const filledSummary = [];
     const skippedOptional = [];
+    const simplifySteps = [];
+    const allSimplifyLabels = new Set();
+    const allUnknownQuestions = [];
+    let totalSimplifyFilled = 0;
+    let totalAutoApplyFilled = 0;
+    let totalResidualCount = 0;
+    let totalFieldsSeen = 0;
+    let totalSimplifyElapsedMs = 0;
+    let anySimplifyDetected = false;
+    let anySimplifyTriggered = false;
+    let anySimplifySettled = false;
+    let anySimplifyResume = false;
+    let simplifyLocation = null;
     let resumeUpload = null;
     const maxSteps = 8;
+
+    const buildAggregatedTelemetry = () => {
+      const enabled = command.simplifyFirst !== false;
+      const status = !enabled
+        ? 'disabled'
+        : !anySimplifyDetected
+          ? 'not_detected'
+          : !anySimplifyTriggered
+            ? 'no_autofill_trigger'
+            : totalSimplifyFilled === 0
+              ? 'no_changes'
+              : totalAutoApplyFilled === 0 && skippedOptional.length === 0
+                ? 'filled'
+                : 'partial_fill';
+      return {
+        simplifyReport: toPublicSimplifyReport({
+          enabled,
+          detected: anySimplifyDetected,
+          triggered: anySimplifyTriggered,
+          settled: anySimplifySettled,
+          status,
+          location: simplifyLocation,
+          filledCount: totalSimplifyFilled,
+          filledFieldLabels: [...allSimplifyLabels],
+          resumeFilledBySimplify: anySimplifyResume,
+          remainingCount: Math.max(0, totalFieldsSeen - totalSimplifyFilled),
+          totalFields: totalFieldsSeen,
+          elapsedMs: totalSimplifyElapsedMs,
+          steps: simplifySteps,
+        }),
+        autoapplyReport: {
+          filledCount: totalAutoApplyFilled,
+          residualCount: totalResidualCount,
+          skippedOptionalCount: skippedOptional.length,
+          unknownQuestions: allUnknownQuestions,
+        },
+      };
+    };
 
     for (let step = 1; step <= maxSteps; step += 1) {
       await pauseForHumanGate(page, {
@@ -258,7 +319,7 @@ export async function run({
       // Upload isolated per-JD PDF on Resume step
       if (!resumeUpload) {
         const fileInput = page.locator('input[data-automation-id="file-upload-input-ref"], input[type="file"]').first();
-        if (await fileInput.count() > 0) {
+        if (await fileInput.count() > 0 && await fileInput.isVisible().catch(() => true)) {
           await fileInput.setInputFiles(resume.path);
           const expectedName = basename(resume.path);
           const readback = await fileInput.evaluate(el => {
@@ -274,171 +335,50 @@ export async function run({
             sha256: resume.sha256,
             shared_profile_asset: false,
           };
-          await page.waitForTimeout(250);
+          await page.waitForTimeout(100);
         }
       }
 
-      // Extract & resolve visible fields on current wizard step
-      const fields = await extractAtsFormFields(page, { formSelector: 'main, form, body' });
-      const pending = new Map();
-      const unresolved = [];
+      // Re-invoke Simplify Copilot-first -> AutoApply residual on EACH Workday wizard step!
+      const stepFill = await fillAtsFieldsSimplifyFirst({
+        page,
+        site,
+        ledger,
+        ledgerPath,
+        atsFacts,
+        openRouterRegistry,
+        command,
+        requestHandover,
+        formSelector: ['main', 'form', 'body'],
+        stage: `workday_step_${step}`,
+        step,
+        extraResolver: resolveWorkdaySpecificFact,
+        fillControl: fillWorkdayControl,
+      });
 
-      for (const field of fields) {
-        if (isEeoField(field.label)) {
-          const declineOpt = field.options.find(opt => DECLINE_OPTION_RE.test(opt));
-          if (atsFacts.eeo_default_decline === true && declineOpt) {
-            pending.set(field.fieldId, { value: declineOpt, source: 'eeo_policy:decline' });
-          } else if (!field.required) {
-            skippedOptional.push({ step, label: field.label, reason: 'optional_eeo_untouched' });
-          } else {
-            pending.set(field.fieldId, { needsHandover: true, reason: 'required_eeo_review' });
-          }
-          continue;
-        }
-        if (isLegalConsentField(field.label)) {
-          if (field.required) {
-            pending.set(field.fieldId, { needsHandover: true, reason: 'required_legal_consent' });
-          } else {
-            skippedOptional.push({ step, label: field.label, reason: 'optional_consent_untouched' });
-          }
-          continue;
-        }
-        if (isEssayOrCoverLetterField(field)) {
-          const saved = findSavedFormAnswer(ledger.saved_form_answers, field.label, { site, controlType: 'text' });
-          if (saved) {
-            recordSavedFormAnswerUse(ledgerPath, saved.id, { alias: field.label });
-            pending.set(field.fieldId, { value: saved.values[0], source: 'saved_qa:essay' });
-          } else if (field.required) {
-            pending.set(field.fieldId, { needsHandover: true, reason: 'required_essay_prompt' });
-          } else {
-            skippedOptional.push({ step, label: field.label, reason: 'optional_essay_skipped' });
-          }
-          continue;
-        }
-
-        const qaType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type) ? 'radio' : field.type;
-        const savedHit = findSavedFormAnswer(ledger.saved_form_answers, field.label, {
-          site, controlType: qaType, optionLabels: field.options,
-        });
-        if (savedHit) {
-          recordSavedFormAnswerUse(ledgerPath, savedHit.id, { alias: field.label });
-          pending.set(field.fieldId, { value: savedHit.values[0], source: `saved_qa:${savedHit.matchType}` });
-          continue;
-        }
-
-        const wdHit = resolveWorkdaySpecificFact(field, atsFacts);
-        if (wdHit) {
-          pending.set(field.fieldId, wdHit);
-          continue;
-        }
-
-        const detHit = await resolveAtsDeterministicField(field, atsFacts);
-        if (detHit) {
-          pending.set(field.fieldId, detHit);
-          continue;
-        }
-        unresolved.push(field);
-      }
-
-      if (unresolved.length > 0 && Object.keys(openRouterRegistry).length > 0) {
-        const cacheEntries = Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [];
-        const mapped = await mapUnfamiliar(
-          unresolved.map(f => ({ id: f.fieldId, label: f.label, type: f.type === 'combobox' ? 'select' : f.type, options: f.options })),
-          openRouterRegistry,
-          {
-            key: command.openRouterKey || process.env.OPENROUTER_API_KEY || '',
-            fetcher: command.openRouterFetcher,
-            modelId: command.openRouterModelId,
-            cacheEntries,
-            site,
-            onCacheHit: (f, hit) => {
-              if (hit?.entry?.id) recordOpenRouterMappingHit(ledgerPath, hit.entry.id, { alias: f.label });
-            },
-            onCacheStore: (f, info) => {
-              upsertOpenRouterMapping(ledgerPath, {
-                question: f.label,
-                controlType: ['select', 'radio', 'checkbox', 'text'].includes(f.type) ? f.type : 'text',
-                options: f.options,
-                factId: info.factId,
-                factKeysHash: info.factKeysHash || computeFactKeysHash(openRouterRegistry),
-                site,
-                purpose: info.purpose || 'facts',
-                modelId: info.modelId,
-              });
-            },
-          },
-        );
-        if (mapped?.status === 'passed' && mapped.mapping) {
-          for (const field of unresolved) {
-            const factId = mapped.mapping[field.fieldId];
-            if (factId && Object.hasOwn(openRouterRegistry, factId)) {
-              const rawVal = String(openRouterRegistry[factId]);
-              const resolvedVal = ['select', 'combobox', 'radio', 'checkbox'].includes(field.type)
-                ? (matchOption(field.options, rawVal) || rawVal)
-                : rawVal;
-              const fromCache = mapped.cache_hit_details?.some(d => d.fieldId === field.fieldId);
-              pending.set(field.fieldId, {
-                value: resolvedVal,
-                source: fromCache ? `openrouter_cache:${factId}` : `openrouter:${factId}`,
-              });
-            }
-          }
-        }
-      }
-
-      for (const field of fields) {
-        if (skippedOptional.some(s => s.step === step && s.label === field.label)) continue;
-        let res = pending.get(field.fieldId);
-        if (!res || res.needsHandover) {
-          if (!field.required) {
-            skippedOptional.push({ step, label: field.label, reason: 'optional_unresolved' });
-            continue;
-          }
-          if (typeof requestHandover !== 'function') {
-            throw Error(`Required Workday field could not be resolved: ${field.label}`);
-          }
-          const handoverControlType = ['select', 'combobox', 'radio', 'toggle'].includes(field.type)
-            ? 'radio'
-            : (field.type === 'checkbox' ? 'checkbox' : 'text');
-          const allowAutoSave = !isEeoField(field.label) &&
-            !isLegalConsentField(field.label) &&
-            !isEssayOrCoverLetterField(field) &&
-            !SENSITIVE_FIELD_RE.test(field.label);
-          const reply = await requestHandover({
-            kind: 'form_question',
-            site,
-            stage: `workday_step_${step}`,
-            jobUrl: command.jobUrl,
-            observedUrl: page.url(),
-            questionText: field.label,
-            controlType: handoverControlType,
-            options: field.options,
-            saveAnswer: allowAutoSave,
-            reason: res?.reason || 'unknown_required_workday_field',
-          });
-          if (reply?.abort) throw Error(`Workday aborted during field handover: ${reply?.reason || 'user_aborted'}`);
-          const provided = Array.isArray(reply?.values) && reply.values.length > 0
-            ? reply.values[0]
-            : (reply?.value ?? reply?.answer ?? '');
-          if (!normalize(provided)) throw Error(`No value provided for required Workday field: ${field.label}`);
-          if (allowAutoSave && reply?.saveAnswer !== false && reply?.saveToBank !== false) {
-            upsertSavedFormAnswer(ledgerPath, {
-              question: field.label,
-              answer: normalize(provided),
-              site,
-              controlType: handoverControlType,
-              source: reply?.source || 'handover',
-            });
-          }
-          res = { value: normalize(provided), source: 'handover' };
-        }
-        const written = await fillWorkdayControl(page, field, res.value);
-        filledSummary.push({
+      filledSummary.push(...stepFill.filledSummary);
+      skippedOptional.push(...stepFill.skippedOptional);
+      allUnknownQuestions.push(...stepFill.autoapplyReport.unknownQuestions);
+      totalSimplifyFilled += stepFill.simplifyReport.filledCount;
+      totalAutoApplyFilled += stepFill.autoapplyReport.filledCount;
+      totalResidualCount += stepFill.autoapplyReport.residualCount;
+      totalFieldsSeen += stepFill.fields.length;
+      totalSimplifyElapsedMs += stepFill.simplifyReport.elapsedMs;
+      if (stepFill.simplifyReport.detected) anySimplifyDetected = true;
+      if (stepFill.simplifyReport.triggered) anySimplifyTriggered = true;
+      if (stepFill.simplifyReport.settled) anySimplifySettled = true;
+      if (stepFill.simplifyReport.resumeFilledBySimplify) anySimplifyResume = true;
+      if (stepFill.simplifyReport.location && !simplifyLocation) simplifyLocation = stepFill.simplifyReport.location;
+      for (const lbl of stepFill.simplifyReport.filledFieldLabels) allSimplifyLabels.add(lbl);
+      if (stepFill.fields.length > 0 || stepFill.simplifyReport.triggered) {
+        simplifySteps.push({
           step,
-          label: field.label,
-          type: field.type,
-          source: res.source,
-          value_preview: SENSITIVE_FIELD_RE.test(field.label) ? '[redacted]' : written,
+          detected: stepFill.simplifyReport.detected,
+          triggered: stepFill.simplifyReport.triggered,
+          status: stepFill.simplifyReport.status,
+          simplifyFilled: stepFill.simplifyReport.filledCount,
+          autoapplyFilled: stepFill.autoapplyReport.filledCount,
+          elapsedMs: stepFill.simplifyReport.elapsedMs,
         });
       }
 
@@ -451,6 +391,8 @@ export async function run({
       ).first();
 
       if (await submitBtn.isVisible().catch(() => false)) {
+        const { simplifyReport, autoapplyReport } = buildAggregatedTelemetry();
+
         if (atsMode === 'draft') {
           if (typeof requestHandover !== 'function') {
             throw Error('Workday draft mode requires requestHandover for review_before_submit');
@@ -466,6 +408,9 @@ export async function run({
             resumeSha256: resume.sha256,
             filledFields: filledSummary,
             skippedOptional,
+            extensionOverlayDetected: anySimplifyDetected,
+            simplify: simplifyReport,
+            autoapply: autoapplyReport,
             instructions: 'Inspect the filled Workday application in Chrome, then click Approve & Submit or Abort.',
           });
           if (!isExplicitDraftApproval(review)) {
@@ -477,6 +422,9 @@ export async function run({
               ats_mode: atsMode,
               submitted: false,
               steps_completed: step,
+              extension_overlay_detected: anySimplifyDetected,
+              simplify: simplifyReport,
+              autoapply: autoapplyReport,
               filled_fields: filledSummary,
               skipped_optional: skippedOptional,
               resume_upload: resumeUpload,
@@ -532,6 +480,9 @@ export async function run({
             ats_mode: atsMode,
             status: finalStatus,
             steps_completed: step,
+            extension_overlay_detected: anySimplifyDetected,
+            simplify: simplifyReport,
+            autoapply: autoapplyReport,
             resume_upload: resumeUpload,
             shared_profile_asset: false,
             filled_fields: filledSummary,
@@ -555,6 +506,9 @@ export async function run({
             evidencePath,
             ats_mode: atsMode,
             steps_completed: step,
+            extension_overlay_detected: anySimplifyDetected,
+            simplify: simplifyReport,
+            autoapply: autoapplyReport,
             resume_upload: resumeUpload,
             filled_fields: filledSummary,
             skipped_optional: skippedOptional,
@@ -573,6 +527,9 @@ export async function run({
             error: postClaimErr?.message || String(postClaimErr),
             http_status: submitHttpStatus,
             steps_completed: step,
+            extension_overlay_detected: anySimplifyDetected,
+            simplify: simplifyReport,
+            autoapply: autoapplyReport,
             resume_upload: resumeUpload,
             shared_profile_asset: false,
             filled_fields: filledSummary,
@@ -592,7 +549,7 @@ export async function run({
 
       if (await nextBtn.isVisible().catch(() => false)) {
         await nextBtn.click();
-        await page.waitForTimeout(250);
+        await page.waitForTimeout(120);
         continue;
       }
 

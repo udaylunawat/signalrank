@@ -1,7 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { createRequire } from 'node:module';
-import { openApprovedCdpBridge } from '../autoapply/cdp_bridge.mjs';
+import {
+  inspectSimplifyTargets,
+  normalizeAllowedHostRule,
+  openApprovedCdpBridge,
+  probeSimplifyExtension,
+} from '../autoapply/cdp_bridge.mjs';
+import {
+  SIMPLIFY_EXTENSION_ID,
+  browserOptions,
+  detectInstalledSimplifyExtension,
+} from '../autoapply/browser_config.mjs';
 
 const require = createRequire(import.meta.url);
 const { ws: WebSocketClient, wsServer: WebSocketServer } = require('playwright-core/lib/utilsBundle');
@@ -346,4 +357,168 @@ test('openApprovedCdpBridge allows newly opened portal tabs after startup probe 
   assert.equal(msg.method, 'Target.attachedToTarget');
   assert.equal(msg.params.sessionId, 's-new-popup');
   assert.ok(!detached.includes('s-new-popup'));
+});
+
+test('openApprovedCdpBridge detects Simplify extension targets, supports wildcard hosts, addAllowedHost, and blocks credentialed URLs', async t => {
+  const upstreamServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise(resolve => upstreamServer.once('listening', resolve));
+  t.after(() => {
+    for (const sock of upstreamServer.clients ?? []) sock.terminate();
+    return new Promise(resolve => upstreamServer.close(() => resolve()));
+  });
+
+  upstreamServer.on('connection', sock => {
+    sock.on('message', raw => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.method === 'Browser.getVersion') {
+        sock.send(JSON.stringify({ id: msg.id, result: { product: 'Chrome/158.0.0.0' } }));
+      } else if (msg.method === 'Target.getTargets') {
+        sock.send(JSON.stringify({
+          id: msg.id,
+          result: {
+            targetInfos: [
+              {
+                targetId: 't-ext-sw',
+                type: 'service_worker',
+                title: 'Simplify Copilot',
+                url: `chrome-extension://${SIMPLIFY_EXTENSION_ID}/service-worker.js`,
+              },
+            ],
+          },
+        }));
+      } else {
+        sock.send(JSON.stringify({ id: msg.id, sessionId: msg.sessionId, result: { ok: true } }));
+      }
+    });
+  });
+
+  const logs = [];
+  const port = upstreamServer.address().port;
+  const bridge = await openApprovedCdpBridge(`ws://127.0.0.1:${port}/devtools/browser`, {
+    timeoutMs: 5000,
+    allowedHosts: ['*.myworkdayjobs.com', 'boards.greenhouse.io'],
+    log: entry => logs.push(entry),
+  });
+  t.after(() => bridge.close());
+
+  assert.equal(bridge.simplifyExtension.installed, true);
+  assert.equal(bridge.simplifyExtension.extensionId, SIMPLIFY_EXTENSION_ID);
+  assert.deepEqual(bridge.simplifyExtension.targetTypes, ['service_worker']);
+  assert.ok(logs.some(e => e.status === 'cdp_targets' && e.simplify_extension_installed === true));
+
+  const client = new WebSocketClient(bridge.wsEndpoint);
+  await new Promise(resolve => client.once('open', resolve));
+  t.after(() => client.close());
+
+  const sendAndWait = payload => new Promise(resolve => {
+    client.once('message', raw => resolve(JSON.parse(raw.toString('utf8'))));
+    client.send(JSON.stringify(payload));
+  });
+
+  // Wildcard tenant matches
+  const wdOk = await sendAndWait({
+    id: 101,
+    sessionId: 's-1',
+    method: 'Page.navigate',
+    params: { url: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/123' },
+  });
+  assert.deepEqual(wdOk.result, { ok: true });
+
+  // Credentialed URL blocked even on allowed host
+  const credBlocked = await sendAndWait({
+    id: 102,
+    sessionId: 's-1',
+    method: 'Page.navigate',
+    params: { url: 'https://user:pass@boards.greenhouse.io/acme/jobs/1' },
+  });
+  assert.equal(credBlocked.error.code, -32000);
+
+  // Suffix spoof blocked
+  const spoofBlocked = await sendAndWait({
+    id: 103,
+    sessionId: 's-1',
+    method: 'Page.navigate',
+    params: { url: 'https://evilmyworkdayjobs.com/phish' },
+  });
+  assert.equal(spoofBlocked.error.code, -32000);
+
+  // Dynamic external company portal host added safely
+  assert.equal(bridge.addAllowedHost('Careers.AcmeCorp.com'), 'careers.acmecorp.com');
+  assert.throws(() => bridge.addAllowedHost('https://evil.com/path'), /Invalid allowed host rule/);
+  assert.throws(() => bridge.addAllowedHost('*'), /Invalid allowed host rule/);
+
+  const dynOk = await sendAndWait({
+    id: 104,
+    sessionId: 's-1',
+    method: 'Page.navigate',
+    params: { url: 'https://careers.acmecorp.com/jobs/42' },
+  });
+  assert.deepEqual(dynOk.result, { ok: true });
+});
+
+test('probeSimplifyExtension inspects loopback WS & HTTP CDP endpoints and rejects non-loopback', async t => {
+  await assert.rejects(
+    () => probeSimplifyExtension({ cdpUrl: 'ws://example.com:9222/devtools/browser', pathExists: () => false }),
+    /loopback/,
+  );
+
+  // 1. Loopback HTTP CDP discovery endpoint (/json/version + /json/list)
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === '/json/version') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ Browser: 'Chrome/159.0.0.0' }));
+      return;
+    }
+    if (req.url === '/json/list') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([
+        { type: 'page', title: 'Greenhouse', url: 'https://boards.greenhouse.io/acme/jobs/1' },
+        { type: 'service_worker', title: 'Simplify Copilot', url: `chrome-extension://${SIMPLIFY_EXTENSION_ID}/bg.js` },
+      ]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => httpServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => httpServer.close(() => resolve())));
+  const httpPort = httpServer.address().port;
+
+  const httpProbe = await probeSimplifyExtension({
+    cdpUrl: `http://127.0.0.1:${httpPort}`,
+    timeoutMs: 2000,
+    pathExists: () => false,
+  });
+  assert.equal(httpProbe.cdpReachable, true);
+  assert.equal(httpProbe.activeInCdp, true);
+  assert.equal(httpProbe.installed, true);
+  assert.equal(httpProbe.product, 'Chrome/159.0.0.0');
+  assert.equal(httpProbe.extensionId, SIMPLIFY_EXTENSION_ID);
+
+  // 2. Local profile detection & browserOptions extensionPaths support (unit, zero filesystem mutation)
+  const localProfile = detectInstalledSimplifyExtension({
+    platform: 'darwin',
+    env: {},
+    homeDir: '/Users/synthetic',
+    pathExists: p => p.endsWith('Google/Chrome') || p.includes(`Extensions/${SIMPLIFY_EXTENSION_ID}`),
+    listDir: () => ['1.8.0', '2.1.4'],
+  });
+  assert.equal(localProfile.installed, true);
+  assert.equal(localProfile.source, 'chrome_profile');
+  assert.equal(localProfile.version, '2.1.4');
+
+  const optsWithExt = browserOptions({
+    platform: 'linux',
+    headless: false,
+    env: {},
+    pathExists: p => p === '/opt/simplify-ext',
+    extensionPaths: ['/opt/simplify-ext'],
+  });
+  assert.deepEqual(optsWithExt.args, [
+    '--disable-extensions-except=/opt/simplify-ext',
+    '--load-extension=/opt/simplify-ext',
+  ]);
+
+  assert.equal(inspectSimplifyTargets([]).installed, false);
+  assert.equal(normalizeAllowedHostRule('*.Workday.com'), '*.workday.com');
 });

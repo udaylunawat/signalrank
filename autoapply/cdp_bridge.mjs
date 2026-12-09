@@ -1,34 +1,221 @@
 import { createRequire } from 'node:module';
+import { SIMPLIFY_EXTENSION_ID, detectInstalledSimplifyExtension } from './browser_config.mjs';
 
 const require = createRequire(import.meta.url);
-const { ws: WebSocketClient, wsServer: WebSocketServer } = require('playwright-core/lib/utilsBundle');
+let cachedWsBundle = null;
+function getWsBundle() {
+  if (!cachedWsBundle) {
+    const { ws: WebSocketClient, wsServer: WebSocketServer } = require('playwright-core/lib/utilsBundle');
+    cachedWsBundle = { WebSocketClient, WebSocketServer };
+  }
+  return cachedWsBundle;
+}
 
 const loopbackHosts = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const VALID_HOST_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
-function assertLoopbackEndpoint(rawUrl) {
+function assertLoopbackEndpoint(rawUrl, allowedProtocols = ['ws:', 'wss:']) {
   const url = new URL(rawUrl);
-  if (!['ws:', 'wss:'].includes(url.protocol) || !loopbackHosts.has(url.hostname)) {
+  if (!allowedProtocols.includes(url.protocol) || !loopbackHosts.has(url.hostname.toLowerCase())) {
     throw Error('CDP bridge requires a loopback WebSocket endpoint');
   }
   return url.toString();
 }
 
-function isAllowedPortalUrl(rawUrl, allowedHosts) {
-  if (!allowedHosts || allowedHosts.size === 0) return true;
+export function normalizeAllowedHostRule(rawHost) {
+  const cleaned = String(rawHost ?? '').trim().toLowerCase();
+  if (!cleaned || /[\s/@:?#\\]/.test(cleaned)) {
+    throw Error(`Invalid allowed host rule: "${rawHost}"`);
+  }
+  const isWildcard = cleaned.startsWith('*.');
+  const base = isWildcard ? cleaned.slice(2) : cleaned;
+  const labels = base.split('.');
+  if (labels.length < 2 || labels.some(lbl => !VALID_HOST_LABEL_RE.test(lbl))) {
+    throw Error(`Invalid allowed host rule: "${rawHost}"`);
+  }
+  return isWildcard ? `*.${base}` : base;
+}
+
+export function isHostAllowedByRules(hostname, allowedRules) {
+  if (!allowedRules || allowedRules.size === 0) return true;
+  const host = String(hostname ?? '').trim().toLowerCase();
+  if (!host) return false;
+  if (allowedRules.has(host)) return true;
+  for (const rule of allowedRules) {
+    if (rule.startsWith('*.')) {
+      const suffix = rule.slice(2);
+      if (host === suffix || host.endsWith(`.${suffix}`)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isAllowedPortalUrl(rawUrl, allowedRules) {
+  if (!allowedRules || allowedRules.size === 0) return true;
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === 'https:' && allowedHosts.has(parsed.hostname.toLowerCase());
+    if (parsed.username || parsed.password) return false;
+    return parsed.protocol === 'https:' && isHostAllowedByRules(parsed.hostname, allowedRules);
   } catch {
     return false;
   }
+}
+
+export function inspectSimplifyTargets(targetInfos = []) {
+  const targetTypes = new Set();
+  let extensionId = null;
+  let activeTargets = 0;
+
+  for (const info of Array.isArray(targetInfos) ? targetInfos : []) {
+    const url = String(info?.url ?? '');
+    if (!url.startsWith('chrome-extension://')) continue;
+    let extHost = '';
+    try {
+      extHost = new URL(url).hostname.toLowerCase();
+    } catch {
+      continue;
+    }
+    const title = String(info?.title ?? '');
+    const matchesSimplifyId = extHost === SIMPLIFY_EXTENSION_ID;
+    const matchesSimplifyName = /\bsimplify\b/i.test(title) || /\bsimplify\b/i.test(url);
+    if (matchesSimplifyId || matchesSimplifyName) {
+      activeTargets += 1;
+      extensionId = extensionId || extHost || SIMPLIFY_EXTENSION_ID;
+      if (info?.type) targetTypes.add(String(info.type));
+    }
+  }
+
+  return {
+    installed: activeTargets > 0,
+    extensionId: activeTargets > 0 ? (extensionId || SIMPLIFY_EXTENSION_ID) : null,
+    targetTypes: [...targetTypes],
+    activeTargets,
+  };
+}
+
+export async function probeSimplifyExtension({
+  cdpUrl = 'ws://127.0.0.1:9222/devtools/browser',
+  timeoutMs = 2500,
+  platform = process.platform,
+  env = process.env,
+  homeDir,
+  pathExists,
+  listDir,
+  fetcher = fetch,
+} = {}) {
+  const local = detectInstalledSimplifyExtension({
+    platform,
+    env,
+    ...(homeDir !== undefined ? { homeDir } : {}),
+    ...(pathExists !== undefined ? { pathExists } : {}),
+    ...(listDir !== undefined ? { listDir } : {}),
+  });
+
+  let cdpReachable = false;
+  let product = null;
+  let cdpSimplify = {
+    installed: false,
+    extensionId: null,
+    targetTypes: [],
+    activeTargets: 0,
+  };
+  let totalTargets = 0;
+
+  if (cdpUrl) {
+    const parsed = new URL(assertLoopbackEndpoint(cdpUrl, ['ws:', 'wss:', 'http:', 'https:']));
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      try {
+        const origin = parsed.origin;
+        const [verRes, listRes] = await Promise.all([
+          fetcher(`${origin}/json/version`, { signal: AbortSignal.timeout(timeoutMs) }).catch(() => null),
+          fetcher(`${origin}/json/list`, { signal: AbortSignal.timeout(timeoutMs) }).catch(() => null),
+        ]);
+        if (verRes?.ok) {
+          cdpReachable = true;
+          const verJson = await verRes.json().catch(() => null);
+          product = verJson?.Browser ?? verJson?.product ?? null;
+        }
+        if (listRes?.ok) {
+          cdpReachable = true;
+          const listJson = await listRes.json().catch(() => []);
+          if (Array.isArray(listJson)) {
+            totalTargets = listJson.length;
+            cdpSimplify = inspectSimplifyTargets(listJson);
+          }
+        }
+      } catch {
+        cdpReachable = false;
+      }
+    } else {
+      const { WebSocketClient } = getWsBundle();
+      let sock = null;
+      try {
+        sock = new WebSocketClient(parsed.toString(), [], { maxPayload: 32 * 1024 * 1024 });
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            sock.terminate();
+            reject(Error('CDP probe timed out'));
+          }, timeoutMs);
+          sock.once('open', () => { clearTimeout(timer); resolve(); });
+          sock.once('error', err => { clearTimeout(timer); reject(err); });
+        });
+        cdpReachable = true;
+        const sendProbe = (id, method) => new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(Error(`Timed out on ${method}`)), timeoutMs);
+          const onMsg = raw => {
+            let msg;
+            try { msg = JSON.parse(typeof raw === 'string' ? raw : raw.toString('utf8')); } catch { return; }
+            if (msg.id !== id) return;
+            clearTimeout(timer);
+            sock.off('message', onMsg);
+            if (msg.error) reject(Error(msg.error.message || 'CDP error'));
+            else resolve(msg.result);
+          };
+          sock.on('message', onMsg);
+          sock.send(JSON.stringify({ id, method, params: {} }));
+        });
+        const version = await sendProbe(1, 'Browser.getVersion').catch(() => null);
+        product = version?.product ?? null;
+        const targets = await sendProbe(2, 'Target.getTargets').catch(() => ({ targetInfos: [] }));
+        const infos = targets?.targetInfos ?? [];
+        totalTargets = infos.length;
+        cdpSimplify = inspectSimplifyTargets(infos);
+      } catch {
+        // Chrome not reachable on CDP URL — preserve local profile findings.
+      } finally {
+        if (sock && (sock.readyState === 0 || sock.readyState === 1)) {
+          sock.terminate();
+        }
+      }
+    }
+  }
+
+  return {
+    installed: Boolean(cdpSimplify.installed || local.installed),
+    activeInCdp: Boolean(cdpSimplify.installed),
+    extensionId: cdpSimplify.extensionId || local.extensionId || SIMPLIFY_EXTENSION_ID,
+    cdpReachable,
+    product,
+    totalTargets,
+    targetTypes: cdpSimplify.targetTypes,
+    activeTargets: cdpSimplify.activeTargets,
+    localProfileDetected: local.installed,
+    localProfileVersion: local.version,
+    localProfileSource: local.source,
+  };
 }
 
 export async function openApprovedCdpBridge(
   upstreamUrl,
   { timeoutMs = 180000, probeTimeoutMs = 1500, allowedHosts = null, log = () => {} } = {},
 ) {
+  const { WebSocketClient, WebSocketServer } = getWsBundle();
   const endpoint = assertLoopbackEndpoint(upstreamUrl);
-  const allowedHostSet = allowedHosts ? new Set([...allowedHosts].map(h => String(h).toLowerCase())) : null;
+  const allowedHostSet = allowedHosts
+    ? new Set([...allowedHosts].map(h => normalizeAllowedHostRule(h)))
+    : null;
   const upstream = new WebSocketClient(endpoint, [], { maxPayload: 256 * 1024 * 1024 });
 
   await new Promise((resolve, reject) => {
@@ -147,9 +334,11 @@ export async function openApprovedCdpBridge(
   log({ status: 'cdp_approved', product: version?.product ?? 'unknown' });
 
   const targetsResult = await sendInternal('Target.getTargets').catch(() => ({ targetInfos: [] }));
+  const targetInfos = targetsResult?.targetInfos ?? [];
+  const simplifyExtension = inspectSimplifyTargets(targetInfos);
   const typeCounts = {};
   const portalCandidates = [];
-  for (const info of targetsResult?.targetInfos ?? []) {
+  for (const info of targetInfos) {
     typeCounts[info.type ?? 'unknown'] = (typeCounts[info.type ?? 'unknown'] ?? 0) + 1;
     if (info.type === 'page' && isAllowedPortalUrl(info.url, allowedHostSet)) {
       portalCandidates.push(info.targetId);
@@ -175,10 +364,11 @@ export async function openApprovedCdpBridge(
 
   log({
     status: 'cdp_targets',
-    total: targetsResult?.targetInfos?.length ?? 0,
+    total: targetInfos.length,
     portal_pages: portalCandidates.length,
     responsive_portal_pages: responsiveTargetIds.size,
     unresponsive_portal_pages: unresponsiveTargetIds.size,
+    simplify_extension_installed: simplifyExtension.installed,
     types: typeCounts,
   });
 
@@ -231,6 +421,18 @@ export async function openApprovedCdpBridge(
 
   return {
     wsEndpoint: localEndpoint,
+    product: version?.product ?? 'unknown',
+    simplifyExtension,
+    addAllowedHost(rawHost) {
+      const normalized = normalizeAllowedHostRule(rawHost);
+      if (allowedHostSet) {
+        allowedHostSet.add(normalized);
+      }
+      return normalized;
+    },
+    getAllowedHosts() {
+      return allowedHostSet ? [...allowedHostSet] : null;
+    },
     markHandshakeComplete() {
       handshakeActive = false;
       clearInterval(diagTimer);
