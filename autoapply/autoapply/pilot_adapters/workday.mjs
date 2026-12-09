@@ -21,7 +21,9 @@ import {
   isLegalConsentField,
   matchBestOption,
   resolveAtsDeterministicField,
+  verifyAndRepairFilledFields,
 } from './_ats_engine.mjs';
+import { runCooperativeSimplifyAutofill, shouldPreserveSimplifyValue } from './_simplify_bridge.mjs';
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
@@ -73,20 +75,46 @@ function resolveWorkdaySpecificFact(field, atsFacts) {
   return null;
 }
 
-async function isWorkdaySignInWall(page) {
+async function detectWorkdayAccountWall(page) {
   return page.evaluate(() => {
     const isVisible = el => Boolean(
       el && el.getClientRects().length > 0 &&
       getComputedStyle(el).visibility !== 'hidden' &&
       getComputedStyle(el).display !== 'none',
     );
+    const pathname = location.pathname || '/';
+    const bodyText = (document.body?.innerText || '').slice(0, 4000);
+
+    const hasOtpInput = [...document.querySelectorAll(
+      'input[name*="otp" i], input[autocomplete="one-time-code"], [data-automation-id*="verification" i] input',
+    )].some(isVisible);
+    const hasOtpText = /\b(verify\s+your\s+email|verification\s+code|one-time\s+passcode|enter\s+the\s+code)\b/i.test(bodyText);
+    if (hasOtpInput || hasOtpText) {
+      return { detected: true, wallType: 'email_otp' };
+    }
+
+    const hasCreateAccount = [...document.querySelectorAll(
+      '[data-automation-id="createAccountSubmitButton"], [data-automation-id="createAccountHeading"], form[action*="createAccount" i]',
+    )].some(isVisible) || /\/createAccount\b/i.test(pathname);
+    if (hasCreateAccount) {
+      return { detected: true, wallType: 'create_account' };
+    }
+
     const hasPassword = [...document.querySelectorAll('input[type="password"]')].some(isVisible);
     const hasSignInBlock = [...document.querySelectorAll(
       '[data-automation-id="signInContent"], [data-automation-id="createAccountLink"], [data-automation-id="signInSubmitButton"]',
     )].some(isVisible);
-    const pathname = location.pathname || '/';
-    return hasPassword || hasSignInBlock || /\/(?:login|signIn|createAccount)\b/i.test(pathname);
-  }).catch(() => false);
+    if (hasPassword || hasSignInBlock || /\/(?:login|signIn)\b/i.test(pathname)) {
+      return { detected: true, wallType: 'sign_in' };
+    }
+
+    return { detected: false, wallType: null };
+  }).catch(() => ({ detected: false, wallType: null }));
+}
+
+async function isWorkdaySignInWall(page) {
+  const res = await detectWorkdayAccountWall(page);
+  return res.detected;
 }
 
 async function fillWorkdayControl(page, field, value) {
@@ -128,11 +156,45 @@ async function fillWorkdayControl(page, field, value) {
     return 'No';
   }
   if (field.type === 'combobox') {
-    await locator.first().fill(valStr);
-    await page.keyboard.press('Enter');
+    const trigger = locator.first();
+    await trigger.click().catch(() => null);
+    const tagName = await trigger.evaluate(el => el.tagName).catch(() => '');
+    if (tagName === 'INPUT') {
+      await trigger.fill(valStr);
+    } else {
+      const searchInput = page.locator(
+        '[role="listbox"] input, [data-automation-id="searchBox"] input, input[aria-autocomplete="list"]',
+      ).first();
+      if (await searchInput.isVisible().catch(() => false)) {
+        await searchInput.fill(valStr);
+      }
+    }
+    const optionLoc = page.locator('[role="option"]:visible');
+    await optionLoc.first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => null);
+    const optCount = await optLocCount(optionLoc);
+    if (optCount > 0) {
+      const optTexts = [];
+      for (let i = 0; i < optCount; i += 1) {
+        optTexts.push(normalize(await optionLoc.nth(i).innerText().catch(() => '')));
+      }
+      const best = matchOption(optTexts, valStr) || valStr;
+      const idx = optTexts.findIndex(t => t.toLowerCase() === best.toLowerCase());
+      if (idx >= 0) {
+        await optionLoc.nth(idx).click();
+        const readback = tagName === 'INPUT'
+          ? normalize(await trigger.inputValue().catch(() => ''))
+          : normalize(await trigger.innerText().catch(() => ''));
+        return readback || best;
+      }
+    }
+    await page.keyboard.press('Enter').catch(() => null);
     return valStr;
   }
   throw Error(`Unsupported Workday control type: ${field.type}`);
+}
+
+async function optLocCount(loc) {
+  return loc.count().catch(() => 0);
 }
 
 /**
@@ -173,7 +235,7 @@ export async function run({
 
     await page.goto(command.jobUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.locator(
-      '[data-automation-id="adventureButton"], [data-automation-id="autofillWithResume"], [data-automation-id="signInContent"], [data-automation-id="bottom-navigation-next-button"], input[data-automation-id="file-upload-input-ref"]',
+      '[data-automation-id="adventureButton"], [data-automation-id="autofillWithResume"], [data-automation-id="signInContent"], [data-automation-id="createAccountHeading"], input[autocomplete="one-time-code"], [data-automation-id="bottom-navigation-next-button"], input[data-automation-id="file-upload-input-ref"]',
     ).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
 
     // Dismiss optional Workday cookie consent banner if present (non-blocking)
@@ -206,8 +268,11 @@ export async function run({
       ).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
     }
 
-    // Mandatory human-in-the-loop Sign-In / Account-Creation gate (NEVER auto-register or fill passwords!)
-    if (await isWorkdaySignInWall(page)) {
+    // Mandatory human-in-the-loop Sign-In / Account-Creation / Email-OTP gate (NEVER auto-register or fill passwords!)
+    for (let wallAttempt = 0; wallAttempt < 3; wallAttempt += 1) {
+      const accountWall = await detectWorkdayAccountWall(page);
+      if (!accountWall.detected) break;
+
       if (typeof requestHandover !== 'function') {
         upsertAssistedAtsQueueItems(ledgerPath, [{
           key: job.key,
@@ -215,19 +280,33 @@ export async function run({
           ats: 'workday',
           title: command.expectedTitle,
           apply_url: command.jobUrl,
-          reason: 'workday_signin_requires_human_handover',
+          reason: `workday_${accountWall.wallType}_requires_human_handover`,
           status: 'manual_apply_recommended',
         }]);
-        throw Error('Workday sign-in or account creation requires human handover; routed to assisted queue');
+        throw Error(`Workday ${accountWall.wallType} requires human handover; routed to assisted queue`);
       }
-      await pauseForHumanGate(page, {
+
+      rateGovernor?.recordHumanGate?.(site);
+      const reply = await requestHandover({
+        kind: 'workday_account_required',
+        wallType: accountWall.wallType,
         site,
         stage: 'workday_signin',
         jobUrl: command.jobUrl,
-        requestHandover,
-        rateGovernor,
-        notReadyMessage: 'Workday sign-in remained active after resume',
+        observedUrl: page.url(),
+        instructions: `Complete Workday ${accountWall.wallType.replace('_', ' ')} manually in Chrome, then resume on this same tab.`,
       });
+      if (reply?.abort) {
+        throw Error(`Workday ${accountWall.wallType} handover aborted by user`);
+      }
+
+      const nextWall = await detectWorkdayAccountWall(page);
+      if (nextWall.detected && nextWall.wallType === accountWall.wallType) {
+        throw Error(`Workday ${nextWall.wallType} remained active after resume`);
+      }
+      if (nextWall.detected && wallAttempt === 2) {
+        throw Error(`Workday ${nextWall.wallType} remained active after resume`);
+      }
     }
 
     if (command.execute !== true) {
@@ -240,6 +319,11 @@ export async function run({
         shared_profile_asset: false,
       };
     }
+
+    const simplifyMode = command.simplifyMode ?? 'auto';
+    let simplifyDetected = false;
+    let simplifyAssisted = false;
+    let simplifyFilledCount = 0;
 
     const filledSummary = [];
     const skippedOptional = [];
@@ -254,6 +338,11 @@ export async function run({
         requestHandover,
         rateGovernor,
       });
+
+      const stepSimplify = await runCooperativeSimplifyAutofill(page, { mode: simplifyMode });
+      simplifyDetected = simplifyDetected || stepSimplify.detected;
+      simplifyAssisted = simplifyAssisted || stepSimplify.triggered;
+      simplifyFilledCount += stepSimplify.filledFieldCount || 0;
 
       // Upload isolated per-JD PDF on Resume step
       if (!resumeUpload) {
@@ -281,6 +370,8 @@ export async function run({
       // Extract & resolve visible fields on current wizard step
       const fields = await extractAtsFormFields(page, { formSelector: 'main, form, body' });
       const pending = new Map();
+      const preservedFieldIds = new Set();
+      const filledRecords = [];
       const unresolved = [];
 
       for (const field of fields) {
@@ -302,6 +393,30 @@ export async function run({
             skippedOptional.push({ step, label: field.label, reason: 'optional_consent_untouched' });
           }
           continue;
+        }
+        if (stepSimplify.triggered) {
+          const loc = page.locator(`[data-autoapply-field="${field.fieldId}"]`).first();
+          let currentVal = '';
+          if (field.type === 'text' || field.type === 'textarea' || field.type === 'combobox') {
+            currentVal = normalize(await loc.inputValue().catch(() => ''));
+          } else if (field.type === 'select') {
+            currentVal = normalize(await loc.locator('option:checked').innerText().catch(() => ''));
+          }
+          if (currentVal) {
+            const detPreview = await resolveAtsDeterministicField(field, atsFacts);
+            if (shouldPreserveSimplifyValue(field, currentVal, detPreview)) {
+              preservedFieldIds.add(field.fieldId);
+              filledRecords.push({ field, expectedValue: currentVal });
+              filledSummary.push({
+                step,
+                label: field.label,
+                type: field.type,
+                source: 'simplify_preserved',
+                value_preview: SENSITIVE_FIELD_RE.test(field.label) ? '[redacted]' : currentVal,
+              });
+              continue;
+            }
+          }
         }
         if (isEssayOrCoverLetterField(field)) {
           const saved = findSavedFormAnswer(ledger.saved_form_answers, field.label, { site, controlType: 'text' });
@@ -387,6 +502,7 @@ export async function run({
       }
 
       for (const field of fields) {
+        if (preservedFieldIds.has(field.fieldId)) continue;
         if (skippedOptional.some(s => s.step === step && s.label === field.label)) continue;
         let res = pending.get(field.fieldId);
         if (!res || res.needsHandover) {
@@ -433,6 +549,7 @@ export async function run({
           res = { value: normalize(provided), source: 'handover' };
         }
         const written = await fillWorkdayControl(page, field, res.value);
+        filledRecords.push({ field, expectedValue: written });
         filledSummary.push({
           step,
           label: field.label,
@@ -441,6 +558,8 @@ export async function run({
           value_preview: SENSITIVE_FIELD_RE.test(field.label) ? '[redacted]' : written,
         });
       }
+
+      await verifyAndRepairFilledFields(page, filledRecords);
 
       // Check whether this step is the final Review & Submit step (use :visible for multi-step DOMs)
       const submitBtn = page.locator(
@@ -475,6 +594,9 @@ export async function run({
               key: job.key,
               url: page.url(),
               ats_mode: atsMode,
+              simplify_detected: simplifyDetected,
+              simplify_assisted: simplifyAssisted,
+              simplify_filled_count: simplifyFilledCount,
               submitted: false,
               steps_completed: step,
               filled_fields: filledSummary,
@@ -531,6 +653,9 @@ export async function run({
             expected_title: command.expectedTitle,
             ats_mode: atsMode,
             status: finalStatus,
+            simplify_detected: simplifyDetected,
+            simplify_assisted: simplifyAssisted,
+            simplify_filled_count: simplifyFilledCount,
             steps_completed: step,
             resume_upload: resumeUpload,
             shared_profile_asset: false,
@@ -554,6 +679,9 @@ export async function run({
             attemptId: attempt.id,
             evidencePath,
             ats_mode: atsMode,
+            simplify_detected: simplifyDetected,
+            simplify_assisted: simplifyAssisted,
+            simplify_filled_count: simplifyFilledCount,
             steps_completed: step,
             resume_upload: resumeUpload,
             filled_fields: filledSummary,

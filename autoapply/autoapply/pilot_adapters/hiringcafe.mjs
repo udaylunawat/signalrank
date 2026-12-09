@@ -80,7 +80,7 @@ export function buildHiringCafeSearchUrl({
 /**
  * Classify an external job apply URL into Tier-1 (automated ATS) vs Tier-2 (assisted queue).
  */
-export function classifyAtsDestination(rawUrl) {
+export function classifyAtsDestination(rawUrl, { promoteWorkdayToAutomated = false } = {}) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     return { ats: 'unknown', tier: 2, canonicalKey: null, canonicalUrl: null, applyUrl: '', reason: 'missing_apply_url' };
   }
@@ -125,6 +125,29 @@ export function classifyAtsDestination(rawUrl) {
 
   for (const pattern of TIER2_HOST_PATTERNS) {
     if (pattern.re.test(host)) {
+      if (promoteWorkdayToAutomated && pattern.ats === 'workday') {
+        try {
+          const canonical = canonicalJob('workday', parsed.toString());
+          return {
+            ats: 'workday',
+            tier: 1,
+            canonicalKey: canonical.key,
+            canonicalUrl: canonical.url,
+            postingId: canonical.posting_id,
+            applyUrl: canonical.url,
+            reason: null,
+          };
+        } catch {
+          return {
+            ats: 'workday',
+            tier: 2,
+            canonicalKey: null,
+            canonicalUrl: null,
+            applyUrl: parsed.toString(),
+            reason: 'tier2_non_posting_path',
+          };
+        }
+      }
       return {
         ats: pattern.ats,
         tier: 2,
@@ -290,12 +313,19 @@ export async function discoverHiringCafeJobs({
   excludedCompanies = null,
   ledgerPath = null,
   limit = 15,
+  maxPages = 3,
+  lowMemoryMode = false,
+  promoteWorkdayToAutomated = false,
+  enabledAtsSites = [],
   tier1Only = true,
   persistAssistedQueue = true,
 } = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 25) {
     throw Error('Discovery limit must be between 1 and 25');
   }
+  const effectiveMaxPages = lowMemoryMode
+    ? 1
+    : Math.max(1, Number.isInteger(maxPages) ? maxPages : 3);
   const ledger = ledgerPath ? JSON.parse(readFileSync(ledgerPath, 'utf8')) : null;
   const seen = seenKeysFromLedger(ledger);
   const jobFilters = ledger?.job_filters || ledger?.candidate_facts?.job_filters || {};
@@ -361,6 +391,28 @@ export async function discoverHiringCafeJobs({
     // Brief settle so any in-flight JSON parse callback completes.
     if (capturedApiItems.length === 0) {
       await page.waitForTimeout(300);
+    }
+
+    let pagesScanned = 1;
+    if (capturedApiItems.length > 0 && effectiveMaxPages > 1) {
+      for (let pageNum = 2; pageNum <= effectiveMaxPages; pageNum += 1) {
+        if (capturedApiItems.length >= limit) break;
+        const prevCount = capturedApiItems.length;
+        const loadMoreBtn = page.locator(
+          'button:has-text("Load More"), button:has-text("Show more"), button:has-text("Next"), a:has-text("Next")',
+        ).first();
+        const hasBtn = await loadMoreBtn.isVisible().catch(() => false);
+        if (hasBtn) {
+          await loadMoreBtn.click().catch(() => null);
+        } else {
+          await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight)).catch(() => null);
+        }
+        await page.waitForTimeout(900);
+        if (capturedApiItems.length <= prevCount) {
+          break;
+        }
+        pagesScanned += 1;
+      }
     }
 
     let rawItems = capturedApiItems;
@@ -480,7 +532,7 @@ export async function discoverHiringCafeJobs({
       const normalized = normalizeHiringCafeItem(raw);
       if (!normalized) continue;
 
-      const atsInfo = classifyAtsDestination(normalized.apply_url);
+      const atsInfo = classifyAtsDestination(normalized.apply_url, { promoteWorkdayToAutomated });
       if (['missing_apply_url', 'invalid_apply_url', 'unsupported_protocol', 'credential_bearing_url'].includes(atsInfo.reason)) {
         skippedFiltered += 1;
         continue;
@@ -517,7 +569,8 @@ export async function discoverHiringCafeJobs({
 
       for (const k of keysToCheck) seen.add(k);
 
-      if (atsInfo.tier === 1) {
+      const siteEnabled = !Array.isArray(enabledAtsSites) || enabledAtsSites.length === 0 || enabledAtsSites.includes(atsInfo.ats);
+      if (atsInfo.tier === 1 && siteEnabled) {
         if (tier1Jobs.length < limit) {
           tier1Jobs.push({
             site: atsInfo.ats,

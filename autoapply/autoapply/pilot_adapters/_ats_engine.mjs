@@ -18,6 +18,7 @@ import {
 } from '../pilot_guard.mjs';
 import { classifyAtsDestination } from './hiringcafe.mjs';
 import { resolveDeterministicFact, resolveOptionSelection } from './naukri.mjs';
+import { runCooperativeSimplifyAutofill, shouldPreserveSimplifyValue } from './_simplify_bridge.mjs';
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
@@ -435,7 +436,7 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
     }
 
     // 2. React-Select / custom comboboxes
-    const comboboxes = [...root.querySelectorAll('[role="combobox"], input.select__input, .select__control input')];
+    const comboboxes = [...root.querySelectorAll('[role="combobox"], input.select__input, .select__control input, button[aria-haspopup="listbox"], [data-automation-id="selectWidget"], [data-automation-id="multiSelectContainer"]')];
     for (const cb of comboboxes) {
       if (!isVisible(cb.closest('.select__control') || cb)) continue;
       const container = cb.closest('.select__control, .field, .ashby-application-form-field-entry, .form-group') || cb.parentElement;
@@ -710,7 +711,7 @@ async function readBackFieldMatches(page, field, expectedValue) {
   return true;
 }
 
-async function verifyAndRepairFilledFields(page, filledRecords) {
+export async function verifyAndRepairFilledFields(page, filledRecords) {
   for (const { field, expectedValue } of filledRecords) {
     if (!READBACK_INTEGRITY_TYPES.has(field.type)) continue;
     const ok = await readBackFieldMatches(page, field, expectedValue);
@@ -876,6 +877,10 @@ export async function runTier1AtsApplication({
       }
     }
 
+    // 5.5 Cooperative Simplify Copilot autofill (auto/prefer/off) before deterministic gap-filling
+    const simplifyMode = command.simplifyMode ?? 'auto';
+    const simplifyResult = await runCooperativeSimplifyAutofill(page, { mode: simplifyMode });
+
     // 6. Extract visible form fields & resolve via 4 tiers
     const fields = await extractAtsFormFields(page, { formSelector: hooks.formSelector });
 
@@ -893,6 +898,7 @@ export async function runTier1AtsApplication({
     const skippedOptional = [];
     const unresolvedForOpenRouter = [];
     const pendingResolutions = new Map();
+    const preservedFieldIds = new Set();
 
     for (const field of fields) {
       // Policy Gate A: Optional / Voluntary EEO fields
@@ -933,6 +939,31 @@ export async function runTier1AtsApplication({
           skippedOptional.push({ label: field.label, reason: 'optional_essay_skipped' });
         }
         continue;
+      }
+
+      // Cooperative Simplify Copilot preservation: keep valid non-conflicting Simplify-filled values
+      if (simplifyResult.triggered) {
+        const loc = page.locator(`[data-autoapply-field="${field.fieldId}"]`).first();
+        let currentVal = '';
+        if (field.type === 'text' || field.type === 'textarea' || field.type === 'combobox') {
+          currentVal = normalize(await loc.inputValue().catch(() => ''));
+        } else if (field.type === 'select') {
+          currentVal = normalize(await loc.locator('option:checked').innerText().catch(() => ''));
+        }
+        if (currentVal) {
+          const detPreview = await resolveAtsDeterministicField(field, atsFacts);
+          if (shouldPreserveSimplifyValue(field, currentVal, detPreview)) {
+            preservedFieldIds.add(field.fieldId);
+            filledRecords.push({ field, expectedValue: currentVal });
+            filledSummary.push({
+              label: field.label,
+              type: field.type,
+              source: 'simplify_preserved',
+              value_preview: SENSITIVE_FIELD_RE.test(field.label) ? '[redacted]' : currentVal,
+            });
+            continue;
+          }
+        }
       }
 
       // Tier 1: Saved Q&A Bank
@@ -1018,6 +1049,7 @@ export async function runTier1AtsApplication({
 
     // Tier 4: Fill resolved fields & handover unresolved required fields
     for (const field of fields) {
+      if (preservedFieldIds.has(field.fieldId)) continue;
       if (skippedOptional.some(s => s.label === field.label)) continue;
 
       let res = pendingResolutions.get(field.fieldId);
@@ -1121,6 +1153,9 @@ export async function runTier1AtsApplication({
           ats_mode: atsMode,
           submitted: false,
           extension_overlay_detected: extensionOverlayDetected,
+          simplify_detected: Boolean(simplifyResult?.detected || extensionOverlayDetected),
+          simplify_assisted: Boolean(simplifyResult?.triggered),
+          simplify_filled_count: Number(simplifyResult?.filledFieldCount || 0),
           filled_fields: filledSummary,
           skipped_optional: skippedOptional,
           resume_upload: resumeUpload,
@@ -1209,6 +1244,9 @@ export async function runTier1AtsApplication({
         ats_mode: atsMode,
         status: finalStatus,
         extension_overlay_detected: extensionOverlayDetected,
+        simplify_detected: Boolean(simplifyResult?.detected || extensionOverlayDetected),
+        simplify_assisted: Boolean(simplifyResult?.triggered),
+        simplify_filled_count: Number(simplifyResult?.filledFieldCount || 0),
         resume_upload: resumeUpload,
         shared_profile_asset: false,
         filled_fields: filledSummary,
@@ -1234,6 +1272,9 @@ export async function runTier1AtsApplication({
         evidencePath,
         ats_mode: atsMode,
         extension_overlay_detected: extensionOverlayDetected,
+        simplify_detected: Boolean(simplifyResult?.detected || extensionOverlayDetected),
+        simplify_assisted: Boolean(simplifyResult?.triggered),
+        simplify_filled_count: Number(simplifyResult?.filledFieldCount || 0),
         resume_upload: resumeUpload,
         filled_fields: filledSummary,
         skipped_optional: skippedOptional,

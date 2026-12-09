@@ -942,3 +942,61 @@ test('parseApplyArgs defaults fastReconcile=true and supports --strict-reconcile
   assert.equal(strict.fastReconcile, false);
   assert.match(formatApplyHelp(), /--strict-reconcile/);
 });
+
+
+test('parseApplyArgs supports --enable-ats, --ats-mode, --simplify, --targets-file, and ATS/OpeningsFirst sites', () => {
+  const defaults = parseApplyArgs(['--resume', 'resume.pdf'], {});
+  assert.equal(defaults.enableAts, false);
+  assert.equal(defaults.atsMode, 'draft');
+  assert.equal(defaults.simplifyMode, 'auto');
+  assert.equal(defaults.targetsFile, null);
+
+  const configured = parseApplyArgs([
+    '--resume', 'resume.pdf',
+    '--sites', 'hiringcafe,openingsfirst,greenhouse,lever,ashby,workday',
+    '--enable-ats',
+    '--ats-mode=submit',
+    '--simplify=prefer',
+    '--targets-file', 'targets.jsonl',
+  ], {});
+  assert.deepEqual(configured.sites, ['hiringcafe', 'openingsfirst', 'greenhouse', 'lever', 'ashby', 'workday']);
+  assert.equal(configured.enableAts, true);
+  assert.equal(configured.atsMode, 'submit');
+  assert.equal(configured.simplifyMode, 'prefer');
+  assert.ok(configured.targetsFile.endsWith('targets.jsonl'));
+
+  const spaceFlags = parseApplyArgs([
+    '--resume', 'resume.pdf',
+    '--ats-mode', 'draft',
+    '--simplify', 'off',
+    '--targets-file=custom.json',
+  ], {});
+  assert.equal(spaceFlags.atsMode, 'draft');
+  assert.equal(spaceFlags.simplifyMode, 'off');
+  assert.ok(spaceFlags.targetsFile.endsWith('custom.json'));
+
+  assert.throws(
+    () => parseApplyArgs(['--resume', 'resume.pdf', '--ats-mode=yolo'], {}),
+    /Invalid --ats-mode/i,
+  );
+  assert.throws(
+    () => parseApplyArgs(['--resume', 'resume.pdf', '--simplify=always'], {}),
+    /Invalid --simplify/i,
+  );
+});
+
+test('parseApplyArgs requires --enable-ats for ATS/OpeningsFirst sites and defaults sites=[] with --targets-file', () => {
+  for (const site of ['greenhouse', 'lever', 'ashby', 'workday', 'openingsfirst']) {
+    assert.throws(
+      () => parseApplyArgs(['--resume', 'resume.pdf', '--sites', site], {}),
+      /requires --enable-ats/i,
+    );
+  }
+
+  const targetsOnly = parseApplyArgs([
+    '--resume', 'resume.pdf',
+    '--targets-file', 'targets.jsonl',
+  ], {});
+  assert.deepEqual(targetsOnly.sites, []);
+  assert.ok(targetsOnly.targetsFile.endsWith('targets.jsonl'));
+});

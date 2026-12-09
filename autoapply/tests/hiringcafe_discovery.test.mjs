@@ -515,3 +515,60 @@ test('P1-30: classifyAtsDestination and discoverHiringCafeJobs reject credential
   assert.equal(report.assisted_queue.length, 1);
   assert.equal(report.assisted_queue[0].source_job_id, 'good-wd');
 });
+
+test('discoverHiringCafeJobs paginates /api/search-jobs and respects lowMemoryMode maxPages=1 cap', async t => {
+  const attachRoute = await startLoopback(t, url => {
+    if (url.pathname === '/api/search-jobs') {
+      const pageNum = url.searchParams.get('page') || '1';
+      return {
+        contentType: 'application/json',
+        body: JSON.stringify({
+          results: pageNum === '1'
+            ? [{ id: 'p1-gh', title: 'Staff Engineer', company: 'Co1', apply_url: 'https://boards.greenhouse.io/co1/jobs/101' }]
+            : [{ id: 'p2-gh', title: 'Principal Engineer', company: 'Co2', apply_url: 'https://boards.greenhouse.io/co2/jobs/102' }],
+        }),
+      };
+    }
+    return {
+      body: `
+        <div id="jobs"></div>
+        <button id="load-more" onclick="fetch('/api/search-jobs?page=2')">Load More</button>
+        <script>fetch('/api/search-jobs?page=1');</script>
+      `,
+    };
+  });
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['hiring.cafe']);
+
+  const multiPageReport = await discoverHiringCafeJobs({
+    context,
+    searchUrl: 'https://hiring.cafe/',
+    limit: 5,
+    maxPages: 2,
+    lowMemoryMode: false,
+  });
+  assert.equal(multiPageReport.jobs.length, 2);
+
+  const lowMemReport = await discoverHiringCafeJobs({
+    context,
+    searchUrl: 'https://hiring.cafe/',
+    limit: 5,
+    maxPages: 3,
+    lowMemoryMode: true,
+  });
+  assert.equal(lowMemReport.jobs.length, 1);
+});
+
+test('classifyAtsDestination promotes Workday to Tier-1 only when promoteWorkdayToAutomated is true', () => {
+  const wdUrl = 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Staff-QA_JR100';
+  const defaultRes = classifyAtsDestination(wdUrl);
+  assert.equal(defaultRes.ats, 'workday');
+  assert.equal(defaultRes.tier, 2);
+
+  const promotedRes = classifyAtsDestination(wdUrl, { promoteWorkdayToAutomated: true });
+  assert.equal(promotedRes.ats, 'workday');
+  assert.equal(promotedRes.tier, 1);
+  assert.ok(promotedRes.canonicalKey.startsWith('workday:'));
+});

@@ -493,3 +493,17 @@ Evidence JSONs, HTML snapshots, full-page screenshots, and per-run timing files 
 - **`Hirist job redirected to recruiter screening questionnaire`**: Intentional fail-closed stop; answer `/screening` forms manually if you want to submit that role.
 - **`Cutshort modal remained open` / `HTTP 400` or Cloudflare challenge**: Check `evidence.modal_resume_upload` / `evidence.post_save_responses` and the `cutshort-failure.png` screenshot in `$AUTOAPPLY_PILOT_DIR/playwright-pages/`. Resolve any missing confirmed fact or Cloudflare check in Chrome before retrying.
 - **Port `9222` / CDP connection error**: Confirm Chrome remote debugging is enabled on `127.0.0.1:9222` (`chrome://inspect/#remote-debugging`) and no stale `pilot-ledger.json.lock` exists from a crashed process.
+
+
+## ATS, Workday, Simplify Copilot & OpeningsFirst Setup
+
+1. **Attach Chrome with Simplify Copilot:** Start Chrome with `--remote-debugging-port=9222` (or `9228`) and sign in to your job portals / `openingsfirst.com` with the **Simplify Copilot** extension installed. `apply.mjs` defaults to `attachMode: 'auto'` so it reuses that Chrome session.
+2. **Run HiringCafe / OpeningsFirst → ATS in Safe Draft Mode:**
+   ```bash
+   node apply.mjs --resume ~/Documents/resume.pdf --sites hiringcafe,openingsfirst --enable-ats --ats-mode=draft --simplify=auto --query "senior sdet"
+   ```
+3. **Use OpeningsFirst MCP Exports (`--targets-file`):**
+   ```bash
+   node apply.mjs --resume ~/Documents/resume.pdf --enable-ats --targets-file ./targets.jsonl --ats-mode=draft
+   ```
+4. **Safety Modes:** Keep `--ats-mode=draft` (default) to review every ATS/Workday application in the Dashboard before clicking **Approve & Submit Draft**. Workday Sign-In, Create Account, and Email OTP screens always pause for manual human completion.

@@ -29,7 +29,18 @@ import { PortalRateGovernor } from './rate_governor.mjs';
 
 export const AUTOAPPLY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_APPLY_SITES = Object.freeze(['naukri', 'hirist', 'cutshort']);
-export const ALLOWED_APPLY_SITES = new Set(['naukri', 'hirist', 'cutshort', 'instahyre', 'hiringcafe']);
+export const ALLOWED_APPLY_SITES = new Set([
+  'naukri',
+  'hirist',
+  'cutshort',
+  'instahyre',
+  'hiringcafe',
+  'greenhouse',
+  'lever',
+  'ashby',
+  'workday',
+  'openingsfirst',
+]);
 export const DEFAULT_CDP_URL = 'ws://127.0.0.1:9222/devtools/browser';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
@@ -93,7 +104,11 @@ export function formatApplyHelp() {
     '  --resume <path>                Path to local PDF resume (required unless --help)',
     '  --dry-run                      Preflight & discovery only, no live submission (default)',
     '  --execute                      Authorize live application submission for this run',
-    '  --sites <csv>                  Portals to run (default: naukri,hirist,cutshort; allowed: naukri,hirist,cutshort,instahyre,hiringcafe)',
+    '  --sites <csv>                  Portals to run (default: naukri,hirist,cutshort; allowed: naukri,hirist,cutshort,instahyre,hiringcafe,greenhouse,lever,ashby,workday,openingsfirst)',
+    '  --enable-ats                   Enable automated ATS lanes (Greenhouse, Lever, Ashby, Workday) from discovery/fan-out',
+    '  --ats-mode <draft|submit>      ATS submission mode: draft (default, pauses before final Submit) or submit',
+    '  --simplify <auto|prefer|off>   Simplify Copilot cooperation mode (default: auto)',
+    '  --targets-file <path>          Local JSON/JSONL file of direct ATS job targets (e.g., OpeningsFirst MCP export)',
     '  --per-site-limit <1..25>       Max jobs per portal (default: 5)',
     '  --limit <1..100>               Total batch job cap (default: perSiteLimit * sites.length)',
     '  --direct-only                  Block external ATS redirects (default: true)',
@@ -152,6 +167,10 @@ export function parseApplyArgs(
   let openBrowser = true;
   let skipOnboarding = false;
   let fastReconcile = true;
+  let enableAts = false;
+  let atsMode = 'draft';
+  let simplifyMode = 'auto';
+  let targetsFileRaw = '';
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -191,6 +210,28 @@ export function parseApplyArgs(
       fastReconcile = true;
     } else if (arg === '--no-fast-reconcile' || arg === '--strict-reconcile') {
       fastReconcile = false;
+    } else if (arg === '--enable-ats') {
+      enableAts = true;
+    } else if (arg === '--ats-mode' || arg.startsWith('--ats-mode=')) {
+      const { value, consumed } = readFlagValue(argv, i, '--ats-mode');
+      const normalized = value.trim().toLowerCase();
+      if (normalized !== 'draft' && normalized !== 'submit') {
+        throw new Error(`Invalid --ats-mode "${value}". Expected draft or submit.`);
+      }
+      atsMode = normalized;
+      i += consumed;
+    } else if (arg === '--simplify' || arg.startsWith('--simplify=')) {
+      const { value, consumed } = readFlagValue(argv, i, '--simplify');
+      const normalized = value.trim().toLowerCase();
+      if (normalized !== 'auto' && normalized !== 'prefer' && normalized !== 'off') {
+        throw new Error(`Invalid --simplify "${value}". Expected auto, prefer, or off.`);
+      }
+      simplifyMode = normalized;
+      i += consumed;
+    } else if (arg === '--targets-file' || arg.startsWith('--targets-file=')) {
+      const { value, consumed } = readFlagValue(argv, i, '--targets-file');
+      targetsFileRaw = value;
+      i += consumed;
     } else if (arg === '--resume' || arg.startsWith('--resume=')) {
       const { value, consumed } = readFlagValue(argv, i, '--resume');
       resumePath = value;
@@ -272,17 +313,22 @@ export function parseApplyArgs(
     );
   }
 
-  const sites = (sitesRaw || DEFAULT_APPLY_SITES.join(','))
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  if (sites.length === 0) {
+  const targetsFile = targetsFileRaw.trim() ? resolve(targetsFileRaw.trim()) : null;
+  const hasExplicitSites = sitesRaw.trim() !== '';
+  const sites = hasExplicitSites
+    ? sitesRaw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : (targetsFile ? [] : [...DEFAULT_APPLY_SITES]);
+  if (hasExplicitSites && sites.length === 0) {
     throw new Error('At least one site must be specified in --sites.');
   }
   const uniqueSites = [...new Set(sites)];
+  const atsOnlySites = new Set(['greenhouse', 'lever', 'ashby', 'workday', 'openingsfirst']);
   for (const site of uniqueSites) {
     if (!ALLOWED_APPLY_SITES.has(site)) {
       throw new Error(`Unsupported site "${site}". Allowed: ${[...ALLOWED_APPLY_SITES].join(', ')}`);
+    }
+    if (atsOnlySites.has(site) && !enableAts) {
+      throw new Error(`Site "${site}" requires --enable-ats.`);
     }
   }
 
@@ -292,7 +338,7 @@ export function parseApplyArgs(
   }
 
   const limit = limitRaw === ''
-    ? Math.min(100, perSiteLimit * uniqueSites.length)
+    ? Math.min(100, perSiteLimit * Math.max(1, uniqueSites.length))
     : Number(limitRaw);
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new Error(`Invalid --limit "${limitRaw}". Integer 1..100 required.`);
@@ -352,6 +398,10 @@ export function parseApplyArgs(
     openBrowser,
     skipOnboarding,
     fastReconcile,
+    enableAts,
+    atsMode,
+    simplifyMode,
+    targetsFile,
     rootDir: resolve(rootDir),
   };
 }
@@ -1121,6 +1171,10 @@ export async function runOneCommandApply(options, deps = {}) {
             location: options.location,
             lowMemory: lowMemoryMode.enabled,
             fastReconcile: options.fastReconcile,
+            enableAts: Boolean(options.enableAts),
+            atsMode: options.atsMode ?? 'draft',
+            simplifyMode: options.simplifyMode ?? 'auto',
+            targetsFile: options.targetsFile ?? null,
           },
         });
         persistRateTelemetry();
@@ -1137,6 +1191,8 @@ export async function runOneCommandApply(options, deps = {}) {
           mode: runExecute ? 'execute' : 'dry_run',
           sites: runSites,
           low_memory_mode: lowMemoryMode.enabled,
+          simplify_detected: Boolean(result?.simplify_detected),
+          simplify_assisted_count: Number(result?.simplify_assisted_count ?? 0),
           portals: summary.portals,
           last_summary: summary,
         });
@@ -1185,6 +1241,15 @@ export async function runOneCommandApply(options, deps = {}) {
               sites: Array.isArray(payload.sites) && payload.sites.length ? payload.sites : options.sites,
               perSiteLimit: Number.isInteger(payload.perSiteLimit) ? payload.perSiteLimit : options.perSiteLimit,
               limit: Number.isInteger(payload.limit) ? payload.limit : options.limit,
+            });
+          } else if (action === 'discover_hiringcafe' || action === 'discover_openingsfirst') {
+            const targetSite = action === 'discover_openingsfirst' ? 'openingsfirst' : 'hiringcafe';
+            options.enableAts = true;
+            await executeBatchRun({
+              execute: false,
+              sites: [targetSite],
+              perSiteLimit: Number.isInteger(payload.perSiteLimit) ? payload.perSiteLimit : options.perSiteLimit,
+              limit: Number.isInteger(payload.limit) ? payload.limit : options.perSiteLimit,
             });
           } else if (action === 'auto_reconcile' && payload.attemptId && payload.site && payload.jobUrl) {
             const existingPages = context.pages?.() ?? [];

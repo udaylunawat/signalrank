@@ -103,3 +103,13 @@ The portable source export includes the active modules, selected scripts, tests,
 upstream notices and current docs. Legacy experiments that depend on original
 private fixture assets are preserved only in the local selected-source snapshot;
 they are not required or advertised as portable runnable examples.
+
+
+## ATS, Workday, Simplify Copilot & OpeningsFirst
+
+AutoApply supports discovering direct company ATS roles from **HiringCafe** (`hiringcafe`) and **OpeningsFirst** (`openingsfirst`) and executing them through **Greenhouse**, **Lever**, **Ashby**, and **Workday** lanes:
+
+- **Enable ATS Lanes (`--enable-ats`):** Opts in to automated ATS execution (`greenhouse`, `lever`, `ashby`, `workday`).
+- **Draft vs. Submit (`--ats-mode=draft|submit`):** Defaults to `draft` (fills all fields and pauses for human review before final Submit). Use `--ats-mode=submit` only for explicitly authorized autonomous submissions.
+- **Simplify Copilot (`--simplify=auto|prefer|off`):** Defaults to `auto`. When attached to an existing Chrome CDP window (`attachMode: 'auto'`), AutoApply detects Simplify Copilot, triggers its autofill, preserves valid non-sensitive values, fills remaining gaps deterministically, and uploads your isolated per-JD resume PDF.
+- **OpeningsFirst & MCP Interop (`--targets-file <path>`):** Supports public `openingsfirst.com` listings, your already-signed-in Chrome CDP session (pausing cleanly on member gates), or a local `.json`/`.jsonl` export from the OpeningsFirst MCP server via `--targets-file`.

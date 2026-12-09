@@ -1690,6 +1690,14 @@ export const PORTAL_ALLOWED_HOSTS = Object.freeze({
   instahyre: Object.freeze(['instahyre.com']),
   hirist: Object.freeze(['hirist.com', 'hirist.tech']),
   cutshort: Object.freeze(['cutshort.io']),
+  openingsfirst: Object.freeze(['openingsfirst.com', 'www.openingsfirst.com']),
+});
+
+export const ATS_ALLOWED_HOSTS = Object.freeze({
+  greenhouse: Object.freeze(['boards.greenhouse.io', 'job-boards.greenhouse.io', 'greenhouse.io']),
+  lever: Object.freeze(['jobs.lever.co', 'lever.co']),
+  ashby: Object.freeze(['jobs.ashbyhq.com', 'ashbyhq.com']),
+  workday: Object.freeze(['myworkdayjobs.com', 'myworkdaysite.com', 'workday.com']),
 });
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
@@ -1820,7 +1828,8 @@ export function isHostAllowedForSite(
       return { allowed: true, host, reason: 'unrestricted' };
     }
     const siteKey = String(site ?? '').trim().toLowerCase();
-    domains = PORTAL_ALLOWED_HOSTS[siteKey] ? [...PORTAL_ALLOWED_HOSTS[siteKey]] : [];
+    const portalHosts = PORTAL_ALLOWED_HOSTS[siteKey] || ATS_ALLOWED_HOSTS[siteKey];
+    domains = portalHosts ? [...portalHosts] : [];
   }
 
   if (domains.length === 0) {

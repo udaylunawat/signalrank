@@ -10,6 +10,11 @@ import {
   normalize,
 } from './pilot_adapters/_shared.mjs';
 import { buildHiringCafeSearchUrl, discoverHiringCafeJobs } from './pilot_adapters/hiringcafe.mjs';
+import {
+  buildOpeningsFirstSearchUrl,
+  discoverOpeningsFirstJobs,
+  loadExternalTargetsFile,
+} from './pilot_adapters/openingsfirst.mjs';
 import { matchesJobFilters, parseExactPostedTimestamp } from './form_answers.mjs';
 import { PortalRateGovernor } from './rate_governor.mjs';
 
@@ -34,6 +39,10 @@ export const discoveryConfigs = {
   hiringcafe: {
     feedUrl: 'https://hiring.cafe/',
     linkSelector: 'a[href*="/job/"], a[href*="/viewjob/"]',
+  },
+  openingsfirst: {
+    feedUrl: 'https://openingsfirst.com/jobs',
+    linkSelector: 'a[data-apply-url], a[href*="greenhouse.io"], a[href*="lever.co"], a[href*="ashbyhq.com"], a[href*="myworkdayjobs.com"]',
   },
 };
 
@@ -88,6 +97,15 @@ export function buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger
       workplaceTypes: hcCfg.workplace_types ?? null,
       seniorityLevels: hcCfg.seniority_levels ?? null,
       excludedCompanies: ledger?.job_filters?.excluded_companies ?? null,
+    });
+  }
+
+  if (site === 'openingsfirst') {
+    const ofCfg = ledger?.discovery?.openingsfirst ?? {};
+    return buildOpeningsFirstSearchUrl({
+      query: query ?? ofCfg.query ?? ledger?.candidate_facts?.target_role ?? '',
+      location: location ?? ofCfg.location ?? ledger?.candidate_facts?.city ?? '',
+      remoteOnly: Boolean(ofCfg.remote_only),
     });
   }
 
@@ -277,6 +295,40 @@ function canonicalJobForDiscovery(site, absoluteUrl) {
   }
 }
 
+/**
+ * Fan out discovered ATS jobs (from HiringCafe, OpeningsFirst, or --targets-file)
+ * into per-site execution queues while respecting enableAts, enabledAtsSites, and maxPerSite.
+ */
+export function fanOutDiscoveredAtsJobs(
+  jobs,
+  targetsBySite,
+  { enableAts = false, enabledAtsSites = [], maxPerSite = null } = {},
+) {
+  const allowedAts = new Set(['greenhouse', 'lever', 'ashby']);
+  if (enableAts && (!Array.isArray(enabledAtsSites) || enabledAtsSites.length === 0 || enabledAtsSites.includes('workday'))) {
+    allowedAts.add('workday');
+  }
+  for (const job of jobs || []) {
+    const site = String(job?.site || job?.ats || '').toLowerCase();
+    if (!allowedAts.has(site)) continue;
+    if (Array.isArray(enabledAtsSites) && enabledAtsSites.length > 0 && !enabledAtsSites.includes(site)) {
+      continue;
+    }
+    if (!targetsBySite.has(site)) targetsBySite.set(site, []);
+    const list = targetsBySite.get(site);
+    if (Number.isInteger(maxPerSite) && maxPerSite > 0 && list.length >= maxPerSite) {
+      continue;
+    }
+    list.push({
+      site,
+      jobUrl: job.url || job.apply_url,
+      expectedTitle: job.expectedTitle || job.title,
+      source: job.source || 'discovery',
+      source_key: job.source_key ?? null,
+    });
+  }
+}
+
 export async function discoverPortalJobs({
   context,
   page: existingPage = null,
@@ -299,6 +351,12 @@ export async function discoverPortalJobs({
   persistAssistedQueue = true,
   verifyCardTitles = false,
   fastDiscovery = false,
+  maxPages = 3,
+  lowMemoryMode = false,
+  enableAts = false,
+  enabledAtsSites = [],
+  promoteWorkdayToAutomated = false,
+  allowLoopback = false,
 } = {}) {
   const config = discoveryConfigs[site];
   if (!config) throw Error(`Unsupported discovery site: ${site}`);
@@ -315,6 +373,23 @@ export async function discoverPortalJobs({
       ledgerPath,
       limit,
       tier1Only,
+      persistAssistedQueue,
+    });
+  }
+  if (site === 'openingsfirst') {
+    return discoverOpeningsFirstJobs({
+      context,
+      page: existingPage,
+      searchUrl,
+      filters: { query, location },
+      ledgerPath,
+      limit,
+      maxPages,
+      lowMemoryMode,
+      enableAts,
+      enabledAtsSites,
+      promoteWorkdayToAutomated,
+      allowLoopback,
       persistAssistedQueue,
     });
   }
@@ -957,13 +1032,28 @@ export async function runAutonomousBatch({
     rateGovernor.hydrateLearnedState(ledger.portal_rate_state);
   }
 
+  const hasTargetsFile = typeof command.targetsFile === 'string' && command.targetsFile.trim().length > 0;
   const sites = Array.isArray(command.sites) && command.sites.length
     ? command.sites
-    : ['hirist', 'cutshort', 'naukri'];
+    : (hasTargetsFile ? [] : ['hirist', 'cutshort', 'naukri']);
 
-  const rawTargets = typeof command.targetsFile === 'string' && command.targetsFile.trim()
-    ? JSON.parse(readFileSync(command.targetsFile, 'utf8'))
-    : command.targets;
+  let rawTargets = command.targets;
+  let hasExternalTargetsFile = false;
+  if (hasTargetsFile) {
+    let parsedTargets = null;
+    if (!command.targetsFile.trim().toLowerCase().endsWith('.jsonl')) {
+      try {
+        parsedTargets = JSON.parse(readFileSync(command.targetsFile, 'utf8'));
+      } catch {
+        parsedTargets = null;
+      }
+    }
+    if (Array.isArray(parsedTargets) && parsedTargets.length > 0 && parsedTargets.every(t => t && t.site && t.jobUrl)) {
+      rawTargets = parsedTargets;
+    } else {
+      hasExternalTargetsFile = true;
+    }
+  }
   const hasExplicitTargets = Array.isArray(rawTargets) && rawTargets.length > 0;
   const targetsBySite = new Map();
   const siteBudgets = new Map();
@@ -1033,6 +1123,9 @@ export async function runAutonomousBatch({
         const hcPage = await context.newPage();
         try {
           if (effectiveTrimTrackers) await attachSafeTrackerTrimming(hcPage);
+          const promoteWorkday = Boolean(
+            command.enableAts && (!Array.isArray(command.enabledAtsSites) || command.enabledAtsSites.length === 0 || command.enabledAtsSites.includes('workday')),
+          );
           const hcReport = await benchmark.measure('discover.hiringcafe', () => discoverHiringCafeJobs({
             context,
             page: hcPage,
@@ -1040,6 +1133,10 @@ export async function runAutonomousBatch({
             searchState: command.hiringCafeSearchState,
             ledgerPath,
             limit: hcBudget,
+            maxPages: command.maxPages ?? 3,
+            lowMemoryMode: lowMemoryMode.enabled,
+            promoteWorkdayToAutomated: promoteWorkday,
+            enabledAtsSites: command.enabledAtsSites ?? [],
             tier1Only: true,
             persistAssistedQueue: true,
           }), { category: 'setup' });
@@ -1048,16 +1145,11 @@ export async function runAutonomousBatch({
           if (Array.isArray(hcReport.assisted_queue)) {
             assistedAtsQueue.push(...hcReport.assisted_queue);
           }
-          for (const job of hcReport.jobs) {
-            if (!targetsBySite.has(job.site)) targetsBySite.set(job.site, []);
-            targetsBySite.get(job.site).push({
-              site: job.site,
-              jobUrl: job.url,
-              expectedTitle: job.expectedTitle,
-              source: 'hiringcafe',
-              source_key: job.source_key ?? null,
-            });
-          }
+          fanOutDiscoveredAtsJobs(hcReport.jobs, targetsBySite, {
+            enableAts: Boolean(command.enableAts),
+            enabledAtsSites: command.enabledAtsSites ?? [],
+            maxPerSite: command.maxPerAtsSite ?? null,
+          });
         } finally {
           await hcPage.close().catch(() => null);
         }
@@ -1077,6 +1169,137 @@ export async function runAutonomousBatch({
         };
       }
     }
+  }
+
+  if (!hasExplicitTargets && siteBudgets.has('openingsfirst')) {
+    const ofBudget = siteBudgets.get('openingsfirst') ?? 0;
+    siteBudgets.delete('openingsfirst');
+    if (ofBudget > 0) {
+      if (typeof rateGovernor.isPaused === 'function' && rateGovernor.isPaused('openingsfirst')) {
+        const snap = rateGovernor.snapshot?.()?.openingsfirst;
+        portalStatuses.openingsfirst = {
+          status: 'paused',
+          paused: true,
+          pause_reason: snap?.lastReason || snap?.state || 'rate_governor_paused',
+          processed: 0,
+          submitted: 0,
+          draft_aborted: 0,
+          unconfirmed: 0,
+          blocked: 0,
+        };
+      } else {
+        const promoteWorkday = Boolean(
+          command.enableAts && (!Array.isArray(command.enabledAtsSites) || command.enabledAtsSites.length === 0 || command.enabledAtsSites.includes('workday')),
+        );
+        const ofPage = await context.newPage();
+        try {
+          if (effectiveTrimTrackers) await attachSafeTrackerTrimming(ofPage);
+          let ofReport = await benchmark.measure('discover.openingsfirst', () => discoverOpeningsFirstJobs({
+            context,
+            page: ofPage,
+            searchUrl: command.searchUrls?.openingsfirst,
+            ledgerPath,
+            limit: ofBudget,
+            maxPages: command.maxPages ?? 3,
+            lowMemoryMode: lowMemoryMode.enabled,
+            enableAts: Boolean(command.enableAts),
+            enabledAtsSites: command.enabledAtsSites ?? [],
+            promoteWorkdayToAutomated: promoteWorkday,
+            allowLoopback: Boolean(command.allowLoopback),
+            persistAssistedQueue: true,
+          }), { category: 'setup' });
+
+          if (ofReport.status === 'auth_required' && typeof onAuthRequired === 'function') {
+            const resumed = await onAuthRequired({
+              site: 'openingsfirst',
+              feedUrl: ofReport.handover?.url || ofReport.feed_url,
+            });
+            if (resumed?.resume === true) {
+              ofReport = await discoverOpeningsFirstJobs({
+                context,
+                page: ofPage,
+                searchUrl: command.searchUrls?.openingsfirst,
+                ledgerPath,
+                limit: ofBudget,
+                maxPages: command.maxPages ?? 3,
+                lowMemoryMode: lowMemoryMode.enabled,
+                enableAts: Boolean(command.enableAts),
+                enabledAtsSites: command.enabledAtsSites ?? [],
+                promoteWorkdayToAutomated: promoteWorkday,
+                allowLoopback: Boolean(command.allowLoopback),
+                persistAssistedQueue: true,
+              });
+            }
+          }
+
+          discoveryReports.push(ofReport);
+          if (ofReport.status === 'auth_required' || ofReport.status === 'captcha_required') {
+            blockedCount += 1;
+            portalStatuses.openingsfirst = {
+              status: 'blocked',
+              auth_required: ofReport.status === 'auth_required',
+              paused: false,
+              pause_reason: ofReport.handover?.reason ?? ofReport.status,
+              processed: 0,
+              submitted: 0,
+              draft_aborted: 0,
+              unconfirmed: 0,
+              blocked: 1,
+            };
+          } else {
+            discoveredCount += ofReport.tier1Jobs.length;
+            if (Array.isArray(ofReport.assistedQueue)) {
+              assistedAtsQueue.push(...ofReport.assistedQueue);
+            }
+            fanOutDiscoveredAtsJobs(ofReport.tier1Jobs, targetsBySite, {
+              enableAts: Boolean(command.enableAts),
+              enabledAtsSites: command.enabledAtsSites ?? [],
+              maxPerSite: command.maxPerAtsSite ?? null,
+            });
+          }
+        } catch (error) {
+          blockedCount += 1;
+          portalStatuses.openingsfirst = {
+            status: 'blocked',
+            paused: false,
+            pause_reason: null,
+            error_type: error?.name ?? 'Error',
+            error_message: String(error?.message ?? error ?? '').slice(0, 200),
+            processed: 0,
+            submitted: 0,
+            draft_aborted: 0,
+            unconfirmed: 0,
+            blocked: 1,
+          };
+        } finally {
+          await ofPage.close().catch(() => null);
+        }
+      }
+    }
+  }
+
+  if (!hasExplicitTargets && hasExternalTargetsFile) {
+    const promoteWorkday = Boolean(
+      command.enableAts && (!Array.isArray(command.enabledAtsSites) || command.enabledAtsSites.length === 0 || command.enabledAtsSites.includes('workday')),
+    );
+    const targetsReport = loadExternalTargetsFile(command.targetsFile, {
+      ledgerPath,
+      enableAts: Boolean(command.enableAts),
+      enabledAtsSites: command.enabledAtsSites ?? [],
+      promoteWorkdayToAutomated: promoteWorkday,
+      allowLoopback: Boolean(command.allowLoopback),
+      persistAssistedQueue: true,
+    });
+    discoveryReports.push({ site: 'targets_file', ...targetsReport });
+    discoveredCount += targetsReport.tier1Jobs.length;
+    if (Array.isArray(targetsReport.assistedQueue)) {
+      assistedAtsQueue.push(...targetsReport.assistedQueue);
+    }
+    fanOutDiscoveredAtsJobs(targetsReport.tier1Jobs, targetsBySite, {
+      enableAts: Boolean(command.enableAts),
+      enabledAtsSites: command.enabledAtsSites ?? [],
+      maxPerSite: command.maxPerAtsSite ?? null,
+    });
   }
 
   const effectiveActiveSites = [...new Set([...targetsBySite.keys(), ...siteBudgets.keys()])];
@@ -1212,6 +1435,7 @@ export async function runAutonomousBatch({
           ...(command.fillPostApplyQuestionnaire !== undefined ? { fillPostApplyQuestionnaire: command.fillPostApplyQuestionnaire } : {}),
           ...(command.handoverPostApply !== undefined ? { handoverPostApply: command.handoverPostApply } : {}),
           ...(command.atsMode !== undefined ? { atsMode: command.atsMode } : {}),
+          ...(command.simplifyMode !== undefined ? { simplifyMode: command.simplifyMode } : {}),
           ...(command.openRouterKey !== undefined ? { openRouterKey: command.openRouterKey } : {}),
           ...(command.openRouterFetcher !== undefined ? { openRouterFetcher: command.openRouterFetcher } : {}),
           ...(command.openRouterModelId !== undefined ? { openRouterModelId: command.openRouterModelId } : {}),
@@ -1247,6 +1471,9 @@ export async function runAutonomousBatch({
             status: outcome.status,
             attempt_id: outcome.attemptId ?? null,
             evidence_path: outcome.evidencePath ?? null,
+            simplify_detected: Boolean(outcome.simplify_detected),
+            simplify_assisted: Boolean(outcome.simplify_assisted),
+            simplify_filled_count: Number(outcome.simplify_filled_count || 0),
             elapsed_ms,
             stage_report: jobBenchmark.report(),
           });
@@ -1408,12 +1635,17 @@ export async function runAutonomousBatch({
           ? 'batch_draft_aborted'
           : 'batch_blocked';
 
+  const simplifyDetected = results.some(r => Boolean(r?.simplify_detected));
+  const simplifyAssistedCount = results.filter(r => Boolean(r?.simplify_assisted)).length;
+
   return {
     status: batchStatus,
     execute,
     parallel_portals: effectiveParallel,
     trim_trackers: effectiveTrimTrackers,
     low_memory_mode: lowMemoryMode,
+    simplify_detected: simplifyDetected,
+    simplify_assisted_count: simplifyAssistedCount,
     jobs_discovered: hasExplicitTargets ? targetsBySite.size && [...targetsBySite.values()].reduce((s, a) => s + a.length, 0) : discoveredCount,
     jobs_processed: results.length,
     jobs_submitted: submittedCount,

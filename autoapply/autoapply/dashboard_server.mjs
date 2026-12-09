@@ -28,12 +28,15 @@ const LOOPBACK_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'DELETE']);
 const ALLOWED_QA_SITES = new Set([
   'all', 'naukri', 'hirist', 'cutshort', 'instahyre',
-  'hiringcafe', 'greenhouse', 'lever', 'ashby', 'workday',
+  'hiringcafe', 'openingsfirst', 'greenhouse', 'lever', 'ashby', 'workday',
 ]);
 const ALLOWED_QA_CONTROL_TYPES = new Set(['any', 'text', 'radio', 'checkbox', 'chip']);
 const SENSITIVE_QUESTION_RE = /\b(gender|sex|race|ethnicity|hispanic|latino|veteran|disability|disabled|handicap|lgbtq|sexual\s+orientation|marital\s+status|religion|caste|nationality|citizenship|passport|ssn|social\s+security|aadhaar|pan\s+card|tax\s+id|bank\s+account|password|otp|pin|credit\s+card|consent|agree\s+to\s+(?:the\s+)?terms|privacy\s+policy|background\s+check|drug\s+test|criminal|felony|conviction|signature|sign\s+here|date\s+of\s+birth|dob)\b/i;
 const MAX_RESOLVED_HANDOVERS = 200;
-const KNOWN_SITES = ['hirist', 'naukri', 'cutshort', 'instahyre'];
+const KNOWN_SITES = [
+  'hirist', 'naukri', 'cutshort', 'instahyre',
+  'hiringcafe', 'openingsfirst', 'greenhouse', 'lever', 'ashby', 'workday',
+];
 const ALLOWED_CONTROL_ACTIONS = new Set([
   'pause_portal',
   'resume_portal',
@@ -41,6 +44,7 @@ const ALLOWED_CONTROL_ACTIONS = new Set([
   'run_batch',
   'auto_reconcile',
   'discover_hiringcafe',
+  'discover_openingsfirst',
 ]);
 
 /**
@@ -858,7 +862,18 @@ export async function startDashboardServer({
 
       if (method === 'GET' && pathname === '/api/simplify-sync-summary') {
         const ledger = readLedgerSafe(resolvedLedgerPath);
-        sendJson(res, 200, buildSimplifySyncSummary(ledger));
+        const summary = buildSimplifySyncSummary(ledger);
+        const simplifyDetected = Boolean(
+          runStatus?.simplify_detected ?? ledger?.runtime_state?.simplify_detected ?? false,
+        );
+        const simplifyAssistedCount = Number(
+          runStatus?.simplify_assisted_count ?? ledger?.runtime_state?.simplify_assisted_count ?? 0,
+        );
+        sendJson(res, 200, {
+          ...summary,
+          simplifyDetected,
+          simplifyAssistedCount,
+        });
         return;
       }
 

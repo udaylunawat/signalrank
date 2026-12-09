@@ -31,6 +31,8 @@ export const ATS_ALLOWED_HOSTS = [
   'www.hiring.cafe',
   'hiringcafe.com',
   'www.hiringcafe.com',
+  'openingsfirst.com',
+  'www.openingsfirst.com',
   'boards.greenhouse.io',
   'job-boards.greenhouse.io',
   'jobs.lever.co',
@@ -66,7 +68,7 @@ export function validateDashboardUrl(rawUrl) {
 
 const CAPTURE_MODES = new Set(['minimal', 'balanced', 'full']);
 const PACE_PROFILES = new Set(['conservative', 'balanced', 'fast_test']);
-export const ATS_SITES = new Set(['hiringcafe', 'greenhouse', 'lever', 'ashby', 'workday']);
+export const ATS_SITES = new Set(['hiringcafe', 'openingsfirst', 'greenhouse', 'lever', 'ashby', 'workday']);
 
 export function redactErrorText(msg) {
   return String(msg ?? '')
@@ -186,6 +188,12 @@ export function validatePilotCommand(command, { enableAts = false, isAllowedPort
       checkPortal(command.jobUrl);
       checkDirectHost(command.jobUrl, command.site);
     }
+  } else if (command?.op === 'discover_openingsfirst') {
+    checkAtsSite('openingsfirst');
+    if (command.searchUrl) {
+      checkPortal(command.searchUrl);
+      checkDirectHost(command.searchUrl, 'openingsfirst');
+    }
   } else if (command?.op === 'inspect') {
     if (command.url) {
       checkPortal(command.url);
@@ -205,6 +213,9 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
   let cliPaceProfile = '';
   let cliTrimTrackers = false;
   let cliEnableAts = false;
+  let cliAtsMode = '';
+  let cliSimplifyMode = '';
+  let cliTargetsFile = '';
   let attachExisting = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -215,6 +226,18 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
       cliTrimTrackers = true;
     } else if (arg === '--enable-ats') {
       cliEnableAts = true;
+    } else if (arg === '--ats-mode' || arg.startsWith('--ats-mode=')) {
+      const { value, consumed } = readFlagValue(argv, i, '--ats-mode');
+      cliAtsMode = value;
+      i += consumed;
+    } else if (arg === '--simplify' || arg.startsWith('--simplify=')) {
+      const { value, consumed } = readFlagValue(argv, i, '--simplify');
+      cliSimplifyMode = value;
+      i += consumed;
+    } else if (arg === '--targets-file' || arg.startsWith('--targets-file=')) {
+      const { value, consumed } = readFlagValue(argv, i, '--targets-file');
+      cliTargetsFile = value;
+      i += consumed;
     } else if (arg === '--pilot-dir' || arg.startsWith('--pilot-dir=')) {
       const { value, consumed } = readFlagValue(argv, i, '--pilot-dir');
       cliPilotDir = value;
@@ -293,6 +316,15 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
   const profileDir = rawProfileDir ? resolve(rawProfileDir) : null;
 
   const enableAts = cliEnableAts || /^(?:1|true)$/i.test(String(env.AUTOAPPLY_ENABLE_ATS ?? '').trim());
+  const atsMode = (cliAtsMode || env.AUTOAPPLY_ATS_MODE || 'draft').trim().toLowerCase();
+  if (atsMode !== 'draft' && atsMode !== 'submit') {
+    throw new Error(`Invalid --ats-mode "${atsMode}". Expected draft or submit.`);
+  }
+  const simplifyMode = (cliSimplifyMode || env.AUTOAPPLY_SIMPLIFY_MODE || 'auto').trim().toLowerCase();
+  if (simplifyMode !== 'auto' && simplifyMode !== 'prefer' && simplifyMode !== 'off') {
+    throw new Error(`Invalid --simplify "${simplifyMode}". Expected auto, prefer, or off.`);
+  }
+  const targetsFile = (cliTargetsFile || env.AUTOAPPLY_TARGETS_FILE || '').trim() || null;
   const hosts = rawAllowedHosts
     .split(',')
     .map((host) => host.trim().toLowerCase())
@@ -319,6 +351,9 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
     paceProfileExplicit,
     trimTrackers,
     enableAts,
+    atsMode,
+    simplifyMode,
+    targetsFile,
     attachExisting,
     allowedHosts: new Set(hosts),
   };
@@ -526,6 +561,9 @@ export async function dispatchPilotCommand(command, runtime) {
     capture,
     portal,
     enableAts = false,
+    atsMode = 'draft',
+    simplifyMode = 'auto',
+    targetsFile = null,
     trimTrackers = false,
     effectivePaceProfile = 'balanced',
     rateGovernor = null,
@@ -678,6 +716,10 @@ export async function dispatchPilotCommand(command, runtime) {
     const effectiveCommand = {
       trimTrackers,
       paceProfile: effectivePaceProfile,
+      enableAts,
+      atsMode,
+      simplifyMode,
+      targetsFile,
       ...command,
     };
     try {
@@ -705,6 +747,29 @@ export async function dispatchPilotCommand(command, runtime) {
     }
     return { close: false };
   }
+  if (command.op === 'discover_openingsfirst') {
+    validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
+    const targetPage = command.newTab === true ? null : requireExistingPage();
+    const adapter = loadAdapterFn
+      ? await loadAdapterFn('openingsfirst')
+      : await import(`../autoapply/pilot_adapters/openingsfirst.mjs?t=${Date.now()}`);
+    const discovered = await adapter.discoverOpeningsFirstJobs({
+      context,
+      page: targetPage,
+      ledgerPath,
+      filters: command.filters ?? {},
+      limit: command.limit,
+      maxPages: command.maxPages,
+      enableAts,
+      enabledAtsSites: command.enabledAtsSites,
+      promoteWorkdayToAutomated: Boolean(enableAts),
+      lowMemoryMode: command.lowMemory,
+      searchUrl: command.searchUrl,
+      allowLoopback: command.allowLoopback,
+    });
+    announce(discovered);
+    return { close: false };
+  }
   if (command.op === 'run') {
     validatePilotCommand(command, { enableAts, isAllowedPortal: portal });
     if (!['cutshort', 'hirist', 'naukri', 'instahyre', 'greenhouse', 'lever', 'ashby', 'workday'].includes(command.site)) {
@@ -720,6 +785,10 @@ export async function dispatchPilotCommand(command, runtime) {
       : createHandoverRequester(command.handoverTimeoutMs ?? 120000, handoverDeps);
     const effectiveCommand = {
       trimTrackers,
+      enableAts,
+      atsMode,
+      simplifyMode,
+      targetsFile,
       ...command,
     };
     try {
@@ -767,6 +836,9 @@ export async function runPilot(config) {
     paceProfileExplicit = false,
     trimTrackers = false,
     enableAts = false,
+    atsMode = 'draft',
+    simplifyMode = 'auto',
+    targetsFile = null,
     attachExisting,
     allowedHosts,
   } = config;
@@ -960,6 +1032,9 @@ export async function runPilot(config) {
     capture,
     portal,
     enableAts,
+    atsMode,
+    simplifyMode,
+    targetsFile,
     trimTrackers,
     effectivePaceProfile,
     rateGovernor,

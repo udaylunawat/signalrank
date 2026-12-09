@@ -819,9 +819,11 @@
             <span class="pill pill-muted" id="pendingControlsPill">0 queued</span>
           </div>
           <div class="quick-controls-actions">
+            <span class="pill" id="simplifyStatusBadge" style="font-size:11px;">Not Detected — Attach Chrome with Simplify</span>
             <button class="btn btn-sm" id="btnDryRun" type="button">Dry-Run Preflight</button>
             <button class="btn btn-primary btn-sm" id="btnRunBatch" type="button">Run Authorized Batch</button>
             <button class="btn btn-sm" id="btnDiscoverHiringCafe" type="button">Discover HiringCafe</button>
+            <button class="btn btn-sm" id="btnDiscoverOpeningsFirst" type="button">Discover OpeningsFirst</button>
             <button class="btn btn-danger btn-sm" id="btnPauseAll" type="button">Pause All Portals</button>
           </div>
         </div>
@@ -2253,7 +2255,7 @@
               link.target = isLowMemoryUiEnabled() ? SINGLE_JOB_TAB_NAME : '_blank';
               link.rel = 'noopener noreferrer';
               link.className = 'btn btn-sm';
-              link.textContent = 'Open Link';
+              link.textContent = 'Open in Chrome (Simplify Ready)';
               link.addEventListener('click', (event) => {
                 if (isLowMemoryUiEnabled()) {
                   event.preventDefault();
@@ -2281,13 +2283,13 @@
               const disBtn = document.createElement('button');
               disBtn.type = 'button';
               disBtn.className = 'btn btn-sm';
-              disBtn.textContent = 'Dismiss';
+              disBtn.textContent = 'Skip';
               disBtn.addEventListener('click', async () => {
                 await api(`/api/assisted-ats/${encodeURIComponent(item.key)}/status`, {
                   method: 'POST',
                   body: JSON.stringify({ status: 'dismissed' }),
                 });
-                showToast('Assisted ATS item dismissed');
+                showToast('Assisted ATS item skipped');
                 await loadState();
               });
               grp.appendChild(disBtn);
@@ -2479,7 +2481,7 @@
             const approveBtn = document.createElement('button');
             approveBtn.type = 'button';
             approveBtn.className = 'btn btn-primary';
-            approveBtn.textContent = 'Approve & Submit';
+            approveBtn.textContent = 'Approve & Submit Draft';
             approveBtn.addEventListener('click', async () => {
               try {
                 await api(`/api/handover/${encodeURIComponent(h.token)}/resolve`, {
@@ -3386,6 +3388,26 @@
         }
       }
 
+      async function updateSimplifyStatusBadge() {
+        const badge = el('simplifyStatusBadge');
+        if (!badge) return;
+        try {
+          const summary = await api('/api/simplify-sync-summary');
+          if (summary?.simplifyDetected) {
+            const count = Number(summary.simplifyAssistedCount || 0);
+            badge.textContent = count > 0
+              ? `Detected in Attached Chrome (${count} assisted)`
+              : 'Detected in Attached Chrome';
+            badge.className = 'pill pill-primary';
+          } else {
+            badge.textContent = 'Not Detected — Attach Chrome with Simplify';
+            badge.className = 'pill';
+          }
+        } catch {
+          // Non-fatal: keep existing badge text
+        }
+      }
+
       async function loadState() {
         state.data = await api('/api/state');
         renderOverview();
@@ -3393,6 +3415,7 @@
         renderPreferences();
         renderQaBank();
         renderOpenRouterCache();
+        updateSimplifyStatusBadge();
         if (!state.initialOnboardingChecked) {
           state.initialOnboardingChecked = true;
           const readiness = state.data?.readiness;
@@ -3554,6 +3577,9 @@
       });
       el('btnDiscoverHiringCafe').addEventListener('click', () => {
         sendControl('discover_hiringcafe', {}, 'HiringCafe discovery queued').catch((err) => showToast(err.message));
+      });
+      el('btnDiscoverOpeningsFirst').addEventListener('click', () => {
+        sendControl('discover_openingsfirst', {}, 'OpeningsFirst discovery queued').catch((err) => showToast(err.message));
       });
       el('assistedAtsStatusFilter').addEventListener('change', () => {
         renderOverview();

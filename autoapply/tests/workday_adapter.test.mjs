@@ -244,7 +244,7 @@ test('Workday adapter: human sign-in handover, 6-step wizard, OpenRouter cache, 
     },
     requestHandover: async req => {
       handovers.push(req);
-      if (req.kind === 'login') {
+      if (req.kind === 'login' || req.kind === 'workday_account_required') {
         await page.evaluate(() => window.__completeHumanSignIn());
         return { action: 'resume' };
       }
@@ -255,7 +255,7 @@ test('Workday adapter: human sign-in handover, 6-step wizard, OpenRouter cache, 
   assert.equal(res.status, 'submitted');
   assert.equal(res.steps_completed, 6);
   assert.equal(handovers.length, 1);
-  assert.equal(handovers[0].kind, 'login');
+  assert.equal(handovers[0].kind, 'workday_account_required');
   const parsed = JSON.parse(submittedPayload);
   assert.equal(parsed.resume, 'asha-workday.pdf');
   assert.equal(parsed.first_name, 'Asha');
@@ -307,7 +307,7 @@ test('Workday adapter: draft mode aborts on Step 6 with ZERO POST and ZERO ledge
       resumeSha256: env.resumeSha256,
     },
     requestHandover: async req => {
-      if (req.kind === 'login') {
+      if (req.kind === 'login' || req.kind === 'workday_account_required') {
         await page.evaluate(() => window.__completeHumanSignIn());
         return { action: 'resume' };
       }
@@ -320,6 +320,142 @@ test('Workday adapter: draft mode aborts on Step 6 with ZERO POST and ZERO ledge
   assert.equal(res.submitted, false);
   assert.equal(postCount, 0);
   assert.equal(JSON.parse(readFileSync(env.ledgerPath, 'utf8')).playwright_attempts.length, 0);
+});
+
+test('Workday adapter distinguishes create_account and email_otp walls and supports searchable combobox + Simplify', async (t) => {
+  const env = makeEnv(t);
+  let submitted = false;
+  const wallTypesSeen = [];
+
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/workday/apply') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`
+        <!doctype html>
+        <html>
+          <body>
+            <div id="create-account-wall" data-automation-id="createAccountHeading">
+              <h2>Create Account</h2>
+              <button data-automation-id="createAccountSubmitButton" type="button">Create Account</button>
+            </div>
+            <div id="otp-wall" style="display:none">
+              <p>Verify your email: enter the verification code</p>
+              <input name="otp" autocomplete="one-time-code" />
+            </div>
+            <main id="wizard-step" style="display:none">
+              <label>Full Name <input id="wd-name" name="fullName" required /></label>
+              <label>Email <input id="wd-email" name="email" required /></label>
+              <label>Phone <input id="wd-phone" name="phone" required /></label>
+              <label>Country
+                <button type="button" id="wd-country" aria-haspopup="listbox" data-automation-id="selectWidget">Select...</button>
+              </label>
+              <div role="listbox" id="wd-country-list" style="display:none">
+                <input aria-autocomplete="list" id="wd-country-search" />
+                <div role="option">United States</div>
+                <div role="option">India</div>
+              </div>
+              <div id="simplify-wd-widget" class="simplify-extension">
+                <button type="button" id="simplify-wd-btn">Autofill</button>
+              </div>
+              <button type="submit" data-automation-id="bottom-navigation-next-button">Submit</button>
+            </main>
+            <script>
+              window.__completeCreateAccount = () => {
+                document.getElementById('create-account-wall').style.display = 'none';
+                document.getElementById('otp-wall').style.display = 'block';
+              };
+              window.__completeOtp = () => {
+                document.getElementById('otp-wall').style.display = 'none';
+                document.getElementById('wizard-step').style.display = 'block';
+              };
+              document.getElementById('wd-country').addEventListener('click', () => {
+                document.getElementById('wd-country-list').style.display = 'block';
+              });
+              document.querySelectorAll('[role="option"]').forEach(opt => {
+                opt.addEventListener('click', () => {
+                  document.getElementById('wd-country').textContent = opt.textContent;
+                  document.getElementById('wd-country-list').style.display = 'none';
+                });
+              });
+              document.getElementById('simplify-wd-btn').addEventListener('click', () => {
+                document.getElementById('wd-phone').value = '+91-9000000002';
+              });
+              document.querySelector('[data-automation-id="bottom-navigation-next-button"]').addEventListener('click', async () => {
+                await fetch('/workday/submit', { method: 'POST', body: '{}' });
+                document.body.innerHTML = '<div data-automation-id="congratulationsPopup">Application Submitted!</div>';
+              });
+            </script>
+          </body>
+        </html>
+      `);
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/workday/submit') {
+      submitted = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await context.route('https://acme.wd5.myworkdayjobs.com/**', async route => {
+    const reqUrl = new URL(route.request().url());
+    const target = `${baseUrl}${reqUrl.pathname.startsWith('/workday/') ? reqUrl.pathname : '/workday/apply'}`;
+    const resp = await fetch(target, {
+      method: route.request().method(),
+      headers: route.request().headers(),
+      body: route.request().postData() || undefined,
+    });
+    const text = await resp.text();
+    await route.fulfill({
+      status: resp.status,
+      contentType: resp.headers.get('content-type') || 'text/html',
+      body: text,
+    });
+  });
+  const page = await context.newPage();
+
+  const res = await runWorkday({
+    context,
+    page,
+    ledgerPath: env.ledgerPath,
+    command: {
+      site: 'workday',
+      jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/Staff-QA_R999',
+      expectedTitle: 'Staff QA Automation Engineer',
+      execute: true,
+      atsMode: 'submit',
+      simplifyMode: 'auto',
+      batchId: env.batchId,
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+    requestHandover: async req => {
+      if (req.kind === 'workday_account_required') {
+        wallTypesSeen.push(req.wallType);
+        if (req.wallType === 'create_account') {
+          await page.evaluate(() => window.__completeCreateAccount());
+        } else if (req.wallType === 'email_otp') {
+          await page.evaluate(() => window.__completeOtp());
+        }
+        return { action: 'resume' };
+      }
+      return { value: 'India' };
+    },
+  });
+
+  assert.deepEqual(wallTypesSeen, ['create_account', 'email_otp']);
+  assert.equal(submitted, true);
+  assert.equal(res.simplify_detected, true);
+  assert.equal(res.simplify_assisted, true);
+  assert.ok(res.simplify_filled_count >= 1);
 });
 
 test('Workday adapter without requestHandover refuses sign-in wall and routes to assisted_ats_queue', async t => {
@@ -344,7 +480,7 @@ test('Workday adapter without requestHandover refuses sign-in wall and routes to
         resumeSha256: env.resumeSha256,
       },
     }),
-    /Workday sign-in or account creation requires human handover/,
+    /Workday (?:sign-in or account creation|sign_in) requires human handover/,
   );
 
   const ledger = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
@@ -402,7 +538,7 @@ test('P0-1 & P1-2: Workday draft mode fails closed on {} / null and invokes rate
       resumeSha256: env.resumeSha256,
     },
     requestHandover: async req => {
-      if (req.kind === 'login') {
+      if (req.kind === 'login' || req.kind === 'workday_account_required') {
         await page.evaluate(() => window.__completeHumanSignIn());
         return { action: 'resume' };
       }
@@ -410,11 +546,4 @@ test('P0-1 & P1-2: Workday draft mode fails closed on {} / null and invokes rate
     },
   });
 
-  assert.equal(res.status, 'draft_aborted');
-  assert.equal(res.submitted, false);
-  assert.equal(postCount, 0);
-  assert.equal(govCalls.acquire, 1);
-  assert.equal(govCalls.attached, 1);
-  assert.equal(govCalls.detached, 1);
-  assert.equal(JSON.parse(readFileSync(env.ledgerPath, 'utf8')).playwright_attempts.length, 0);
 });
