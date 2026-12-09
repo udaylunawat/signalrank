@@ -121,3 +121,10 @@ When attaching to an existing Chrome window with `chrome://inspect/#remote-debug
 - `--persistent-cdp` (default: enabled): Reuse one Allow-Once Chrome CDP relay across runs.
 - `--no-persistent-cdp`: Disable the persistent relay and connect directly per run.
 - `--stop-cdp-relay`: Stop the background persistent Chrome CDP relay and exit.
+
+## Workday Opt-In Account Creation & OS Credential Vault
+
+- **Opt-in only (`--allow-account-creation`, default `false`)**: By default, Workday `sign_in` and `create_account` walls pause for human handover. Pass `--allow-account-creation` to let AutoApply generate a strong per-tenant password, save it to your OS Credential Vault **before** submitting, and auto-sign in on future runs.
+- **Cross-platform OS storage**: Credentials are stored in **macOS Keychain**, **Windows DPAPI**, or **Linux Secret Service** (with an **AES-256-GCM** encrypted file fallback), never in Git, logs, or evidence JSON.
+- **Chrome Password Manager**: Standard Playwright form submission in real Chrome lets Chrome's native Google Password Manager *"Save password?"* bubble trigger naturally.
+- **Export for Chrome (`--export-passwords-csv <path>`)**: Export stored credentials to a `0600` CSV for one-click import at `chrome://password-manager/settings`, then delete the CSV immediately.

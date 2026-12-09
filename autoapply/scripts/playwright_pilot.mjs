@@ -213,6 +213,7 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
   let cliPaceProfile = '';
   let cliTrimTrackers = false;
   let cliEnableAts = false;
+  let cliAllowAccountCreation = false;
   let cliAtsMode = '';
   let cliSimplifyMode = '';
   let cliTargetsFile = '';
@@ -226,6 +227,8 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
       cliTrimTrackers = true;
     } else if (arg === '--enable-ats') {
       cliEnableAts = true;
+    } else if (arg === '--allow-account-creation') {
+      cliAllowAccountCreation = true;
     } else if (arg === '--ats-mode' || arg.startsWith('--ats-mode=')) {
       const { value, consumed } = readFlagValue(argv, i, '--ats-mode');
       cliAtsMode = value;
@@ -316,6 +319,7 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
   const profileDir = rawProfileDir ? resolve(rawProfileDir) : null;
 
   const enableAts = cliEnableAts || /^(?:1|true)$/i.test(String(env.AUTOAPPLY_ENABLE_ATS ?? '').trim());
+  const allowAccountCreation = cliAllowAccountCreation;
   const atsMode = (cliAtsMode || env.AUTOAPPLY_ATS_MODE || 'draft').trim().toLowerCase();
   if (atsMode !== 'draft' && atsMode !== 'submit') {
     throw new Error(`Invalid --ats-mode "${atsMode}". Expected draft or submit.`);
@@ -351,6 +355,7 @@ export function parsePilotArgs(argv = process.argv.slice(2), env = process.env) 
     paceProfileExplicit,
     trimTrackers,
     enableAts,
+    allowAccountCreation,
     atsMode,
     simplifyMode,
     targetsFile,
@@ -561,6 +566,7 @@ export async function dispatchPilotCommand(command, runtime) {
     capture,
     portal,
     enableAts = false,
+    allowAccountCreation = false,
     atsMode = 'draft',
     simplifyMode = 'auto',
     targetsFile = null,
@@ -717,6 +723,7 @@ export async function dispatchPilotCommand(command, runtime) {
       trimTrackers,
       paceProfile: effectivePaceProfile,
       enableAts,
+      allowAccountCreation,
       atsMode,
       simplifyMode,
       targetsFile,
@@ -786,6 +793,7 @@ export async function dispatchPilotCommand(command, runtime) {
     const effectiveCommand = {
       trimTrackers,
       enableAts,
+      allowAccountCreation,
       atsMode,
       simplifyMode,
       targetsFile,
@@ -836,6 +844,7 @@ export async function runPilot(config) {
     paceProfileExplicit = false,
     trimTrackers = false,
     enableAts = false,
+    allowAccountCreation = false,
     atsMode = 'draft',
     simplifyMode = 'auto',
     targetsFile = null,
@@ -1032,6 +1041,7 @@ export async function runPilot(config) {
     capture,
     portal,
     enableAts,
+    allowAccountCreation,
     atsMode,
     simplifyMode,
     targetsFile,

@@ -1,4 +1,5 @@
-import { basename } from 'node:path';
+import { basename, dirname } from 'node:path';
+import { createCredentialVault, generateStrongAtsPassword } from '../credential_vault.mjs';
 import { findSavedFormAnswer } from '../form_answers.mjs';
 import { mapUnfamiliar } from '../generic_autofill.mjs';
 import { computeFactKeysHash } from '../openrouter_cache.mjs';
@@ -27,6 +28,7 @@ import { runCooperativeSimplifyAutofill, shouldPreserveSimplifyValue } from './_
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
+  detectHumanGate,
   normalize,
   pauseForHumanGate,
   reviewedResume,
@@ -209,12 +211,28 @@ export async function run({
   command = {},
   requestHandover = null,
   rateGovernor = null,
+  credentialVault = null,
 }) {
   const site = 'workday';
   const atsMode = command.atsMode ?? 'draft';
   if (!['draft', 'submit'].includes(atsMode)) {
     throw Error(`Unsupported atsMode "${atsMode}"; expected "draft" or "submit"`);
   }
+
+  const allowAccountCreation = command.execute === true && command.allowAccountCreation === true;
+  const allowVaultSignIn = command.execute === true && command.allowVaultSignIn === true;
+  let accountCreated = false;
+  let autoSignedIn = false;
+  let credentialStored = false;
+  let vaultInstance = credentialVault;
+  let credentialVaultBackend = vaultInstance?.backend ?? null;
+  const getVault = () => {
+    if (!vaultInstance) {
+      vaultInstance = createCredentialVault({ pilotDir: dirname(ledgerPath) });
+    }
+    credentialVaultBackend = vaultInstance?.backend ?? null;
+    return vaultInstance;
+  };
 
   const { ledger, job } = validatePilotRun(ledgerPath, site, command);
   const resume = reviewedResume(command);
@@ -268,10 +286,143 @@ export async function run({
       ).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
     }
 
-    // Mandatory human-in-the-loop Sign-In / Account-Creation / Email-OTP gate (NEVER auto-register or fill passwords!)
-    for (let wallAttempt = 0; wallAttempt < 3; wallAttempt += 1) {
+    // Sign-In / Account-Creation / Email-OTP gate (opt-in --allow-account-creation; otherwise human handover)
+    for (let wallAttempt = 0; wallAttempt < 4; wallAttempt += 1) {
       const accountWall = await detectWorkdayAccountWall(page);
       if (!accountWall.detected) break;
+
+      if (accountWall.wallType === 'sign_in' && (allowAccountCreation || allowVaultSignIn)) {
+        const nonLoginGate = await detectHumanGate(page, { site });
+        if (nonLoginGate && nonLoginGate.kind !== 'login') {
+          await pauseForHumanGate(page, {
+            site,
+            stage: 'workday_signin',
+            jobUrl: command.jobUrl,
+            requestHandover,
+            rateGovernor,
+          });
+        }
+        const candidateEmail = normalize(atsFacts.email || '');
+        if (candidateEmail) {
+          const vault = getVault();
+          const existingCred = await vault.get(page.url(), candidateEmail);
+          if (existingCred?.password) {
+            const emailInput = page.locator('input[data-automation-id="email"]:visible, input[type="email"]:visible').first();
+            const pwInput = page.locator('input[data-automation-id="password"]:visible, input[type="password"]:visible').first();
+            if (await emailInput.isVisible().catch(() => false)) {
+              await emailInput.fill(candidateEmail);
+            }
+            if (await pwInput.isVisible().catch(() => false)) {
+              try {
+                await pwInput.fill(existingCred.password);
+              } catch {
+                throw Error('Workday sign-in password fill failed');
+              }
+            }
+            const signInBtn = page.locator('[data-automation-id="signInSubmitButton"]:visible, button[type="submit"]:visible, button:has-text("Sign In"):visible').first();
+            if (await signInBtn.isVisible().catch(() => false)) {
+              await signInBtn.click();
+              await page.waitForTimeout(400);
+            }
+            const afterSignIn = await detectWorkdayAccountWall(page);
+            if (!afterSignIn.detected) {
+              autoSignedIn = true;
+              break;
+            }
+            if (afterSignIn.wallType === 'email_otp') {
+              autoSignedIn = true;
+              continue;
+            }
+          } else if (allowAccountCreation) {
+            const createLink = page.locator('[data-automation-id="createAccountLink"], button:has-text("Create Account"), a:has-text("Create Account")').first();
+            if (await createLink.isVisible().catch(() => false)) {
+              await createLink.click();
+              await page.locator(
+                '[data-automation-id="createAccountSubmitButton"], [data-automation-id="createAccountHeading"], [data-automation-id="verifyPassword"]',
+              ).first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
+              continue;
+            }
+          }
+        }
+      } else if (accountWall.wallType === 'create_account' && allowAccountCreation) {
+        const nonLoginGate = await detectHumanGate(page, { site });
+        if (nonLoginGate && nonLoginGate.kind !== 'login') {
+          await pauseForHumanGate(page, {
+            site,
+            stage: 'workday_create_account',
+            jobUrl: command.jobUrl,
+            requestHandover,
+            rateGovernor,
+          });
+        }
+        const candidateEmail = normalize(atsFacts.email || '');
+        if (candidateEmail) {
+          const vault = getVault();
+          const existingCred = await vault.get(page.url(), candidateEmail);
+          const password = existingCred?.password || generateStrongAtsPassword();
+          if (!existingCred?.password) {
+            await vault.set(page.url(), candidateEmail, password, { loginUrl: page.url() });
+          }
+          credentialStored = true;
+
+          const emailInput = page.locator('[data-automation-id="email"]:visible, input[type="email"]:visible').first();
+          if (await emailInput.isVisible().catch(() => false)) {
+            await emailInput.fill(candidateEmail);
+          }
+          const pwInputs = page.locator('[data-automation-id="password"]:visible, input[name="password"]:visible, input[type="password"]:visible');
+          if (await pwInputs.first().isVisible().catch(() => false)) {
+            try {
+              await pwInputs.first().fill(password);
+            } catch {
+              throw Error('Workday create-account password fill failed');
+            }
+          }
+          const verifyInput = page.locator('[data-automation-id="verifyPassword"]:visible, input[name*="verify" i]:visible, input[name*="confirm" i]:visible').first();
+          if (await verifyInput.isVisible().catch(() => false)) {
+            try {
+              await verifyInput.fill(password);
+            } catch {
+              throw Error('Workday verify-password fill failed');
+            }
+          } else if ((await pwInputs.count()) > 1) {
+            try {
+              await pwInputs.nth(1).fill(password);
+            } catch {
+              throw Error('Workday verify-password fill failed');
+            }
+          }
+          const termsCheckbox = page.locator('[data-automation-id="createAccountCheckbox"]:visible, input[type="checkbox"]:visible').first();
+          if (await termsCheckbox.isVisible().catch(() => false)) {
+            if (!(await termsCheckbox.isChecked().catch(() => false))) {
+              await termsCheckbox.check({ force: true });
+            }
+          }
+
+          const createBtn = page.locator('[data-automation-id="createAccountSubmitButton"]:visible, button[type="submit"]:visible, button:has-text("Create Account"):visible').first();
+          if (await createBtn.isVisible().catch(() => false)) {
+            await createBtn.click();
+            await page.waitForTimeout(400);
+          }
+
+          const bodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
+          if (/already\s+(?:exists|registered)/i.test(bodyText)) {
+            if (!existingCred?.password) {
+              await Promise.resolve(vault.remove(page.url(), candidateEmail)).catch(() => null);
+              credentialStored = false;
+            }
+          } else {
+            const afterCreate = await detectWorkdayAccountWall(page);
+            if (!afterCreate.detected) {
+              accountCreated = true;
+              break;
+            }
+            if (afterCreate.wallType === 'email_otp') {
+              accountCreated = true;
+              continue;
+            }
+          }
+        }
+      }
 
       if (typeof requestHandover !== 'function') {
         upsertAssistedAtsQueueItems(ledgerPath, [{
@@ -304,9 +455,14 @@ export async function run({
       if (nextWall.detected && nextWall.wallType === accountWall.wallType) {
         throw Error(`Workday ${nextWall.wallType} remained active after resume`);
       }
-      if (nextWall.detected && wallAttempt === 2) {
+      if (nextWall.detected && wallAttempt === 3) {
         throw Error(`Workday ${nextWall.wallType} remained active after resume`);
       }
+    }
+
+    const residualWall = await detectWorkdayAccountWall(page);
+    if (residualWall.detected) {
+      throw Error(`Workday ${residualWall.wallType} remained active after account gate`);
     }
 
     if (command.execute !== true) {
@@ -317,6 +473,10 @@ export async function run({
         url: page.url(),
         ats_mode: atsMode,
         shared_profile_asset: false,
+        account_created: accountCreated,
+        auto_signed_in: autoSignedIn,
+        credential_vault_backend: credentialVaultBackend,
+        credential_stored: credentialStored,
       };
     }
 
@@ -606,6 +766,10 @@ export async function run({
               filled_fields: filledSummary,
               skipped_optional: skippedOptional,
               resume_upload: resumeUpload,
+              account_created: accountCreated,
+              auto_signed_in: autoSignedIn,
+              credential_vault_backend: credentialVaultBackend,
+              credential_stored: credentialStored,
             };
           }
         }
@@ -670,6 +834,10 @@ export async function run({
             filled_fields: filledSummary,
             skipped_optional: skippedOptional,
             confirmation,
+            account_created: accountCreated,
+            auto_signed_in: autoSignedIn,
+            credential_vault_backend: credentialVaultBackend,
+            credential_stored: credentialStored,
             recorded_at: new Date().toISOString(),
           });
           updatePilotAttempt(ledgerPath, attempt.id, { status: finalStatus, evidencePath });
@@ -695,6 +863,10 @@ export async function run({
             filled_fields: filledSummary,
             skipped_optional: skippedOptional,
             confirmation,
+            account_created: accountCreated,
+            auto_signed_in: autoSignedIn,
+            credential_vault_backend: credentialVaultBackend,
+            credential_stored: credentialStored,
           };
         } catch (postClaimErr) {
           const evidencePath = writeAdapterEvidence(ledgerPath, site, attempt, {
@@ -713,6 +885,10 @@ export async function run({
             shared_profile_asset: false,
             filled_fields: filledSummary,
             skipped_optional: skippedOptional,
+            account_created: accountCreated,
+            auto_signed_in: autoSignedIn,
+            credential_vault_backend: credentialVaultBackend,
+            credential_stored: credentialStored,
             recorded_at: new Date().toISOString(),
           });
           updatePilotAttempt(ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath });

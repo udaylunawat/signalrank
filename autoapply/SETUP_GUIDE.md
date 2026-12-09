@@ -514,3 +514,18 @@ AutoApply's `--persistent-cdp` mode (enabled by default) keeps a single loopback
 
 - Disable per run: `--no-persistent-cdp`
 - Stop the background relay: `node apply.mjs --stop-cdp-relay`
+
+## Workday Account Creation & Credential Vault
+
+1. **Enable opt-in account creation** (off by default; requires `--execute` for live submission):
+   ```bash
+   node apply.mjs --resume ~/Documents/resume.pdf --execute --enable-ats --allow-account-creation
+   ```
+   - Generates a strong password per Workday tenant and saves it to your OS Credential Vault (**macOS Keychain**, **Windows DPAPI**, **Linux Secret Service**, or **AES-256-GCM** encrypted file fallback) **before** clicking Create Account.
+   - Email OTP / CAPTCHA walls still pause for human handover.
+   - Standard Chrome form submission triggers Chrome's native Google Password Manager *"Save password?"* bubble.
+2. **Export credentials to Chrome Password Manager**:
+   ```bash
+   node apply.mjs --export-passwords-csv ~/Downloads/workday-passwords.csv
+   ```
+   Import at `chrome://password-manager/settings` and delete the CSV immediately after importing.

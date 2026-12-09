@@ -11,6 +11,7 @@ import { canonicalJob, upsertOpenRouterMapping } from '../autoapply/pilot_guard.
 import { computeFactKeysHash } from '../autoapply/openrouter_cache.mjs';
 import { buildAtsFacts } from '../autoapply/pilot_adapters/_ats_engine.mjs';
 import { run as runWorkday } from '../autoapply/pilot_adapters/workday.mjs';
+import { createMemoryCredentialVault } from '../autoapply/credential_vault.mjs';
 
 let sharedBrowser;
 before(async () => {
@@ -739,4 +740,312 @@ test('Non-Simplify Workday "Autofill with Resume" button is not confused with Si
   assert.equal(res.status, 'submitted');
   assert.equal(res.simplify_detected, false);
   assert.equal(res.simplify_assisted, false);
+});
+
+test('Workday adapter blocks on create_account when allowAccountCreation is false (default)', async (t) => {
+  const env = makeEnv(t);
+  const vault = createMemoryCredentialVault();
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<html><body>
+      <h1 data-automation-id="createAccountHeading">Create Account</h1>
+      <input data-automation-id="email" type="email" />
+      <input data-automation-id="password" type="password" />
+      <input data-automation-id="verifyPassword" type="password" />
+      <button data-automation-id="createAccountSubmitButton" type="submit">Create Account</button>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  const page = await context.newPage();
+
+  const handovers = [];
+  await assert.rejects(
+    () => runWorkday({
+      page,
+      ledgerPath: env.ledgerPath,
+      credentialVault: vault,
+      requestHandover: async (payload) => {
+        handovers.push(payload);
+        return { abort: true };
+      },
+      command: {
+        jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/ML-Engineer_103',
+        expectedTitle: 'ML Engineer',
+        atsMode: 'submit',
+        execute: true,
+        batchId: env.batchId,
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+      },
+    }),
+    /handover aborted/i,
+  );
+  assert.equal(handovers.length, 1);
+  assert.equal(handovers[0].kind, 'workday_account_required');
+  assert.equal(handovers[0].wallType, 'create_account');
+  assert.equal((await vault.listMetadata()).length, 0);
+});
+
+test('Workday adapter creates account, stores in vault first, handles email_otp handover, and redacts password from result/evidence', async (t) => {
+  const env = makeEnv(t);
+  const vault = createMemoryCredentialVault();
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<html><body>
+      <div id="signInView">
+        <div data-automation-id="signInContent">Sign In</div>
+        <input data-automation-id="email" type="email" />
+        <input data-automation-id="password" type="password" />
+        <button data-automation-id="signInSubmitButton" type="button">Sign In</button>
+        <a data-automation-id="createAccountLink" href="#create">Create Account</a>
+      </div>
+      <div id="createView" style="display:none">
+        <h1 data-automation-id="createAccountHeading">Create Account</h1>
+        <input id="caEmail" data-automation-id="email" type="email" />
+        <input id="caPw" data-automation-id="password" type="password" />
+        <input id="caVerify" data-automation-id="verifyPassword" type="password" />
+        <input id="caTerms" data-automation-id="createAccountCheckbox" type="checkbox" />
+        <button data-automation-id="createAccountSubmitButton" type="button">Create Account</button>
+      </div>
+      <div id="otpView" style="display:none">
+        <p>Enter the verification code sent to your email</p>
+        <input autocomplete="one-time-code" type="text" />
+        <button id="otpDone" type="button">Verify</button>
+      </div>
+      <div id="wizardView" style="display:none">
+        <h1>ML Engineer</h1>
+        <div data-automation-id="congratulationsPopup" style="display:none">Application Submitted</div>
+        <button data-automation-id="bottom-navigation-next-button" type="button">Submit</button>
+      </div>
+      <script>
+        document.querySelector('[data-automation-id="createAccountLink"]').addEventListener('click', (e) => {
+          e.preventDefault();
+          document.getElementById('signInView').style.display = 'none';
+          document.getElementById('createView').style.display = 'block';
+        });
+        document.querySelector('[data-automation-id="createAccountSubmitButton"]').addEventListener('click', () => {
+          window.__capturedCreate = {
+            email: document.getElementById('caEmail').value,
+            pw: document.getElementById('caPw').value,
+            verify: document.getElementById('caVerify').value,
+            terms: document.getElementById('caTerms').checked,
+          };
+          document.getElementById('createView').style.display = 'none';
+          document.getElementById('otpView').style.display = 'block';
+        });
+        document.getElementById('otpDone').addEventListener('click', () => {
+          document.getElementById('otpView').style.display = 'none';
+          document.getElementById('wizardView').style.display = 'block';
+        });
+        document.querySelector('[data-automation-id="bottom-navigation-next-button"]').addEventListener('click', () => {
+          document.querySelector('[data-automation-id="congratulationsPopup"]').style.display = 'block';
+        });
+      </script>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  const page = await context.newPage();
+
+  const handovers = [];
+  const res = await runWorkday({
+    page,
+    ledgerPath: env.ledgerPath,
+    credentialVault: vault,
+    requestHandover: async (payload) => {
+      handovers.push(payload);
+      if (payload.wallType === 'email_otp') {
+        await page.click('#otpDone');
+        return { resumed: true };
+      }
+      return { abort: true };
+    },
+    command: {
+      jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/ML-Engineer_104',
+      expectedTitle: 'ML Engineer',
+      atsMode: 'submit',
+      execute: true,
+      allowAccountCreation: true,
+      batchId: env.batchId,
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+  });
+
+  assert.equal(res.status, 'submitted');
+  assert.equal(res.account_created, true);
+  assert.equal(res.credential_stored, true);
+  assert.equal(res.credential_vault_backend, 'memory');
+  assert.equal(handovers.length, 1);
+  assert.equal(handovers[0].wallType, 'email_otp');
+
+  const stored = await vault.get('https://acme.wd5.myworkdayjobs.com', 'asha.test@example.invalid');
+  assert.ok(stored?.password && stored.password.length >= 16);
+  const capturedCreate = await page.evaluate(() => window.__capturedCreate);
+  assert.equal(capturedCreate.email, 'asha.test@example.invalid');
+  assert.equal(capturedCreate.pw, stored.password);
+  assert.equal(capturedCreate.verify, stored.password);
+  assert.equal(capturedCreate.terms, true);
+  assert.ok(!JSON.stringify(res).includes(stored.password));
+  const evidenceText = readFileSync(res.evidencePath, 'utf8');
+  assert.ok(!evidenceText.includes(stored.password));
+});
+
+test('Workday adapter auto-signs in on second run using stored vault credential', async (t) => {
+  const env = makeEnv(t);
+  const vault = createMemoryCredentialVault();
+  await vault.set('https://acme.wd5.myworkdayjobs.com', 'asha.test@example.invalid', 'VaultPass!2027#Xy');
+
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<html><body>
+      <div id="signInView">
+        <div data-automation-id="signInContent">Sign In</div>
+        <input data-automation-id="email" type="email" />
+        <input data-automation-id="password" type="password" />
+        <button data-automation-id="signInSubmitButton" type="button">Sign In</button>
+      </div>
+      <div id="wizardView" style="display:none">
+        <h1>ML Engineer</h1>
+        <div data-automation-id="congratulationsPopup" style="display:none">Application Submitted</div>
+        <button data-automation-id="bottom-navigation-next-button" type="button">Submit</button>
+      </div>
+      <script>
+        document.querySelector('[data-automation-id="signInSubmitButton"]').addEventListener('click', () => {
+          const pw = document.querySelector('input[type="password"]').value;
+          if (pw === 'VaultPass!2027#Xy') {
+            document.getElementById('signInView').style.display = 'none';
+            document.getElementById('wizardView').style.display = 'block';
+          }
+        });
+        document.querySelector('[data-automation-id="bottom-navigation-next-button"]').addEventListener('click', () => {
+          document.querySelector('[data-automation-id="congratulationsPopup"]').style.display = 'block';
+        });
+      </script>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  const page = await context.newPage();
+
+  const res = await runWorkday({
+    page,
+    ledgerPath: env.ledgerPath,
+    credentialVault: vault,
+    command: {
+      jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/ML-Engineer_105',
+      expectedTitle: 'ML Engineer',
+      atsMode: 'submit',
+      execute: true,
+      allowAccountCreation: true,
+      batchId: env.batchId,
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+  });
+
+  assert.equal(res.status, 'submitted');
+  assert.equal(res.auto_signed_in, true);
+  assert.equal(res.account_created, false);
+});
+
+test('Workday adapter blocks on create_account in dry-run (execute: false) even when allowAccountCreation is true', async (t) => {
+  const env = makeEnv(t);
+  const vault = createMemoryCredentialVault();
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<html><body>
+      <h1 data-automation-id="createAccountHeading">Create Account</h1>
+      <input data-automation-id="email" type="email" />
+      <input data-automation-id="password" type="password" />
+      <button data-automation-id="createAccountSubmitButton" type="submit">Create Account</button>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  const page = await context.newPage();
+
+  const handovers = [];
+  await assert.rejects(
+    () => runWorkday({
+      page,
+      ledgerPath: env.ledgerPath,
+      credentialVault: vault,
+      requestHandover: async (payload) => {
+        handovers.push(payload);
+        return { abort: true };
+      },
+      command: {
+        jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/ML-Engineer_106',
+        expectedTitle: 'ML Engineer',
+        atsMode: 'draft',
+        execute: false,
+        allowAccountCreation: true,
+        batchId: env.batchId,
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+      },
+    }),
+    /handover aborted/i,
+  );
+  assert.equal(handovers.length, 1);
+  assert.equal(handovers[0].kind, 'workday_account_required');
+  assert.equal((await vault.listMetadata()).length, 0);
+});
+
+test('Workday adapter rolls back newly generated vault entry on "already exists" error and falls back to handover', async (t) => {
+  const env = makeEnv(t);
+  const vault = createMemoryCredentialVault();
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<html><body>
+      <h1 data-automation-id="createAccountHeading">Create Account</h1>
+      <input data-automation-id="email" type="email" />
+      <input data-automation-id="password" type="password" />
+      <input data-automation-id="verifyPassword" type="password" />
+      <button data-automation-id="createAccountSubmitButton" type="button">Create Account</button>
+      <div id="err" style="display:none">An account with this email already exists.</div>
+      <script>
+        document.querySelector('[data-automation-id="createAccountSubmitButton"]').addEventListener('click', () => {
+          document.getElementById('err').style.display = 'block';
+        });
+      </script>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  const page = await context.newPage();
+
+  const handovers = [];
+  await assert.rejects(
+    () => runWorkday({
+      page,
+      ledgerPath: env.ledgerPath,
+      credentialVault: vault,
+      requestHandover: async (payload) => {
+        handovers.push(payload);
+        return { abort: true };
+      },
+      command: {
+        jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/ML-Engineer_107',
+        expectedTitle: 'ML Engineer',
+        atsMode: 'submit',
+        execute: true,
+        allowAccountCreation: true,
+        batchId: env.batchId,
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+      },
+    }),
+    /handover aborted/i,
+  );
+  assert.equal(handovers.length, 1);
+  assert.equal(handovers[0].kind, 'workday_account_required');
+  assert.equal((await vault.listMetadata()).length, 0);
 });

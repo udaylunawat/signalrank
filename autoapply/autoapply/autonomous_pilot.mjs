@@ -1436,6 +1436,7 @@ export async function runAutonomousBatch({
           ...(command.fillPostApplyQuestionnaire !== undefined ? { fillPostApplyQuestionnaire: command.fillPostApplyQuestionnaire } : {}),
           ...(command.handoverPostApply !== undefined ? { handoverPostApply: command.handoverPostApply } : {}),
           ...(command.atsMode !== undefined ? { atsMode: command.atsMode } : {}),
+          ...(command.allowAccountCreation === true ? { allowAccountCreation: true } : {}),
           ...(command.simplifyMode !== undefined ? { simplifyMode: command.simplifyMode } : {}),
           ...(command.simplifyQuietWindowMs !== undefined ? { simplifyQuietWindowMs: command.simplifyQuietWindowMs } : {}),
           ...(command.simplifySettleTimeoutMs !== undefined ? { simplifySettleTimeoutMs: command.simplifySettleTimeoutMs } : {}),

@@ -1148,3 +1148,34 @@ test('runOneCommandApply handles --stop-cdp-relay and reuses ensurePersistentCdp
   assert.equal(bridgeTarget, 'ws://127.0.0.1:9228/devtools/browser');
   assert.ok(attachLogs.some((l) => l.includes('Started persistent Chrome CDP relay')));
 });
+
+test('parseApplyArgs defaults allowAccountCreation to false and parses --allow-account-creation', () => {
+  const def = parseApplyArgs(['--resume', '/tmp/resume.pdf']);
+  assert.equal(def.allowAccountCreation, false);
+
+  const enabled = parseApplyArgs(['--resume', '/tmp/resume.pdf', '--allow-account-creation']);
+  assert.equal(enabled.allowAccountCreation, true);
+});
+
+test('parseApplyArgs & runOneCommandApply support --export-passwords-csv without --resume', async () => {
+  const parsed = parseApplyArgs(['--export-passwords-csv', '/tmp/exported-creds.csv']);
+  assert.equal(parsed.exportPasswordsCsv, resolve('/tmp/exported-creds.csv'));
+
+  const logs = [];
+  let exportedPath = null;
+  const res = await runOneCommandApply(parsed, {
+    log: (line) => logs.push(line),
+    createCredentialVaultFn: () => ({
+      backend: 'memory',
+      exportChromeCsv: async (outPath) => {
+        exportedPath = outPath;
+        return { count: 2, path: outPath };
+      },
+    }),
+  });
+  assert.equal(res.exitCode, 0);
+  assert.equal(res.exported, true);
+  assert.equal(res.count, 2);
+  assert.equal(exportedPath, resolve('/tmp/exported-creds.csv'));
+  assert.ok(logs.some((l) => l.includes('chrome://password-manager/settings')));
+});

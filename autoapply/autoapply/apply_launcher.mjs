@@ -107,6 +107,8 @@ export function formatApplyHelp() {
     '  --sites <csv>                  Portals to run (default: naukri,hirist,cutshort; allowed: naukri,hirist,cutshort,instahyre,hiringcafe,greenhouse,lever,ashby,workday,openingsfirst)',
     '  --enable-ats                   Enable automated ATS lanes (Greenhouse, Lever, Ashby, Workday) from discovery/fan-out',
     '  --ats-mode <draft|submit>      ATS submission mode: draft (default, pauses before final Submit) or submit',
+    '  --allow-account-creation       Opt-in: allow Workday automated account creation & OS vault sign-in (default: false)',
+    '  --export-passwords-csv <path>  Export stored OS vault credentials to a Chrome Password Manager CSV (0600) and exit',
     '  --simplify <auto|prefer|off>   Simplify Copilot cooperation mode (default: auto)',
     '  --targets-file <path>          Local JSON/JSONL file of direct ATS job targets (e.g., OpeningsFirst MCP export)',
     '  --per-site-limit <1..25>       Max jobs per portal (default: 5)',
@@ -172,6 +174,8 @@ export function parseApplyArgs(
   let persistentCdp = true;
   let stopCdpRelay = false;
   let enableAts = false;
+  let allowAccountCreation = false;
+  let exportPasswordsCsv = '';
   let atsMode = 'draft';
   let simplifyMode = 'auto';
   let targetsFileRaw = '';
@@ -216,6 +220,12 @@ export function parseApplyArgs(
       fastReconcile = false;
     } else if (arg === '--enable-ats') {
       enableAts = true;
+    } else if (arg === '--allow-account-creation') {
+      allowAccountCreation = true;
+    } else if (arg === '--export-passwords-csv' || arg.startsWith('--export-passwords-csv=')) {
+      const { value, consumed } = readFlagValue(argv, i, '--export-passwords-csv');
+      exportPasswordsCsv = resolve(value);
+      i += consumed;
     } else if (arg === '--ats-mode' || arg.startsWith('--ats-mode=')) {
       const { value, consumed } = readFlagValue(argv, i, '--ats-mode');
       const normalized = value.trim().toLowerCase();
@@ -317,7 +327,7 @@ export function parseApplyArgs(
   const attach = attachMode === 'strict' ? true : attachMode === 'auto' ? 'auto' : false;
 
   const effectiveResumeRaw = (resumePath || env?.AUTOAPPLY_RESUME_PATH || '').trim();
-  if (!help && !stopCdpRelay && !effectiveResumeRaw) {
+  if (!help && !stopCdpRelay && !exportPasswordsCsv && !effectiveResumeRaw) {
     throw new Error(
       'Missing required --resume <path-to-resume.pdf>. Run `node apply.mjs --help` for usage.',
     );
@@ -411,6 +421,8 @@ export function parseApplyArgs(
     persistentCdp,
     stopCdpRelay,
     enableAts,
+    allowAccountCreation,
+    exportPasswordsCsv,
     atsMode,
     simplifyMode,
     targetsFile,
@@ -858,6 +870,16 @@ export async function runOneCommandApply(options, deps = {}) {
     return { stopped: res.stopped, pid: res.pid, exitCode: 0 };
   }
 
+  if (options.exportPasswordsCsv) {
+    const createVaultFn = deps.createCredentialVaultFn
+      ?? (await import('./credential_vault.mjs')).createCredentialVault;
+    const vault = createVaultFn({ pilotDir: options.pilotDir });
+    const res = await vault.exportChromeCsv(options.exportPasswordsCsv);
+    log(`Exported ${res?.count ?? 0} credential(s) to ${options.exportPasswordsCsv} (0600).`);
+    log('Import at chrome://password-manager/settings and delete the CSV immediately after importing.');
+    return { exported: true, path: options.exportPasswordsCsv, count: res?.count ?? 0, exitCode: 0 };
+  }
+
   const preflight = runPreflightChecks({
     resumePath: options.resumePath,
     nodeVersion: deps.nodeVersion ?? process.versions.node,
@@ -1252,6 +1274,7 @@ export async function runOneCommandApply(options, deps = {}) {
             lowMemory: lowMemoryMode.enabled,
             fastReconcile: options.fastReconcile,
             enableAts: Boolean(options.enableAts),
+            allowAccountCreation: Boolean(options.allowAccountCreation),
             atsMode: options.atsMode ?? 'draft',
             simplifyMode: options.simplifyMode ?? 'auto',
             targetsFile: options.targetsFile ?? null,
