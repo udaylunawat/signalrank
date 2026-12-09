@@ -181,7 +181,7 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
   if ((field.inputType === 'email' || /\b(?:e-?mail|email\s*address)\b/i.test(combined)) && atsFacts.email) {
     return { value: atsFacts.email, source: 'deterministic_ats:email' };
   }
-  if ((field.inputType === 'tel' || /\b(?:phone|mobile|telephone)\b/i.test(combined)) && atsFacts.phone) {
+  if (!isOptionControl && (field.inputType === 'tel' || /\b(?:phone|mobile|telephone)\b/i.test(combined)) && atsFacts.phone) {
     return { value: atsFacts.phone, source: 'deterministic_ats:phone' };
   }
   if (!isOptionControl &&
@@ -438,23 +438,36 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
         if (parts.length) return parts.join(' ');
       }
       const ariaLabel = norm(el.getAttribute('aria-label'));
-      if (ariaLabel) return ariaLabel;
-      const container = el.closest(
-        '.ashby-application-form-field-entry, .application-question, .field, .form-group, fieldset, [class*="field" i], [class*="question" i]',
+      const isGenericPlaceholder = s => /^(?:type your response|select\.{0,3}|choose\.{0,3}|--)$/i.test(s);
+      if (ariaLabel && !isGenericPlaceholder(ariaLabel)) return ariaLabel;
+      const findLabelIn = c => {
+        if (!c) return '';
+        const primary = [...c.querySelectorAll(
+          '.application-label, .ashby-application-form-question-title, legend, label, [class*="question-title" i]',
+        )].find(node => !node.closest('select'));
+        if (primary && norm(primary.innerText)) return norm(primary.innerText);
+        const secondary = [...c.querySelectorAll('.text, [class*="label" i]')].find(node => !node.closest('select'));
+        return secondary ? norm(secondary.innerText) : '';
+      };
+      const nearestContainer = el.closest(
+        '.ashby-application-form-field-entry, .application-question, li.application-question, [class*="application-question" i], .field, .form-group, fieldset, [class*="field" i], [class*="question" i]',
       );
-      if (container) {
-        const lbl = container.querySelector(
-          'label, legend, .ashby-application-form-question-title, .application-label, [class*="label" i], [class*="question-title" i]',
-        );
-        if (lbl) return norm(lbl.innerText);
+      const nearestLbl = findLabelIn(nearestContainer);
+      if (nearestLbl) return nearestLbl;
+      const enclosingQuestion = el.closest(
+        '.application-question, li.application-question, [class*="application-question" i], [class*="question" i]',
+      );
+      if (enclosingQuestion && enclosingQuestion !== nearestContainer) {
+        const encLbl = findLabelIn(enclosingQuestion);
+        if (encLbl) return encLbl;
       }
       return norm(el.getAttribute('placeholder') || el.getAttribute('name') || el.id || '');
     };
 
     const isRequiredFor = (el, rawLabel) => {
       if (el.required || el.getAttribute('aria-required') === 'true') return true;
-      if (/\*\s*$/.test(rawLabel) || /\(required\)/i.test(rawLabel)) return true;
-      const container = el.closest('.ashby-application-form-field-entry, .application-question, .field, fieldset');
+      if (/[*✱]\s*$/.test(rawLabel) || /\(required\)/i.test(rawLabel)) return true;
+      const container = el.closest('.ashby-application-form-field-entry, .application-question, [class*="application-question" i], .field, fieldset');
       if (container && container.querySelector('.required, [class*="required" i]')) {
         const reqText = norm(container.querySelector('.required, [class*="required" i]')?.innerText || '');
         if (!/optional/i.test(reqText)) return true;
@@ -486,7 +499,7 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
           fieldId,
           type: 'toggle',
           inputType: 'toggle',
-          label: rawLabel.replace(/\s*\*\s*$/, '').trim(),
+          label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
           rawLabel,
           required: isRequiredFor(container, rawLabel),
           nameAttr: container.getAttribute('data-name') || '',
@@ -518,7 +531,7 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
         fieldId,
         type: 'combobox',
         inputType: 'combobox',
-        label: rawLabel.replace(/\s*\*\s*$/, '').trim(),
+        label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
         rawLabel,
         required: isRequiredFor(cb, rawLabel),
         nameAttr: cb.getAttribute('name') || '',
@@ -567,7 +580,7 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
           fieldId,
           type: 'radio',
           inputType: 'radio',
-          label: rawLabel.replace(/\s*\*\s*$/, '').trim(),
+          label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
           rawLabel,
           required: radios.some(r => isRequiredFor(r, rawLabel)),
           nameAttr: el.name || '',
@@ -592,7 +605,7 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
           fieldId,
           type: 'select',
           inputType: 'select',
-          label: rawLabel.replace(/\s*\*\s*$/, '').trim(),
+          label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
           rawLabel,
           required: isRequiredFor(el, rawLabel),
           nameAttr: el.name || '',
@@ -608,7 +621,7 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
           fieldId,
           type: 'checkbox',
           inputType: 'checkbox',
-          label: rawLabel.replace(/\s*\*\s*$/, '').trim(),
+          label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
           rawLabel,
           required: isRequiredFor(el, rawLabel),
           nameAttr: el.name || '',
@@ -623,7 +636,7 @@ export async function extractAtsFormFields(page, { formSelector = ['form', 'main
         fieldId,
         type: tag === 'textarea' ? 'textarea' : 'text',
         inputType,
-        label: rawLabel.replace(/\s*\*\s*$/, '').trim(),
+        label: rawLabel.replace(/\s*[*✱]\s*$/, '').trim(),
         rawLabel,
         required: isRequiredFor(el, rawLabel),
         nameAttr: el.name || '',
@@ -682,21 +695,49 @@ async function fillSingleAtsField(page, field, value) {
   }
 
   if (field.type === 'combobox') {
+    const optionSel = '[role="option"], .select__option, [class*="select__option"]';
     const options = field.options.length > 0 ? field.options : await openComboboxAndReadOptions(page, locator.first());
     const match = matchBestOption(options, valStr) || valStr;
     // Ensure menu is open, then click exact-matching option (never substring match)
     const exactRe = new RegExp(`^\\s*${match.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i');
-    const optLoc = page.locator('[role="option"], .select__option, [class*="select__option"]').filter({ hasText: exactRe }).first();
+    const optLoc = page.locator(optionSel).filter({ hasText: exactRe }).first();
     if (!await optLoc.isVisible().catch(() => false)) {
       await locator.first().click({ force: true });
-      await page.locator('[role="option"], .select__option, [class*="select__option"]').first().waitFor({ state: 'visible', timeout: 600 }).catch(() => null);
+      await page.locator(optionSel).first().waitFor({ state: 'visible', timeout: 600 }).catch(() => null);
     }
     if (await optLoc.isVisible().catch(() => false)) {
       await optLoc.click();
-    } else {
-      await locator.first().fill(match);
-      await page.keyboard.press('Enter');
+      return match;
     }
+    await locator.first().fill(valStr);
+    await page.locator(optionSel).locator('visible=true').first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => null);
+    const visibleOpts = await page.locator(optionSel).evaluateAll(els =>
+      els
+        .filter(el => {
+          const st = getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+        })
+        .map(el => String(el.textContent ?? '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean),
+    ).catch(() => []);
+    if (visibleOpts.length > 0) {
+      const lowerVal = valStr.toLowerCase();
+      const chosenText = matchBestOption(visibleOpts, valStr) ||
+        visibleOpts.find(t => t.toLowerCase().startsWith(lowerVal)) ||
+        visibleOpts.find(t => t.toLowerCase().includes(lowerVal)) ||
+        null;
+      if (chosenText) {
+        const chosenRe = new RegExp(`^\\s*${chosenText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i');
+        const chosenLoc = page.locator(optionSel).locator('visible=true').filter({ hasText: chosenRe }).first();
+        if (await chosenLoc.isVisible().catch(() => false)) {
+          await chosenLoc.click();
+          await page.waitForTimeout(50);
+          return chosenText;
+        }
+      }
+    }
+    await page.keyboard.press('Enter');
     return match;
   }
 
@@ -739,7 +780,7 @@ async function fillSingleAtsField(page, field, value) {
   throw Error(`Unsupported ATS control type: ${field.type}`);
 }
 
-const READBACK_INTEGRITY_TYPES = new Set(['text', 'textarea', 'select', 'radio', 'checkbox']);
+const READBACK_INTEGRITY_TYPES = new Set(['text', 'textarea', 'select', 'combobox', 'radio', 'checkbox']);
 
 async function detectExtensionOverlay(page) {
   return page.evaluate(() => Boolean(
@@ -765,6 +806,30 @@ async function batchReadBackMatches(page, records) {
       if (item.type === 'select') {
         const opt = els[0].selectedOptions?.[0] || els[0].querySelector('option:checked');
         return norm(opt?.textContent || '').toLowerCase() === item.expectedValue.toLowerCase();
+      }
+      if (item.type === 'combobox') {
+        const container = els[0].closest('.select__control, [class*="select__control" i], [class*="select-container" i], [class*="combobox" i]') || els[0].parentElement;
+        const singleVal = norm(container?.querySelector('.select__single-value, [class*="single-value" i], [class*="singleValue" i]')?.textContent || '');
+        const multiVal = [...(container?.querySelectorAll('[class*="multi-value__label" i], [class*="multiValue" i]') || [])]
+          .map(c => norm(c.textContent))
+          .filter(Boolean)
+          .join(', ');
+        let rawActual = singleVal || multiVal;
+        if (!rawActual) {
+          const placeholderEl = container?.querySelector('.select__placeholder, [class*="placeholder" i]');
+          if (placeholderEl) {
+            const st = getComputedStyle(placeholderEl);
+            const r = placeholderEl.getBoundingClientRect();
+            if (st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0) {
+              return false;
+            }
+          }
+          rawActual = els[0].tagName === 'BUTTON' ? norm(els[0].textContent || '') : norm(els[0].value || '');
+        }
+        if (!rawActual || /^(?:select(?:\.{3})?|choose|--)$/i.test(rawActual)) return false;
+        const actualLower = rawActual.toLowerCase();
+        const expectedLower = item.expectedValue.toLowerCase();
+        return actualLower === expectedLower || actualLower.includes(expectedLower) || expectedLower.includes(actualLower);
       }
       if (item.type === 'radio') {
         const target = item.expectedValue.toLowerCase();

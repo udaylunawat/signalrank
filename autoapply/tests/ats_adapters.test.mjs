@@ -1710,3 +1710,157 @@ test('Lever leaveDraftOpen: true still blocks login wall with .h-captcha and Clo
     await ctxHidden.close();
   }
 });
+
+test('Greenhouse async Location (City)* combobox waits for async option, clicks it, and verifies .select__single-value', async t => {
+  const env = makeEnv(t, { candidate_facts: { city: 'Pune' } });
+  const attachRoute = await startLoopback(t, (url, req) => {
+    if (req.method === 'POST' && url.pathname === '/acme/jobs/9001/submit') {
+      return { status: 200, contentType: 'application/json', body: '{"ok":true}' };
+    }
+    return {
+      body: `<!doctype html><html><body>
+        <h1>Staff Engineer</h1>
+        <form id="application_form">
+          <label for="first_name">First Name *</label><input id="first_name" name="first_name" required />
+          <label for="last_name">Last Name *</label><input id="last_name" name="last_name" required />
+          <label for="email">Email *</label><input id="email" type="email" name="email" required />
+          <div class="field">
+            <label for="location_city">Location (City)*</label>
+            <div class="select__control" id="loc_container">
+              <div class="select__placeholder" id="loc_placeholder">Select...</div>
+              <div class="select__single-value" id="loc_single_val"></div>
+              <input id="location_city" role="combobox" aria-autocomplete="list" aria-expanded="false" />
+            </div>
+            <div id="loc_menu" style="display:none"></div>
+          </div>
+          <input id="resume" type="file" name="resume" />
+          <button id="submit_app" type="submit">Submit Application</button>
+        </form>
+        <div id="confirmation" style="display:none">Application submitted</div>
+        <script>
+          const locInput = document.getElementById('location_city');
+          const locMenu = document.getElementById('loc_menu');
+          const locSingleVal = document.getElementById('loc_single_val');
+          const locPlaceholder = document.getElementById('loc_placeholder');
+          locInput.addEventListener('input', () => {
+            const q = locInput.value.trim().toLowerCase();
+            if (!q) return;
+            setTimeout(() => {
+              locMenu.style.display = 'block';
+              locMenu.innerHTML = '<div role="option" class="select__option">Pune, Maharashtra, India</div>';
+              locMenu.querySelector('[role="option"]').addEventListener('click', () => {
+                locSingleVal.textContent = 'Pune, Maharashtra, India';
+                locPlaceholder.style.display = 'none';
+                locMenu.style.display = 'none';
+              });
+            }, 250);
+          });
+          document.getElementById('application_form').addEventListener('submit', async e => {
+            e.preventDefault();
+            await fetch('/acme/jobs/9001/submit', { method: 'POST', body: '{}' });
+            document.getElementById('application_form').style.display = 'none';
+            document.getElementById('confirmation').style.display = 'block';
+          });
+        </script>
+      </body></html>`,
+    };
+  });
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['boards.greenhouse.io']);
+
+  const res = await runGreenhouse({
+    context,
+    ledgerPath: env.ledgerPath,
+    command: {
+      site: 'greenhouse',
+      jobUrl: 'https://boards.greenhouse.io/acme/jobs/9001',
+      expectedTitle: 'Staff Engineer',
+      execute: true,
+      atsMode: 'submit',
+      batchId: env.batchId,
+      resumePath: env.resume.path,
+      resumeSha256: env.resume.sha256,
+    },
+  });
+  assert.equal(res.status, 'submitted');
+  assert.ok(
+    res.filled_fields.some(f => f.label === 'Location (City)' && f.value_preview === 'Pune, Maharashtra, India'),
+    `Expected Location (City) filled with Pune, Maharashtra, India, got: ${JSON.stringify(res.filled_fields)}`,
+  );
+});
+
+test('Lever custom card .application-question .application-label extracts real label and fills Yes', async t => {
+  const env = makeEnv(t, { candidate_facts: { work_authorization: 'Yes' } });
+  const attachRoute = await startLoopback(t, () => ({
+    body: `<!doctype html><html><body>
+      <h1>Senior Engineer</h1>
+      <form id="application_form">
+        <label for="name">Full name *</label><input id="name" name="name" required />
+        <label for="email">Email *</label><input id="email" type="email" name="email" required />
+        <ul>
+          <li class="application-question">
+            <div class="application-label">Are you legally authorized to work in India? <span class="required">✱</span></div>
+            <div class="application-field">
+              <select name="cards[abc][field0]">
+                <option value="">Select...</option>
+                <option value="Yes">Yes</option>
+                <option value="No">No</option>
+              </select>
+            </div>
+          </li>
+        </ul>
+        <div class="custom-questions">
+          <div class="field"><label for="q1">First Name</label><input id="q1" name="q1" /></div>
+          <div class="field"><label for="q2">Last Name</label><input id="q2" name="q2" /></div>
+        </div>
+        <input id="resume" type="file" name="resume" />
+        <button id="submit_app" type="submit">Submit application</button>
+      </form>
+    </body></html>`,
+  }));
+
+  const context = await sharedBrowser.newContext();
+  t.after(() => context.close());
+  await attachRoute(context, ['jobs.lever.co']);
+
+  const res = await runLever({
+    context,
+    ledgerPath: env.ledgerPath,
+    command: {
+      site: 'lever',
+      jobUrl: 'https://jobs.lever.co/acme/11111111-1111-1111-1111-111111111111/apply',
+      expectedTitle: 'Senior Engineer',
+      execute: true,
+      atsMode: 'draft',
+      leaveDraftOpen: true,
+      batchId: env.batchId,
+      resumePath: env.resume.path,
+      resumeSha256: env.resume.sha256,
+    },
+  });
+  assert.equal(res.status, 'draft_ready');
+  assert.ok(
+    res.filled_fields.some(f => f.label === 'Are you legally authorized to work in India?' && f.value_preview === 'Yes'),
+    `Expected cleaned Lever card label filled with Yes, got: ${JSON.stringify(res.filled_fields)}`,
+  );
+  assert.ok(res.filled_fields.some(f => f.label === 'First Name'));
+  assert.ok(res.filled_fields.some(f => f.label === 'Last Name'));
+  const openPage = context.pages().find(p => p.url().includes('11111111-1111-1111-1111-111111111111'));
+  assert.equal(await openPage.locator('select[name="cards[abc][field0]"]').inputValue(), 'Yes');
+});
+
+test('resolveAtsDeterministicField returns null for radio group Contact Phone Number (Mobile/Home/Work)', async () => {
+  const res = await resolveAtsDeterministicField(
+    {
+      type: 'radio',
+      label: 'Contact Phone Number',
+      nameAttr: 'phone_type',
+      idAttr: '',
+      options: ['Mobile', 'Home', 'Work'],
+    },
+    { phone: '+91-9876543210' },
+  );
+  assert.equal(res, null);
+});
