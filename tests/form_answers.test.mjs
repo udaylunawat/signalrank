@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -31,6 +31,7 @@ function makeLedgerFixture(t, initialLedger = {}) {
   return { dir, ledgerPath };
 }
 
+describe('form answers suite', { concurrency: 6 }, () => {
 test('normalizeQuestionKey strips filler words, quotes, and punctuation while preserving tech tokens', () => {
   assert.equal(
     normalizeQuestionKey('  Please enter your "Current CTC" (in LPA)?  '),
@@ -710,4 +711,5 @@ test('P1-29: resolveExtendedOptionSelection explicit Yes/No, narrowed shift rege
     resolveExtendedOptionSelection('Work mode preference', ['Non-remote', 'Onsite'], { work_mode: 'Remote' }),
     null,
   );
+});
 });

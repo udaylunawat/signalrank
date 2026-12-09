@@ -1,11 +1,10 @@
-import test from 'node:test';
+import test, { after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from 'playwright';
 import { startDashboardServer } from '../autoapply/dashboard_server.mjs';
-import { browserOptions } from '../autoapply/browser_config.mjs';
+import { acquireTestBrowser } from './_shared_browser.mjs';
 
 function makeTempFixture() {
   const dir = mkdtempSync(join(tmpdir(), 'hybrid-simplify-dash-'));
@@ -82,6 +81,19 @@ function makeTempFixture() {
   return { dir, ledgerPath, pilotDir };
 }
 
+describe('hybrid simplify dashboard suite', { concurrency: 4 }, () => {
+let sharedBrowserPromise = null;
+function getSharedBrowser() {
+  if (!sharedBrowserPromise) sharedBrowserPromise = acquireTestBrowser();
+  return sharedBrowserPromise;
+}
+after(async () => {
+  if (sharedBrowserPromise) {
+    const b = await sharedBrowserPromise.catch(() => null);
+    if (b) await b.close();
+  }
+});
+
 test('GET /api/simplify-sync-summary returns expected fields and strictly omits PII/secrets', async () => {
   const { dir, ledgerPath, pilotDir } = makeTempFixture();
   const srv = await startDashboardServer({ host: '127.0.0.1', port: 0, ledgerPath, pilotDir });
@@ -151,9 +163,10 @@ test('POST /api/control accepts discover_hiringcafe', async () => {
 test('Playwright UI: Assisted ATS Queue renders Tier-2 items, filters, marks applied, copies Simplify Sync, and saves 1440x900 screenshot', async () => {
   const { dir, ledgerPath, pilotDir } = makeTempFixture();
   const srv = await startDashboardServer({ host: '127.0.0.1', port: 0, ledgerPath, pilotDir });
-  const browser = await chromium.launch(browserOptions({ headless: true }));
+  const browser = await getSharedBrowser();
+  let context = null;
   try {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
     await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
 
@@ -209,7 +222,7 @@ test('Playwright UI: Assisted ATS Queue renders Tier-2 items, filters, marks app
     assert.equal(stateAfterBatch.active_batch.limits.ashby, undefined);
     assert.equal(stateAfterBatch.active_batch.limits.workday, undefined);
   } finally {
-    await browser.close();
+    if (context) await context.close().catch(() => null);
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
   }
@@ -263,7 +276,8 @@ test('Dashboard Control Center API & UI: Simplify-first breakdown, Naukri redire
     pilotDir,
     probeSimplify: async () => ({ installed: true, activeInCdp: true, cdpReachable: true, extensionId: 'simplify-synth' }),
   });
-  const browser = await chromium.launch(browserOptions({ headless: true }));
+  const browser = await getSharedBrowser();
+  let context = null;
   try {
     // API checks: classify-url, simplify-status, queue/add, saved-answers/batch
     const clsRes = await fetch(`${srv.url}/api/classify-url?url=${encodeURIComponent('https://careers.acme-test.example/jobs/99')}`);
@@ -290,7 +304,7 @@ test('Dashboard Control Center API & UI: Simplify-first breakdown, Naukri redire
     assert.equal(qAddData.added.length, 1);
 
     // UI checks
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
     await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
 
@@ -314,8 +328,9 @@ test('Dashboard Control Center API & UI: Simplify-first breakdown, Naukri redire
     assert.equal(stateAfter.pending_unknown_questions.length, 0);
     assert.ok(stateAfter.saved_form_answers.some(a => a.question === 'Are you open to occasional travel?' && a.answer === 'Yes'));
   } finally {
-    await browser.close();
+    if (context) await context.close().catch(() => null);
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
 });

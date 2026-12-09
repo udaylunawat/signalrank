@@ -1,11 +1,10 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { chromium } from '../autoapply/browser_runtime.mjs';
-import { browserOptions } from '../autoapply/browser_config.mjs';
+import { acquireTestBrowser } from './_shared_browser.mjs';
 import { assertLoopbackHost, createHandoverStore, startDashboardServer } from '../autoapply/dashboard_server.mjs';
 import { parseDashboardArgs } from '../scripts/dashboard_server.mjs';
 import { createHandoverRequester, parsePilotArgs, validateDashboardUrl } from '../scripts/playwright_pilot.mjs';
@@ -167,6 +166,7 @@ function createSyntheticPilotDir() {
   return { dir, ledgerPath };
 }
 
+describe('dashboard server suite', { concurrency: 6 }, () => {
 test('assertLoopbackHost and validateDashboardUrl reject non-loopback hosts', async () => {
   assert.equal(assertLoopbackHost('127.0.0.1'), '127.0.0.1');
   assert.equal(assertLoopbackHost('localhost'), 'localhost');
@@ -602,7 +602,7 @@ test('headless Playwright browser test renders all 4 tabs, edits prefs & Q&A, re
   const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
   let browser = null;
   try {
-    browser = await chromium.launch(browserOptions({ headless: true }));
+    browser = await acquireTestBrowser();
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
     const errors = [];
@@ -613,7 +613,7 @@ test('headless Playwright browser test renders all 4 tabs, edits prefs & Q&A, re
       errors.push(`pageerror: ${err.message}`);
     });
 
-    await page.goto(srv.url, { waitUntil: 'networkidle' });
+    await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#kpiConfirmed');
     assert.equal(await page.textContent('#kpiBatch'), 'batch-synthetic-1');
 
@@ -1043,4 +1043,5 @@ test('dashboard API: /api/saved-answers/batch skips sensitive EEO questions, /ap
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
 });

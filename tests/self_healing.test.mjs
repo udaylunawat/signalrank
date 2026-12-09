@@ -1,20 +1,13 @@
-import test, { after, before } from 'node:test';
+import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from '../autoapply/browser_runtime.mjs';
-import { browserOptions } from '../autoapply/browser_config.mjs';
+import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
 
 let sharedBrowser;
-before(async () => {
-  sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
-});
-after(async () => {
-  if (sharedBrowser) await sharedBrowser.close();
-});
 import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import {
   assertPageJobSuitability,
@@ -62,7 +55,7 @@ async function startLoopbackFixture(t, handler) {
     res.end(result.body ?? '');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  t.after(() => closeHttpServerFast(server));
   const port = server.address().port;
   return async (context, hosts) => {
     await context.route('**/*', async route => {
@@ -81,6 +74,14 @@ async function startLoopbackFixture(t, handler) {
 }
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
+
+describe('self healing loopback suite', { concurrency: 4 }, () => {
+before(async () => {
+  sharedBrowser = await acquireTestBrowser();
+});
+after(async () => {
+  if (sharedBrowser) await sharedBrowser.close();
+});
 
 test('session identity cache hits on 2nd job and invalidates immediately on relogin gate', async t => {
   // uses sharedBrowser
@@ -555,4 +556,5 @@ test('P1-19: assertPageJobSuitability fails closed on evaluate error, guards nul
     expectedTitle: 'Staff QA Engineer',
     ledger: { job_filters: { min_salary_lpa: 25 } },
   }), /Job skipped by suitability filter/);
+});
 });

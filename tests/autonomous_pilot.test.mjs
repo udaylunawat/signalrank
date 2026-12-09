@@ -1,23 +1,19 @@
-import test, { after, before } from 'node:test';
+import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from '../autoapply/browser_runtime.mjs';
-import { browserOptions } from '../autoapply/browser_config.mjs';
+import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
 
-let sharedBrowser = null;
-async function getSharedBrowser() {
-  if (!sharedBrowser) {
-    sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
+let sharedBrowserPromise = null;
+function getSharedBrowser() {
+  if (!sharedBrowserPromise) {
+    sharedBrowserPromise = acquireTestBrowser();
   }
-  return sharedBrowser;
+  return sharedBrowserPromise;
 }
-after(async () => {
-  if (sharedBrowser) await sharedBrowser.close();
-});
 import { buildDiscoveryFeedUrl, discoverPortalJobs, executeUnifiedTarget, runAutonomousBatch } from '../autoapply/autonomous_pilot.mjs';
 
 const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
@@ -31,7 +27,7 @@ async function startLoopbackMultiPortal(t, handler) {
     res.end(out.body ?? '');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  t.after(() => closeHttpServerFast(server));
   const port = server.address().port;
   return async context => {
     await context.route('**/*', async route => {
@@ -47,6 +43,14 @@ async function startLoopbackMultiPortal(t, handler) {
     });
   };
 }
+
+describe('autonomous pilot suite', { concurrency: 4 }, () => {
+after(async () => {
+  if (sharedBrowserPromise) {
+    const browser = await sharedBrowserPromise.catch(() => null);
+    if (browser) await browser.close();
+  }
+});
 
 test('discoverPortalJobs deduplicates links, filters prior ledger jobs, and resolves h1 titles', async t => {
   // uses sharedBrowser
@@ -537,7 +541,7 @@ test('runAutonomousBatch runs 3 portals in parallel so 1 portal handover does no
   const requestHandover = async (payload) => {
     timeline.push(`handover_start:${payload.site}`);
     // Wait long enough that cutshort and naukri finish while hirist is paused on handover.
-    await new Promise(r => setTimeout(r, 400));
+    await new Promise(r => setTimeout(r, 150));
     timeline.push(`handover_abort:${payload.site}`);
     return { op: 'answer', abort: true, reason: 'user_paused_hirist' };
   };
@@ -1004,4 +1008,5 @@ test('runAutonomousBatch aggregates Simplify vs AutoApply metrics, auto-detects 
   assert.equal(result.simplify_summary.simplify_filled_fields, 0);
   assert.equal(result.simplify_summary.autoapply_filled_fields, 6);
   assert.equal(result.portal_statuses.company_portal.status, 'ready');
+});
 });

@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -17,6 +17,7 @@ import {
 const require = createRequire(import.meta.url);
 const { ws: WebSocketClient, wsServer: WebSocketServer } = require('playwright-core/lib/utilsBundle');
 
+describe('cdp bridge suite', { concurrency: 6 }, () => {
 test('openApprovedCdpBridge rejects non-loopback endpoints', async () => {
   await assert.rejects(() => openApprovedCdpBridge('ws://example.com:9222/devtools/browser'), /loopback/);
 });
@@ -521,4 +522,5 @@ test('probeSimplifyExtension inspects loopback WS & HTTP CDP endpoints and rejec
 
   assert.equal(inspectSimplifyTargets([]).installed, false);
   assert.equal(normalizeAllowedHostRule('*.Workday.com'), '*.workday.com');
+});
 });

@@ -1,10 +1,13 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+
+const execFileAsync = promisify(execFile);
 import {
   MAX_BATCH_SITE_LIMIT,
   advancePilotBatch, canonicalJob, claimPilotAttempt, exportPreferencesSnapshot,
@@ -34,6 +37,7 @@ function fixture(t) {
   return { dir, ledgerPath, ledger, opts };
 }
 
+describe('pilot guard suite', { concurrency: 6 }, () => {
 test('canonical identities strip tracking and deduplicate changed slugs and www', () => {
   assert.equal(canonicalJob('hirist', `${hirist}?ref=feed#x`).url, hirist);
   assert.equal(canonicalJob('hirist', 'https://hirist.com/j/changed-1686002/').key, 'hirist:1686002');
@@ -340,7 +344,7 @@ test('recordReconciliation validates evidence, key/attempt match, status, and id
   assert.notEqual(retried.id, attempt.id);
 });
 
-test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallback', t => {
+test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallback', async t => {
   const f = fixture(t);
   const cliPath = resolve('scripts/pilot_ledger.mjs');
   const attempt = claimPilotAttempt(f.ledgerPath, f.opts);
@@ -348,9 +352,13 @@ test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallba
   writeFileSync(unconfirmedEvidence, '{"status":"unconfirmed"}');
   updatePilotAttempt(f.ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath: unconfirmedEvidence });
 
-  const statusOut = execFileSync(process.execPath, [cliPath, 'status', '--ledger', f.ledgerPath], {
-    encoding: 'utf8',
-  });
+  const [{ stdout: statusOut }, missingLedger] = await Promise.all([
+    execFileAsync(process.execPath, [cliPath, 'status', '--ledger', f.ledgerPath], { encoding: 'utf8' }),
+    execFileAsync(process.execPath, [cliPath, 'status'], {
+      encoding: 'utf8',
+      env: { ...process.env, AUTOAPPLY_LEDGER_PATH: '' },
+    }).then(() => ({ status: 0, stderr: '' }), err => ({ status: err.code ?? 1, stderr: err.stderr ?? '' })),
+  ]);
   const statusJson = JSON.parse(statusOut);
   assert.equal(statusJson.ledger_path, resolve(f.ledgerPath));
   assert.equal(statusJson.playwright_batch.id, 'batch-1');
@@ -359,10 +367,12 @@ test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallba
   assert.equal(statusJson.reconciled_count, 0);
   assert.deepEqual(statusJson.blocked_keys, [attempt.key]);
   assert.equal(statusJson.total_attempts, 1);
+  assert.notEqual(missingLedger.status, 0);
+  assert.match(missingLedger.stderr, /Usage:/);
 
   const recEvidence = join(f.dir, 'cli-reconcile.json');
   writeFileSync(recEvidence, '{"observed":"not_applied"}');
-  const recOut = execFileSync(process.execPath, [
+  const { stdout: recOut } = await execFileAsync(process.execPath, [
     cliPath, 'reconcile',
     '--attempt-id', attempt.id,
     '--key', attempt.key,
@@ -377,7 +387,7 @@ test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallba
   assert.equal(recJson.attempt_id, attempt.id);
   assert.equal(recJson.status_observed, 'not_applied_observed');
 
-  const batchOut = execFileSync(process.execPath, [
+  const { stdout: batchOut } = await execFileAsync(process.execPath, [
     cliPath, 'advance-batch',
     '--ledger', f.ledgerPath,
     '--id', 'batch-cli-2',
@@ -389,19 +399,13 @@ test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallba
   assert.equal(batchJson.id, 'batch-cli-2');
   assert.deepEqual(batchJson.limits, { cutshort: 1, hirist: 1, naukri: 1 });
 
-  const afterStatus = JSON.parse(execFileSync(process.execPath, [cliPath, 'status'], {
+  const { stdout: afterStatusOut } = await execFileAsync(process.execPath, [cliPath, 'status'], {
     encoding: 'utf8',
     env: { ...process.env, AUTOAPPLY_LEDGER_PATH: f.ledgerPath },
-  }));
+  });
+  const afterStatus = JSON.parse(afterStatusOut);
   assert.equal(afterStatus.reconciled_count, 1);
   assert.deepEqual(afterStatus.blocked_keys, []);
-
-  const missingLedger = spawnSync(process.execPath, [cliPath, 'status'], {
-    encoding: 'utf8',
-    env: { ...process.env, AUTOAPPLY_LEDGER_PATH: '' },
-  });
-  assert.notEqual(missingLedger.status, 0);
-  assert.match(missingLedger.stderr, /Usage:/);
 });
 
 test('multi-job batch limits allow up to MAX_BATCH_SITE_LIMIT and reject above it', t => {
@@ -718,7 +722,7 @@ test('P1-21: normalizeJobFilters & exportPreferencesSnapshot preserve and merge 
   );
 });
 
-test('P1-24: markAttemptUnconfirmed and CLI mark-unconfirmed recover crashed submit_intent attempts', t => {
+test('P1-24: markAttemptUnconfirmed and CLI mark-unconfirmed recover crashed submit_intent attempts', async t => {
   const f = fixture(t);
   const attempt = claimPilotAttempt(f.ledgerPath, f.opts);
   assert.equal(attempt.status, 'submit_intent');
@@ -751,7 +755,7 @@ test('P1-24: markAttemptUnconfirmed and CLI mark-unconfirmed recover crashed sub
 
   // CLI mark-unconfirmed works too
   const cliPath = resolve('scripts/pilot_ledger.mjs');
-  const cliOut = execFileSync(process.execPath, [
+  const { stdout: cliOut } = await execFileAsync(process.execPath, [
     cliPath, 'mark-unconfirmed',
     '--ledger', f.ledgerPath,
     '--attempt-id', retried.id,
@@ -777,4 +781,5 @@ test('P1-30: upsertAssistedAtsQueueItems rejects non-http(s) and credentialed UR
   assert.deepEqual(stored.map(item => item.key), ['good-https', 'good-http']);
   const ledger = JSON.parse(readFileSync(f.ledgerPath, 'utf8'));
   assert.equal(ledger.assisted_ats_queue.length, 2);
+});
 });

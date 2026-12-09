@@ -1,11 +1,15 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { closeHttpServerFast } from './_shared_browser.mjs';
+
+const execFileAsync = promisify(execFile);
 import { findSavedFormAnswer } from '../autoapply/form_answers.mjs';
 import { canonicalJob, recordSelectorDrift, updatePortalRateState } from '../autoapply/pilot_guard.mjs';
 import { initPilotWorkspace, runCli, runDoctor } from '../.agents/skills/autoapply/bin/apply.mjs';
@@ -25,6 +29,7 @@ function makeTempDir(t, prefix) {
   return dir;
 }
 
+describe('autoapply skill & harness2 suite', { concurrency: 4 }, () => {
 test('init, queue decoupling, deduplication, learn answer, and doctor work cleanly', async t => {
   const dir = makeTempDir(t, 'skill-cli-');
   const resumeSrc = join(dir, 'source-resume.pdf');
@@ -129,7 +134,7 @@ test('snapshot_dom captures compact ARIA snapshot and PII-scrubbed loopback fixt
     </body></html>`);
   });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
-  t.after(() => new Promise(r => server.close(() => r())));
+  t.after(() => closeHttpServerFast(server));
 
   const outDir = join(dir, 'captured-case');
   const result = await captureUrlToSanitizedFixture({
@@ -222,14 +227,13 @@ test('Harness² offline Propose-Probe-Compose evolves drifted/failing loopback f
   assert.match(prPreview.body, /EXP-005/);
 });
 
-test('Python harness2_bridge.py exports sanitized Harness² task bundle cleanly', () => {
-  const proc = spawnSync('python3', ['evolve/harness2_bridge.py', 'export-tasks'], {
+test('Python harness2_bridge.py exports sanitized Harness² task bundle cleanly', async () => {
+  const { stdout } = await execFileAsync('python3', ['evolve/harness2_bridge.py', 'export-tasks'], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     timeout: 15000,
   });
-  assert.equal(proc.status, 0, proc.stderr);
-  const bundle = JSON.parse(proc.stdout);
+  const bundle = JSON.parse(stdout);
   assert.equal(bundle.framework, 'google-research/harness2');
   assert.equal(bundle.tasks.length, 2);
   assert.ok(bundle.tasks.some(task => task.task_id === 'hirist-apply-drift'));
@@ -410,4 +414,5 @@ test('apply.mjs go, discover, learn batch/pending, mark-unconfirmed, and doctor 
   assert.equal(doc.simplify_copilot.activeInCdp, true);
   assert.equal(doc.supported_sites.length, 17);
   assert.equal(doc.ready_for_go, true);
+});
 });

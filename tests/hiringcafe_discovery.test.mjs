@@ -5,8 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from '../autoapply/browser_runtime.mjs';
-import { browserOptions } from '../autoapply/browser_config.mjs';
+import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
 import {
   buildHiringCafeSearchUrl,
   classifyAtsDestination,
@@ -61,7 +60,7 @@ async function startLoopback(t, handler) {
     res.end(out.body ?? '');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  t.after(() => closeHttpServerFast(server));
   const port = server.address().port;
   return async (context, hosts) => {
     await context.route('**/*', async route => {
@@ -164,10 +163,10 @@ test('classifyAtsDestination supports includeWorkdayInTier1 and Tier-1 subdomain
   assert.equal(ofOut.skipped, 2);
 });
 
-describe('hiringcafe browser loopback discovery', () => {
+describe('hiringcafe browser loopback discovery', { concurrency: 4 }, () => {
   let sharedBrowser;
   before(async () => {
-    sharedBrowser = await chromium.launch(browserOptions({ headless: true }));
+    sharedBrowser = await acquireTestBrowser();
   });
   after(async () => {
     if (sharedBrowser) await sharedBrowser.close();
