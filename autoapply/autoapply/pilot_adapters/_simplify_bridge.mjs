@@ -398,24 +398,36 @@ export async function runCooperativeSimplifyAutofill(
         if (runMode === 'prefer' && (!detected || !triggerEl)) {
           await new Promise((resolve) => {
             let done = false;
-            const finish = () => {
-              if (done) return;
-              done = true;
-              observer.disconnect();
-              clearTimeout(timer);
-              resolve();
-            };
-            const observer = new MutationObserver(() => {
-              const res = findTrigger();
+            let expandClicked = false;
+            const check = () => {
+              let res = findTrigger();
+              if (res.detected && !res.triggerEl && !expandClicked) {
+                const expandBtn = findExpandButton();
+                if (expandBtn) {
+                  expandClicked = true;
+                  try { expandBtn.click(); } catch {}
+                  res = findTrigger();
+                }
+              }
               detected = res.detected;
               triggerEl = res.triggerEl;
               triggerScore = res.triggerScore;
               if (detected && triggerEl) finish();
-            });
-            const target = document.body || document.documentElement;
+            };
+            const finish = () => {
+              if (done) return;
+              done = true;
+              observer.disconnect();
+              clearInterval(pollTimer);
+              clearTimeout(timer);
+              resolve();
+            };
+            const observer = new MutationObserver(check);
+            const target = document.documentElement || document.body;
             if (target) {
               observer.observe(target, { childList: true, subtree: true, attributes: true });
             }
+            const pollTimer = setInterval(check, 100);
             const timer = setTimeout(finish, waitMs);
           });
           if (!detected || !triggerEl) {

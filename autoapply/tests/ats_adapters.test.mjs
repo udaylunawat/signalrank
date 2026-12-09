@@ -10,7 +10,7 @@ import { browserOptions } from '../autoapply/browser_config.mjs';
 import { run as runGreenhouse } from '../autoapply/pilot_adapters/greenhouse.mjs';
 import { run as runLever } from '../autoapply/pilot_adapters/lever.mjs';
 import { run as runAshby } from '../autoapply/pilot_adapters/ashby.mjs';
-import { upsertOpenRouterMapping, upsertAssistedAtsQueueItems } from '../autoapply/pilot_guard.mjs';
+import { upsertOpenRouterMapping, upsertAssistedAtsQueueItems, upsertSavedFormAnswer } from '../autoapply/pilot_guard.mjs';
 import { computeFactKeysHash } from '../autoapply/openrouter_cache.mjs';
 import { startDashboardServer } from '../autoapply/dashboard_server.mjs';
 import {
@@ -1319,6 +1319,70 @@ test('Greenhouse React unmount fails closed when no filename or new pill is rend
       }),
       /ATS resume upload readback mismatch/,
     );
+  } finally {
+    await context.close();
+  }
+});
+
+test('Greenhouse async S3 resume upload (value cleared on change, filename rendered 250ms later) and input[type=number] sanitization', async (t) => {
+  const env = makeEnv(t, { authorized: true });
+  const jobUrl = 'https://job-boards.greenhouse.io/acme/jobs/7777';
+  const attachRoute = await startLoopback(t, () => ({
+    status: 200,
+    body: `<html><body>
+      <h1>Staff Engineer</h1>
+      <form id="application_form">
+        <label for="first_name">First Name</label>
+        <input id="first_name" name="first_name" type="text" required />
+        <label for="last_name">Last Name</label>
+        <input id="last_name" name="last_name" type="text" required />
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" required />
+        <label for="ctc">Current CTC</label>
+        <input id="ctc" name="ctc" type="number" required />
+        <label for="resume">Resume</label>
+        <input id="resume" name="resume" type="file" />
+        <div id="upload_status"></div>
+        <button type="submit">Submit Application</button>
+      </form>
+      <script>
+        document.getElementById('resume').addEventListener('change', (e) => {
+          const name = e.target.files?.[0]?.name || '';
+          e.target.value = '';
+          setTimeout(() => {
+            document.getElementById('upload_status').textContent = name;
+          }, 250);
+        });
+      </script>
+    </body></html>`,
+  }));
+
+  upsertSavedFormAnswer(env.ledgerPath, {
+    question: 'Current CTC',
+    answer: '24 LPA',
+    source: 'user',
+  });
+  const context = await sharedBrowser.newContext();
+  await attachRoute(context, ['job-boards.greenhouse.io']);
+  try {
+    const res = await runGreenhouse({
+      context,
+      ledgerPath: env.ledgerPath,
+      command: {
+        jobUrl,
+        expectedTitle: 'Staff Engineer',
+        atsMode: 'draft',
+        leaveDraftOpen: true,
+        execute: true,
+        batchId: env.batchId,
+        resumePath: env.resume.path,
+        resumeSha256: env.resume.sha256,
+      },
+    });
+    assert.equal(res.status, 'draft_ready');
+    assert.equal(res.resume_upload.readback_mode, 'dom_filename_after_unmount');
+    const ctcVal = await context.pages()[0].locator('#ctc').inputValue();
+    assert.equal(ctcVal, '24');
   } finally {
     await context.close();
   }

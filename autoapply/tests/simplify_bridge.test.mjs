@@ -973,3 +973,40 @@ test('19. Collapsed Simplify sidebar NEVER clicks <a> links or forbidden buttons
     await context.close();
   }
 });
+
+test('20. Shadow DOM internal mount on <html> without light-DOM mutation is caught in mode=prefer', async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    await page.setContent(`
+      <form><input id="first_name" type="text" /></form>
+      <script>
+        const host = document.createElement('div');
+        host.className = 'simplify-jobs-shadow-root';
+        document.documentElement.appendChild(host);
+        const sr = host.attachShadow({ mode: 'open' });
+        setTimeout(() => {
+          const btn = document.createElement('button');
+          btn.id = 'fill-button';
+          btn.textContent = 'Autofill This Page';
+          btn.addEventListener('click', () => {
+            document.querySelector('#first_name').value = 'Ada';
+          });
+          sr.appendChild(btn);
+        }, 250);
+      </script>
+    `);
+
+    const res = await runCooperativeSimplifyAutofill(page, {
+      mode: 'prefer',
+      preferWaitMs: 1500,
+      quietWindowMs: 30,
+      settleTimeoutMs: 400,
+    });
+    assert.equal(res.detected, true);
+    assert.equal(res.triggered, true);
+    assert.equal(await page.locator('#first_name').inputValue(), 'Ada');
+  } finally {
+    await context.close();
+  }
+});

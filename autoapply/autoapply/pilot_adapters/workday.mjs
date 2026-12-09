@@ -77,6 +77,37 @@ function resolveWorkdaySpecificFact(field, atsFacts) {
   return null;
 }
 
+async function waitForWorkdayAuthTransition(page, currentWallType, { timeoutMs = 8000, preBodyText = '' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const errorRe = /already\s+(?:exists|registered)|invalid\s+(?:email|password|credentials)|password\s+must/i;
+  const hadPreError = errorRe.test(preBodyText);
+  while (Date.now() < deadline) {
+    const wall = await detectWorkdayAccountWall(page).catch(() => ({ detected: false, wallType: null }));
+    if (!wall.detected || wall.wallType !== currentWallType) {
+      return wall;
+    }
+    const hasError = await page.evaluate((skipStaticBody) => {
+      const errEls = [...document.querySelectorAll('[data-automation-id="errorMessage"], [role="alert"]')];
+      for (const el of errEls) {
+        if (el.getClientRects().length > 0) {
+          const st = getComputedStyle(el);
+          if (st.visibility !== 'hidden' && st.display !== 'none' && (el.textContent || '').trim().length > 0) {
+            return true;
+          }
+        }
+      }
+      if (skipStaticBody) return false;
+      const bodyText = (document.body?.innerText || '').slice(0, 4000);
+      return /already\s+(?:exists|registered)|invalid\s+(?:email|password|credentials)|password\s+must/i.test(bodyText);
+    }, hadPreError).catch(() => false);
+    if (hasError) {
+      return wall;
+    }
+    await page.waitForTimeout(150);
+  }
+  return detectWorkdayAccountWall(page).catch(() => ({ detected: false, wallType: null }));
+}
+
 async function detectWorkdayAccountWall(page) {
   return page.evaluate(() => {
     const isVisible = el => Boolean(
@@ -258,7 +289,7 @@ export async function run({
 
     await page.goto(command.jobUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.locator(
-      '[data-automation-id="adventureButton"], [data-automation-id="autofillWithResume"], [data-automation-id="SignInWithEmailButton"], [data-automation-id="signInContent"], [data-automation-id="createAccountHeading"], input[autocomplete="one-time-code"], [data-automation-id="bottom-navigation-next-button"], input[data-automation-id="file-upload-input-ref"]',
+      '[data-automation-id="adventureButton"], [data-automation-id="autofillWithResume"], [data-automation-id="SignInWithEmailButton"], [data-automation-id="signInContent"], [data-automation-id="createAccountHeading"], [data-automation-id="createAccountSubmitButton"], input[autocomplete="one-time-code"], [data-automation-id="bottom-navigation-next-button"], input[data-automation-id="file-upload-input-ref"]',
     ).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
 
     // Dismiss optional Workday cookie consent banner if present (non-blocking)
@@ -337,8 +368,9 @@ export async function run({
               '[data-automation-id="click_filter"][aria-label*="Sign In" i]:visible, [data-automation-id="signInSubmitButton"]:visible, button[type="submit"]:visible, button:has-text("Sign In"):visible',
             ).first();
             if (await signInBtn.isVisible().catch(() => false)) {
+              const preBodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
               await signInBtn.click({ force: true });
-              await page.waitForTimeout(400);
+              await waitForWorkdayAuthTransition(page, accountWall.wallType, { preBodyText });
             }
             const afterSignIn = await detectWorkdayAccountWall(page);
             if (!afterSignIn.detected) {
@@ -420,8 +452,9 @@ export async function run({
             '[data-automation-id="click_filter"][aria-label*="Create Account" i]:visible, [data-automation-id="createAccountSubmitButton"]:visible, button[type="submit"]:visible, [role="button"]:has-text("Create Account"):visible, button:has-text("Create Account"):visible',
           ).first();
           if (await createBtn.isVisible().catch(() => false)) {
+            const preBodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
             await createBtn.click({ force: true });
-            await page.waitForTimeout(400);
+            await waitForWorkdayAuthTransition(page, accountWall.wallType, { preBodyText });
           }
 
           const bodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
@@ -429,6 +462,15 @@ export async function run({
             if (!existingCred?.password) {
               await Promise.resolve(vault.remove(page.url(), candidateEmail)).catch(() => null);
               credentialStored = false;
+            } else {
+              const signInLink = page.locator(
+                '[data-automation-id="signInLink"]:visible, button:has-text("Sign In"):visible, a:has-text("Sign In"):visible',
+              ).first();
+              if (await signInLink.isVisible().catch(() => false)) {
+                await signInLink.click({ force: true });
+                await page.waitForTimeout(200);
+                continue;
+              }
             }
           } else {
             const afterCreate = await detectWorkdayAccountWall(page);

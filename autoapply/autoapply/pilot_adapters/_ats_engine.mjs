@@ -627,9 +627,12 @@ async function fillSingleAtsField(page, field, value) {
   const valStr = normalize(value);
 
   if (field.type === 'text' || field.type === 'textarea') {
-    await locator.first().fill(valStr);
+    const fillVal = (field.type === 'text' && field.inputType === 'number')
+      ? (valStr.replace(/(?<=\d),(?=\d)/g, '').match(/-?\d+(?:\.\d+)?/)?.[0] ?? valStr)
+      : valStr;
+    await locator.first().fill(fillVal);
     const readback = normalize(await locator.first().inputValue());
-    if (readback !== valStr) {
+    if (readback !== fillVal) {
       throw Error(`ATS field readback mismatch on "${field.label}"`);
     }
     return readback;
@@ -815,22 +818,32 @@ async function uploadIsolatedResume(page, resume, { resumeSelector = ['input[typ
     };
   }
 
-  if (detachedAfterUpload) {
-    const domConfirmed = await page.evaluate(({ name, pre }) => {
-      const isVis = (el) => Boolean(el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
-      const baseNoExt = name.replace(/\.[^.]+$/, '');
-      const isGeneric = /^(?:resume|cv|document|file|upload)$/i.test(baseNoExt);
-      const bodyText = (document.body?.innerText || '').toLowerCase();
-      if (!pre.hadExactName && bodyText.includes(name.toLowerCase())) {
-        return true;
-      }
-      if (!isGeneric && baseNoExt.length >= 4 && !pre.hadBaseNoExt && bodyText.includes(baseNoExt.toLowerCase())) {
-        return true;
-      }
-      const pillSelector = 'button[aria-label*="remove" i], button[aria-label*="delete" i], [data-testid*="remove" i], .uploaded-file, [class*="uploaded-file" i], [class*="file-pill" i]';
-      const visiblePills = [...document.querySelectorAll(pillSelector)].filter(isVis).length;
-      return visiblePills > pre.visiblePills;
-    }, { name: expectedName, pre: preUploadDom });
+  if (detachedAfterUpload || readback === null) {
+    const domConfirmed = await page.waitForFunction(
+      ({ name, expectedSize, pre, selectorList }) => {
+        const isVis = (el) => Boolean(el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
+        for (const sel of selectorList) {
+          try {
+            const inp = document.querySelector(sel);
+            if (inp && inp.files?.[0]?.name === name && inp.files?.[0]?.size === expectedSize) return true;
+          } catch {}
+        }
+        const baseNoExt = name.replace(/\.[^.]+$/, '');
+        const isGeneric = /^(?:resume|cv|document|file|upload)$/i.test(baseNoExt);
+        const bodyText = (document.body?.innerText || '').toLowerCase();
+        if (!pre.hadExactName && bodyText.includes(name.toLowerCase())) {
+          return true;
+        }
+        if (!isGeneric && baseNoExt.length >= 4 && !pre.hadBaseNoExt && bodyText.includes(baseNoExt.toLowerCase())) {
+          return true;
+        }
+        const pillSelector = 'button[aria-label*="remove" i], button[aria-label*="delete" i], [data-testid*="remove" i], .uploaded-file, [class*="uploaded-file" i], [class*="file-pill" i]';
+        const visiblePills = [...document.querySelectorAll(pillSelector)].filter(isVis).length;
+        return visiblePills > pre.visiblePills;
+      },
+      { name: expectedName, expectedSize: resume.buffer.length, pre: preUploadDom, selectorList: Array.isArray(resumeSelector) ? resumeSelector : [resumeSelector] },
+      { timeout: 5000, polling: 100 },
+    ).then(() => true).catch(() => false);
     if (domConfirmed) {
       return {
         fileName: expectedName,

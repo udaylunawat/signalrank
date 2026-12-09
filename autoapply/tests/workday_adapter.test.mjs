@@ -338,7 +338,7 @@ test('Workday adapter distinguishes create_account and email_otp walls and suppo
         <html>
           <body>
             <div id="create-account-wall" data-automation-id="createAccountHeading">
-              <h2>Create Account</h2>
+              <h2 data-automation-id="createAccountHeading">Create Account</h2>
               <button data-automation-id="createAccountSubmitButton" type="button">Create Account</button>
             </div>
             <div id="otp-wall" style="display:none">
@@ -1176,6 +1176,7 @@ test('Workday Unified Auth: SignInWithEmailButton -> createAccountLink -> click_
       context,
       ledgerPath: env.ledgerPath,
       credentialVault: vault,
+      profile: { email: 'ada@example.com' },
       command: {
         jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/ML-Engineer_R999',
         expectedTitle: 'ML Engineer',
@@ -1191,6 +1192,153 @@ test('Workday Unified Auth: SignInWithEmailButton -> createAccountLink -> click_
     });
     assert.equal(res.status, 'draft_ready');
     assert.equal(res.account_created, true);
+  } finally {
+    await context.close();
+  }
+});
+
+test('Workday adapter waits cleanly for async Create Account transition (>400ms) to wizard', async (t) => {
+  const env = makeEnv(t, { authorized: true });
+  const attachRoute = await startLoopback(t, (url) => {
+    if (url.href.includes('ML-Engineer_R888')) {
+      return {
+        status: 200,
+        body: `<html><body>
+          <div id="wall">
+            <h2 data-automation-id="createAccountHeading">Create Account</h2>
+            <input data-automation-id="email" type="email" />
+            <input data-automation-id="password" type="password" />
+            <input data-automation-id="verifyPassword" type="password" />
+            <input data-automation-id="createAccountCheckbox" type="checkbox" />
+            <button data-automation-id="createAccountSubmitButton" type="button">Create Account</button>
+          </div>
+          <div id="wizard" style="display:none">
+            <h2>My Information</h2>
+            <input data-automation-id="legalNameSection_firstName" type="text" />
+            <input data-automation-id="legalNameSection_lastName" type="text" />
+            <input data-automation-id="email" type="email" />
+            <input data-automation-id="resume-upload-input" type="file" />
+            <button data-automation-id="bottom-navigation-next-button" type="button">Submit</button>
+          </div>
+          <script>
+            document.querySelector('[data-automation-id="createAccountSubmitButton"]').addEventListener('click', () => {
+              setTimeout(() => {
+                document.getElementById('wall').style.display = 'none';
+                document.getElementById('wizard').style.display = 'block';
+              }, 600);
+            });
+          </script>
+        </body></html>`,
+      };
+    }
+    return { status: 200, body: '<h1>Done</h1>' };
+  });
+
+  const context = await sharedBrowser.newContext();
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  const vault = createMemoryCredentialVault();
+  try {
+    const res = await runWorkday({
+      context,
+      ledgerPath: env.ledgerPath,
+      credentialVault: vault,
+      profile: { email: 'ada@example.com' },
+      command: {
+        jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/ML-Engineer_R888',
+        expectedTitle: 'ML Engineer',
+        atsMode: 'draft',
+        leaveDraftOpen: true,
+        execute: true,
+        allowAccountCreation: true,
+        batchId: env.batchId,
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+        simplifyMode: 'off',
+      },
+    });
+    assert.equal(res.status, 'draft_ready');
+    assert.equal(res.account_created, true);
+  } finally {
+    await context.close();
+  }
+});
+
+test('Workday adapter falls back to signInLink and auto-signs in when vault credential exists and Create Account says already exists', async (t) => {
+  const env = makeEnv(t, { authorized: true });
+  const attachRoute = await startLoopback(t, (url) => {
+    if (url.href.includes('ML-Engineer_R777')) {
+      return {
+        status: 200,
+        body: `<html><body>
+          <div id="create_wall">
+            <h2 data-automation-id="createAccountHeading">Create Account</h2>
+            <input data-automation-id="email" type="email" />
+            <input data-automation-id="password" type="password" />
+            <input data-automation-id="verifyPassword" type="password" />
+            <input data-automation-id="createAccountCheckbox" type="checkbox" />
+            <button data-automation-id="createAccountSubmitButton" type="button">Create Account</button>
+            <div id="err" style="display:none">An account with this email already exists.</div>
+            <a data-automation-id="signInLink" href="#signin" style="display:none">Sign In</a>
+          </div>
+          <div id="signin_wall" style="display:none">
+            <h2>Sign In</h2>
+            <input data-automation-id="email" type="email" />
+            <input data-automation-id="password" type="password" />
+            <button data-automation-id="signInSubmitButton" type="button">Sign In</button>
+          </div>
+          <div id="wizard" style="display:none">
+            <h2>My Information</h2>
+            <input data-automation-id="legalNameSection_firstName" type="text" />
+            <input data-automation-id="legalNameSection_lastName" type="text" />
+            <input data-automation-id="email" type="email" />
+            <input data-automation-id="resume-upload-input" type="file" />
+            <button data-automation-id="bottom-navigation-next-button" type="button">Submit</button>
+          </div>
+          <script>
+            document.querySelector('[data-automation-id="createAccountSubmitButton"]').addEventListener('click', () => {
+              document.getElementById('err').style.display = 'block';
+              document.querySelector('[data-automation-id="signInLink"]').style.display = 'inline';
+            });
+            document.querySelector('[data-automation-id="signInLink"]').addEventListener('click', (e) => {
+              e.preventDefault();
+              document.getElementById('create_wall').style.display = 'none';
+              document.getElementById('signin_wall').style.display = 'block';
+            });
+            document.querySelector('[data-automation-id="signInSubmitButton"]').addEventListener('click', () => {
+              document.getElementById('signin_wall').style.display = 'none';
+              document.getElementById('wizard').style.display = 'block';
+            });
+          </script>
+        </body></html>`,
+      };
+    }
+    return { status: 200, body: '<h1>Done</h1>' };
+  });
+
+  const context = await sharedBrowser.newContext();
+  await attachRoute(context, ['acme.wd5.myworkdayjobs.com']);
+  const vault = createMemoryCredentialVault();
+  await vault.set('https://acme.wd5.myworkdayjobs.com', 'asha.test@example.invalid', 'StoredPass!123');
+  try {
+    const res = await runWorkday({
+      context,
+      ledgerPath: env.ledgerPath,
+      credentialVault: vault,
+      command: {
+        jobUrl: 'https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/ML-Engineer_R777',
+        expectedTitle: 'ML Engineer',
+        atsMode: 'draft',
+        leaveDraftOpen: true,
+        execute: true,
+        allowAccountCreation: true,
+        batchId: env.batchId,
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+        simplifyMode: 'off',
+      },
+    });
+    assert.equal(res.status, 'draft_ready');
+    assert.equal(res.auto_signed_in, true);
   } finally {
     await context.close();
   }

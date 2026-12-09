@@ -439,7 +439,7 @@ function createMacosKeychainStore({ execFileSyncFn }) {
             `autoapply-ats:${host}`,
             '-w',
           ],
-          { encoding: 'utf8' }
+          { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }
         );
         const password = String(out ?? '').replace(/\r?\n$/, '');
         return password.length > 0 ? password : null;
@@ -483,7 +483,7 @@ function createMacosKeychainStore({ execFileSyncFn }) {
             '-l',
             `autoapply-ats:${host}`,
           ],
-          { encoding: 'utf8' }
+          { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }
         );
         return true;
       } catch {
@@ -600,7 +600,7 @@ function createLinuxSecretServiceStore({ pilotDir, env, execFileSyncFn }) {
         const out = execFileSyncFn(
           'secret-tool',
           ['lookup', 'service', 'autoapply-ats', 'host', host, 'account', email],
-          { encoding: 'utf8' }
+          { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }
         );
         const password = String(out ?? '').replace(/\r?\n$/, '');
         if (password.length > 0) return password;
