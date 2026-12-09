@@ -707,7 +707,7 @@ test('Hirist, Cutshort, and Instahyre support external company portal handoffs a
     if (url.hostname === 'www.instahyre.com' && url.pathname === '/candidate/profile/') {
       return { body: '<p>Asha Test</p><p>asha.test@example.invalid</p>' };
     }
-    if (url.hostname === 'www.instahyre.com' && url.pathname === '/job-778899-ext-role/') {
+    if (url.hostname === 'www.instahyre.com' && (url.pathname === '/job-778899-ext-role' || url.pathname === '/job-778899-ext-role/')) {
       return { body: '<h1>Instahyre External Role</h1><a href="https://apply.workable.com/instaco/j/ZZZ123/">Apply on company site</a>' };
     }
     return { status: 404, body: 'Not found' };
