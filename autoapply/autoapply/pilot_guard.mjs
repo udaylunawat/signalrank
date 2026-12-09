@@ -434,14 +434,131 @@ export function recordReconciliation(ledgerPath, {
   });
 }
 
+const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/;
+const DMY_DATE_RE = /^(\d{2})[-/](\d{2})[-/](\d{4})$/;
+
+function _parseCalendarDateParts(value) {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    if (!Number.isFinite(ms)) return null;
+    return {
+      year: value.getUTCFullYear(),
+      month: value.getUTCMonth() + 1,
+      day: value.getUTCDate(),
+    };
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  let year;
+  let month;
+  let day;
+  const isoMatch = ISO_DATE_PREFIX_RE.exec(trimmed);
+  if (isoMatch) {
+    year = Number(isoMatch[1]);
+    month = Number(isoMatch[2]);
+    day = Number(isoMatch[3]);
+  } else {
+    const dmyMatch = DMY_DATE_RE.exec(trimmed);
+    if (!dmyMatch) return null;
+    day = Number(dmyMatch[1]);
+    month = Number(dmyMatch[2]);
+    year = Number(dmyMatch[3]);
+  }
+
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { year, month, day };
+}
+
+export function normalizeDateToIso(value) {
+  const parts = _parseCalendarDateParts(value);
+  if (!parts) return null;
+  const mm = String(parts.month).padStart(2, '0');
+  const dd = String(parts.day).padStart(2, '0');
+  return `${parts.year}-${mm}-${dd}`;
+}
+
+export function formatDateDdMmYyyy(value) {
+  const parts = _parseCalendarDateParts(value);
+  if (!parts) return null;
+  const mm = String(parts.month).padStart(2, '0');
+  const dd = String(parts.day).padStart(2, '0');
+  return `${dd}-${mm}-${parts.year}`;
+}
+
+export const CANDIDATE_FACT_FIELDS = Object.freeze([
+  'first_name',
+  'last_name',
+  'phone',
+  'mobile',
+  'city',
+  'country',
+  'current_company',
+  'current_employer',
+  'current_title',
+  'target_role',
+  'college',
+  'highest_degree',
+  'graduation_year',
+  'linkedin_url',
+  'github_url',
+  'portfolio_url',
+  'website_url',
+  'current_ctc_lpa',
+  'fixed_ctc_lpa',
+  'variable_ctc_lpa',
+  'expected_ctc_lpa',
+  'ctc_negotiable',
+  'holding_offer',
+  'offer_ctc_lpa',
+  'notice_days',
+  'notice_period_label',
+  'notice_negotiable',
+  'min_negotiable_notice_days',
+  'serving_notice',
+  'notice_end_date',
+  'employment_status',
+  'experience_years',
+  'total_experience_years',
+  'relevant_experience_years',
+  'skill_experience_years',
+  'preferred_locations',
+  'relocation_cities',
+  'willing_to_relocate',
+  'work_mode',
+  'shift_flexible',
+  'work_authorization',
+  'requires_sponsorship',
+  'bgv_consent',
+  'eeo_default_decline',
+  'application_source',
+  'previously_worked_here',
+  'onboarding_completed_at',
+]);
+
 const NUMERIC_OR_STRING_FACT_FIELDS = new Set([
   'current_ctc_lpa',
   'fixed_ctc_lpa',
   'variable_ctc_lpa',
   'expected_ctc_lpa',
+  'offer_ctc_lpa',
   'notice_days',
+  'min_negotiable_notice_days',
   'experience_years',
+  'total_experience_years',
   'relevant_experience_years',
+  'graduation_year',
 ]);
 const ARRAY_FACT_FIELDS = new Set(['relocation_cities', 'preferred_locations']);
 const CUTSHORT_PREF_FIELDS = [
@@ -456,12 +573,14 @@ const CUTSHORT_PREF_FIELDS = [
   'linkedin_url',
   'achievements',
   'intro_message',
+  'profile_accuracy_user_confirmed',
 ];
 const CUTSHORT_NUMERIC_FIELDS = new Set([
   'current_salary_lpa',
   'desired_salary_lpa',
   'notice_period_days',
 ]);
+const CUTSHORT_BOOL_FIELDS = new Set(['profile_accuracy_user_confirmed']);
 const FACT_TO_CUTSHORT_MAP = [
   ['city', 'current_city'],
   ['current_ctc_lpa', 'current_salary_lpa'],
@@ -565,6 +684,17 @@ function applyFactField(target, key, rawVal) {
     else target[key] = map;
     return;
   }
+  if (key === 'notice_end_date') {
+    const iso = normalizeDateToIso(rawVal);
+    if (iso) {
+      target[key] = iso;
+    } else if (typeof rawVal === 'string' && rawVal.trim()) {
+      target[key] = rawVal.trim();
+    } else {
+      delete target[key];
+    }
+    return;
+  }
   if (NUMERIC_OR_STRING_FACT_FIELDS.has(key)) {
     const val = normalizeNumericOrString(rawVal);
     if (val === null) delete target[key];
@@ -597,8 +727,34 @@ function applyFactField(target, key, rawVal) {
 
 function applyCutshortField(cutshort, field, rawVal) {
   if (rawVal === undefined) return;
+  if (CUTSHORT_BOOL_FIELDS.has(field)) {
+    if (rawVal === null || rawVal === '') {
+      delete cutshort[field];
+    } else if (typeof rawVal === 'boolean') {
+      cutshort[field] = rawVal;
+    } else if (typeof rawVal === 'string') {
+      const lowered = rawVal.trim().toLowerCase();
+      if (lowered === 'true' || lowered === 'yes' || lowered === '1') cutshort[field] = true;
+      else if (lowered === 'false' || lowered === 'no' || lowered === '0') cutshort[field] = false;
+      else delete cutshort[field];
+    } else {
+      cutshort[field] = Boolean(rawVal);
+    }
+    return;
+  }
   if (rawVal === null || (typeof rawVal === 'string' && rawVal.trim() === '')) {
     delete cutshort[field];
+    return;
+  }
+  if (field === 'notice_end_date') {
+    const formatted = formatDateDdMmYyyy(rawVal);
+    if (formatted) {
+      cutshort[field] = formatted;
+    } else {
+      const trimmed = String(rawVal).trim();
+      if (!trimmed) delete cutshort[field];
+      else cutshort[field] = trimmed;
+    }
     return;
   }
   if (CUTSHORT_NUMERIC_FIELDS.has(field)) {
@@ -737,6 +893,8 @@ function applyPreferencesToLedger(ledger, {
   cutshortPreferences,
   jobFilters,
   rateProfile,
+  onboardingCompleted,
+  onboarding_completed,
   now,
 }) {
   if (typeof candidate === 'string' && candidate.trim()) {
@@ -754,6 +912,11 @@ function applyPreferencesToLedger(ledger, {
     for (const [key, rawVal] of Object.entries(candidateFacts)) {
       applyFactField(ledger.candidate_facts, key, rawVal);
     }
+  }
+  if (onboardingCompleted === true || onboarding_completed === true) {
+    ledger.candidate_facts.onboarding_completed_at = now;
+  } else if (onboardingCompleted === false || onboarding_completed === false) {
+    delete ledger.candidate_facts.onboarding_completed_at;
   }
 
   const hasCutshortInput = cutshortPreferences && typeof cutshortPreferences === 'object' && !Array.isArray(cutshortPreferences);
@@ -822,6 +985,8 @@ export function updateCandidatePreferences(ledgerPath, {
   cutshortPreferences,
   jobFilters,
   rateProfile,
+  onboardingCompleted,
+  onboarding_completed,
   now = new Date().toISOString(),
 } = {}) {
   return mutate(ledgerPath, ledger => applyPreferencesToLedger(ledger, {
@@ -831,6 +996,8 @@ export function updateCandidatePreferences(ledgerPath, {
     cutshortPreferences,
     jobFilters,
     rateProfile,
+    onboardingCompleted,
+    onboarding_completed,
     now,
   }));
 }
@@ -1665,4 +1832,187 @@ export function isHostAllowedForSite(
     return { allowed: true, host, reason: 'allowed_portal_host' };
   }
   return { allowed: false, host, reason: 'external_host_blocked' };
+}
+
+// --- Per-Portal Onboarding Readiness Engine ---
+
+const DEFAULT_READINESS_SITES = Object.freeze(['naukri', 'cutshort', 'hirist', 'instahyre', 'ats']);
+
+function _hasFactValue(val) {
+  if (val === null || val === undefined) return false;
+  if (typeof val === 'number') return Number.isFinite(val);
+  if (typeof val === 'boolean') return true;
+  if (typeof val === 'string') return val.trim().length > 0;
+  if (Array.isArray(val)) return val.some(item => _hasFactValue(item));
+  if (typeof val === 'object') return Object.keys(val).length > 0;
+  return false;
+}
+
+function _isAffirmative(val) {
+  if (val === true) return true;
+  if (typeof val !== 'string') return false;
+  return /^(?:yes|y|true|1)$/i.test(val.trim());
+}
+
+/**
+ * Compute per-portal and overall onboarding readiness for AutoApply.
+ * Evaluates conditional notice/LWD rules, Cutshort accuracy consent, and ATS contact requirements.
+ */
+export function computePortalReadiness(ledger, sites = DEFAULT_READINESS_SITES) {
+  const safeLedger = ledger && typeof ledger === 'object' && !Array.isArray(ledger) ? ledger : {};
+  const facts = safeLedger.candidate_facts && typeof safeLedger.candidate_facts === 'object' && !Array.isArray(safeLedger.candidate_facts)
+    ? safeLedger.candidate_facts
+    : {};
+  const cutshort = safeLedger.sites?.cutshort && typeof safeLedger.sites.cutshort === 'object' && !Array.isArray(safeLedger.sites.cutshort)
+    ? safeLedger.sites.cutshort
+    : {};
+
+  const siteList = Array.isArray(sites) && sites.length > 0
+    ? [...new Set(sites.map(s => String(s ?? '').trim().toLowerCase()).filter(Boolean))]
+    : [...DEFAULT_READINESS_SITES];
+
+  const servingNotice = _isAffirmative(facts.serving_notice);
+  const willingRelocate = _isAffirmative(facts.willing_to_relocate);
+  const hasNoticeEndDate = Boolean(
+    normalizeDateToIso(facts.notice_end_date) || normalizeDateToIso(cutshort.notice_end_date),
+  );
+  const hasNoticeDaysOrLabel =
+    _hasFactValue(facts.notice_days) ||
+    _hasFactValue(facts.notice_period_label) ||
+    _hasFactValue(cutshort.notice_period_days) ||
+    _hasFactValue(cutshort.notice_period_label);
+
+  const checkFact = key => {
+    switch (key) {
+      case 'candidate':
+        return _hasFactValue(safeLedger.candidate);
+      case 'email':
+        return _hasFactValue(safeLedger.email);
+      case 'current_ctc_lpa':
+        return _hasFactValue(facts.current_ctc_lpa) || _hasFactValue(cutshort.current_salary_lpa);
+      case 'fixed_ctc_lpa':
+        return _hasFactValue(facts.fixed_ctc_lpa);
+      case 'expected_ctc_lpa':
+        return _hasFactValue(facts.expected_ctc_lpa) || _hasFactValue(cutshort.desired_salary_lpa);
+      case 'notice_end_date':
+        return hasNoticeEndDate;
+      case 'notice_days':
+        return hasNoticeDaysOrLabel;
+      case 'city':
+        return _hasFactValue(facts.city) || _hasFactValue(cutshort.current_city);
+      case 'experience_years':
+        return _hasFactValue(facts.experience_years) || _hasFactValue(facts.total_experience_years);
+      case 'employment_status':
+        return _hasFactValue(facts.employment_status) || _hasFactValue(cutshort.employment_status);
+      case 'cutshort.profile_accuracy_user_confirmed':
+        return cutshort.profile_accuracy_user_confirmed === true;
+      case 'phone':
+        return _hasFactValue(facts.phone) || _hasFactValue(facts.mobile);
+      case 'linkedin_url':
+        return _hasFactValue(facts.linkedin_url) || _hasFactValue(cutshort.linkedin_url);
+      case 'current_company':
+        return _hasFactValue(facts.current_company) || _hasFactValue(facts.current_employer);
+      case 'current_title':
+        return _hasFactValue(facts.current_title) || _hasFactValue(facts.current_role);
+      case 'preferred_locations':
+        return _hasFactValue(facts.preferred_locations);
+      case 'willing_to_relocate':
+        return _hasFactValue(facts.willing_to_relocate);
+      case 'relocation_cities':
+        return _hasFactValue(facts.relocation_cities);
+      case 'work_mode':
+        return _hasFactValue(facts.work_mode);
+      case 'skill_experience_years':
+        return _hasFactValue(facts.skill_experience_years);
+      case 'highest_degree':
+        return _hasFactValue(facts.highest_degree);
+      case 'work_authorization':
+        return _hasFactValue(facts.work_authorization);
+      case 'requires_sponsorship':
+        return _hasFactValue(facts.requires_sponsorship);
+      default:
+        return _hasFactValue(facts[key]);
+    }
+  };
+
+  const baseCritical = [
+    'candidate',
+    'email',
+    'current_ctc_lpa',
+    'fixed_ctc_lpa',
+    'expected_ctc_lpa',
+    servingNotice ? 'notice_end_date' : 'notice_days',
+    'city',
+    'experience_years',
+  ];
+
+  const baseRecommended = [
+    'phone',
+    'current_company',
+    'current_title',
+    'preferred_locations',
+    'willing_to_relocate',
+    ...(willingRelocate ? ['relocation_cities'] : []),
+    'work_mode',
+    'skill_experience_years',
+    'linkedin_url',
+    'highest_degree',
+    'work_authorization',
+    'requires_sponsorship',
+  ];
+
+  const portals = {};
+  const missingCriticalSet = new Set();
+  const missingRecommendedSet = new Set();
+  let sumScores = 0;
+
+  for (const site of siteList) {
+    const extraCritical = [];
+    if (site === 'cutshort') {
+      extraCritical.push('cutshort.profile_accuracy_user_confirmed', 'employment_status');
+    } else if (site === 'ats' || site === 'greenhouse' || site === 'lever' || site === 'ashby' || site === 'workday') {
+      extraCritical.push('phone', 'linkedin_url');
+    }
+
+    const criticalKeys = [...new Set([...baseCritical, ...extraCritical])];
+    const criticalSet = new Set(criticalKeys);
+    const recommendedKeys = baseRecommended.filter(k => !criticalSet.has(k));
+
+    const missing_critical = criticalKeys.filter(k => !checkFact(k));
+    const missing_recommended = recommendedKeys.filter(k => !checkFact(k));
+
+    for (const k of missing_critical) missingCriticalSet.add(k);
+    for (const k of missing_recommended) missingRecommendedSet.add(k);
+
+    const critRatio = criticalKeys.length > 0
+      ? (criticalKeys.length - missing_critical.length) / criticalKeys.length
+      : 1;
+    const recRatio = recommendedKeys.length > 0
+      ? (recommendedKeys.length - missing_recommended.length) / recommendedKeys.length
+      : 1;
+    const score_pct = Math.round((critRatio * 0.75 + recRatio * 0.25) * 100);
+    sumScores += score_pct;
+
+    portals[site] = {
+      score_pct,
+      ready: missing_critical.length === 0,
+      missing_critical,
+      missing_recommended,
+    };
+  }
+
+  const missing_critical_all = [...missingCriticalSet];
+  const missing_recommended_all = [...missingRecommendedSet].filter(k => !missingCriticalSet.has(k));
+  const overall_pct = siteList.length > 0 ? Math.round(sumScores / siteList.length) : 100;
+  const onboarding_completed = _hasFactValue(facts.onboarding_completed_at);
+  const is_ready_for_run = missing_critical_all.length === 0;
+
+  return {
+    overall_pct,
+    onboarding_completed,
+    is_ready_for_run,
+    portals,
+    missing_critical_all,
+    missing_recommended_all,
+  };
 }

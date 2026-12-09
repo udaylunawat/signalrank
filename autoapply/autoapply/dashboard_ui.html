@@ -537,6 +537,130 @@
       margin-bottom: 20px;
     }
 
+    .wizard-card {
+      margin-bottom: 20px;
+      border: 1px solid var(--primary);
+      box-shadow: var(--shadow-md);
+    }
+    .wizard-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .wizard-steps {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .wizard-step-tab {
+      text-align: left;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .wizard-step-tab.active {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+    .wizard-step-tab.done {
+      border-color: var(--success);
+      color: var(--success);
+    }
+    .wizard-step-pane {
+      display: none;
+    }
+    .wizard-step-pane.active {
+      display: block;
+    }
+    .wizard-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .notice-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .field-hint {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }
+    .field-hint.warn {
+      color: var(--warning);
+      font-weight: 600;
+    }
+    .field-hint.ok {
+      color: var(--success);
+      font-weight: 600;
+    }
+    .field-highlight {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--primary);
+      background: var(--primary-soft);
+    }
+    .readiness-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .readiness-card {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+    }
+    .readiness-card.ready {
+      border-color: #a7f3d0;
+      background: var(--success-soft);
+    }
+    .readiness-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12.5px;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+    .readiness-missing {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 6px;
+    }
+    .readiness-badge {
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: var(--warning-soft);
+      color: var(--warning);
+      font-weight: 600;
+    }
+    @media (max-width: 980px) {
+      .wizard-steps, .readiness-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
     .toolbar {
       display: flex;
       flex-wrap: wrap;
@@ -853,6 +977,7 @@
             <p class="page-subtitle">Stored atomically in pilot-ledger.json for portal form auto-fill</p>
           </div>
           <div class="header-actions">
+            <button class="btn" id="togglePrefsViewModeBtn" type="button">Guided 4-Step Wizard</button>
             <button class="btn" id="exportProfileBtn" type="button">Export JSON</button>
             <button class="btn" id="importProfileBtn" type="button">Import JSON</button>
             <input type="file" id="importProfileFile" accept="application/json,.json" hidden />
@@ -863,7 +988,313 @@
         <div class="card" id="firstRunOnboardingBanner" style="display:none; margin-bottom:18px; border-left:4px solid var(--warning); background:var(--warning-soft);">
           <div style="font-weight:700; font-size:14px; margin-bottom:4px;">First-Run Setup — Confirm Your Verified Profile</div>
           <div style="font-size:13px; color:var(--text-muted);">
-            Confirm your Full Name, Email, and core facts (CTC, notice period, city, experience) below, then click <strong>Save Preferences</strong> to continue. AutoApply never invents candidate facts from your résumé.
+            Confirm your Full Name, Email, and core non-resume facts (CTC split, Serving Notice / Last Working Day, locations, experience) below so AutoApply runs smoothly without mid-run pauses. AutoApply never invents candidate facts from your résumé.
+          </div>
+        </div>
+
+        <!-- 4-STEP GUIDED ONBOARDING WIZARD -->
+        <div class="card wizard-card" id="onboardingWizard" style="display:none;">
+          <div class="wizard-header">
+            <div>
+              <div style="font-weight:700; font-size:15px;">Guided Onboarding Wizard (4 Quick Steps)</div>
+              <div style="font-size:12.5px; color:var(--text-muted);">Capture key non-resume facts upfront — LWD, CTC split, notice period, locations, and portal consent.</div>
+            </div>
+            <button class="btn btn-sm" id="wizardSwitchAllFieldsBtn" type="button">All Fields View</button>
+          </div>
+
+          <div class="wizard-steps" role="tablist" aria-label="Onboarding steps">
+            <button class="wizard-step-tab active" type="button" data-wiz-step="1">1. Identity &amp; Links</button>
+            <button class="wizard-step-tab" type="button" data-wiz-step="2">2. Compensation &amp; Notice/LWD</button>
+            <button class="wizard-step-tab" type="button" data-wiz-step="3">3. Location &amp; Work Auth</button>
+            <button class="wizard-step-tab" type="button" data-wiz-step="4">4. Experience, Filters &amp; Readiness</button>
+          </div>
+
+          <div class="wizard-step-pane active" id="wizPane1" data-wiz-pane="1">
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="wizCandidate">Full Name *</label>
+                <input type="text" id="wizCandidate" data-sync-pref="prefCandidate" />
+              </div>
+              <div class="field">
+                <label for="wizEmail">Email *</label>
+                <input type="email" id="wizEmail" data-sync-pref="prefEmail" />
+              </div>
+              <div class="field">
+                <label for="wizPhone">Phone / WhatsApp</label>
+                <input type="text" id="wizPhone" data-sync-pref="prefPhone" placeholder="+91 9876543210" />
+              </div>
+              <div class="field">
+                <label for="wizCurrentTitle">Current Title / Designation</label>
+                <input type="text" id="wizCurrentTitle" data-sync-pref="prefCurrentTitle" placeholder="Senior SDET" />
+              </div>
+              <div class="field">
+                <label for="wizCurrentCompany">Current Company</label>
+                <input type="text" id="wizCurrentCompany" data-sync-pref="prefCurrentCompany" />
+              </div>
+              <div class="field">
+                <label for="wizTargetRole">Target Role (Default Search)</label>
+                <input type="text" id="wizTargetRole" data-sync-pref="prefTargetRole" placeholder="Staff SDET / QA Automation" />
+              </div>
+              <div class="field">
+                <label for="wizLinkedin">LinkedIn URL</label>
+                <input type="text" id="wizLinkedin" data-sync-pref="prefLinkedin" placeholder="https://linkedin.com/in/..." />
+              </div>
+              <div class="field">
+                <label for="wizGithub">GitHub URL</label>
+                <input type="text" id="wizGithub" data-sync-pref="prefGithub" placeholder="https://github.com/..." />
+              </div>
+              <div class="field">
+                <label for="wizPortfolio">Portfolio / Website URL</label>
+                <input type="text" id="wizPortfolio" data-sync-pref="prefPortfolio" placeholder="https://..." />
+              </div>
+            </div>
+          </div>
+
+          <div class="wizard-step-pane" id="wizPane2" data-wiz-pane="2">
+            <div class="form-grid-3" style="margin-bottom:14px;">
+              <div class="field">
+                <label for="wizCurrentCtc">Current Total CTC (LPA) *</label>
+                <input type="text" id="wizCurrentCtc" data-sync-pref="prefCurrentCtc" placeholder="e.g. 24" />
+              </div>
+              <div class="field">
+                <label for="wizFixedCtc">Fixed / Base CTC (LPA) *</label>
+                <input type="text" id="wizFixedCtc" data-sync-pref="prefFixedCtc" placeholder="e.g. 21" />
+              </div>
+              <div class="field">
+                <label for="wizVariableCtc">Variable / Bonus CTC (LPA)</label>
+                <input type="text" id="wizVariableCtc" data-sync-pref="prefVariableCtc" placeholder="e.g. 3" />
+                <div class="field-hint" id="wizCtcSumHint"></div>
+              </div>
+              <div class="field">
+                <label for="wizExpectedCtc">Expected CTC (LPA) *</label>
+                <input type="text" id="wizExpectedCtc" data-sync-pref="prefExpectedCtc" placeholder="e.g. 32" />
+              </div>
+              <div class="field">
+                <label for="wizCtcNegotiable">CTC Negotiable?</label>
+                <select id="wizCtcNegotiable" data-sync-pref="prefCtcNegotiable">
+                  <option value="">Select...</option>
+                  <option value="Yes">Yes</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wizHoldingOffer">Currently Holding an Offer?</label>
+                <select id="wizHoldingOffer" data-sync-pref="prefHoldingOffer">
+                  <option value="">Select...</option>
+                  <option value="No">No</option>
+                  <option value="Yes">Yes</option>
+                </select>
+              </div>
+              <div class="field" id="wizOfferCtcWrap" style="display:none;">
+                <label for="wizOfferCtc">Competing Offer CTC (LPA)</label>
+                <input type="text" id="wizOfferCtc" data-sync-pref="prefOfferCtc" placeholder="e.g. 30" />
+              </div>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="wizServingNotice">Currently Serving Notice? *</label>
+                <select id="wizServingNotice" data-sync-pref="prefServingNotice">
+                  <option value="">Select...</option>
+                  <option value="No">No</option>
+                  <option value="Yes">Yes</option>
+                </select>
+              </div>
+              <div class="field" id="wizLwdWrap">
+                <label for="wizLastWorkingDay">Last Working Day (LWD)</label>
+                <input type="date" id="wizLastWorkingDay" data-sync-pref="prefLastWorkingDay" />
+                <div class="field-hint" id="wizLwdRemainingHint"></div>
+              </div>
+              <div class="field" id="wizNoticePillsWrap">
+                <label for="wizNoticeDays">Notice Period (Days)</label>
+                <input type="number" id="wizNoticeDays" min="0" data-sync-pref="prefNoticeDays" />
+                <div class="notice-pills" id="wizNoticePills">
+                  <button type="button" class="chip-btn notice-pill-btn" data-days="0" data-label="Immediate">Immediate (0d)</button>
+                  <button type="button" class="chip-btn notice-pill-btn" data-days="15" data-label="15 days">15d</button>
+                  <button type="button" class="chip-btn notice-pill-btn" data-days="30" data-label="30 days">30d</button>
+                  <button type="button" class="chip-btn notice-pill-btn" data-days="60" data-label="60 days">60d</button>
+                  <button type="button" class="chip-btn notice-pill-btn" data-days="90" data-label="90 days">90d</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="wizNoticeLabel">Notice Period Label</label>
+                <input type="text" id="wizNoticeLabel" data-sync-pref="prefNoticeLabel" placeholder="Immediate, 30 days, 2 months" />
+              </div>
+              <div class="field">
+                <label for="wizNoticeNegotiable">Notice Negotiable / Buyout?</label>
+                <select id="wizNoticeNegotiable" data-sync-pref="prefNoticeNegotiable">
+                  <option value="">Select...</option>
+                  <option value="Yes">Yes</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wizMinNegotiableNoticeDays">Min Negotiable Notice (Days)</label>
+                <input type="number" id="wizMinNegotiableNoticeDays" min="0" data-sync-pref="prefMinNegotiableNoticeDays" placeholder="e.g. 15" />
+              </div>
+            </div>
+          </div>
+
+          <div class="wizard-step-pane" id="wizPane3" data-wiz-pane="3">
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="wizCity">Current City *</label>
+                <input type="text" id="wizCity" data-sync-pref="prefCity" placeholder="Bengaluru" />
+              </div>
+              <div class="field">
+                <label for="wizCountry">Country</label>
+                <input type="text" id="wizCountry" data-sync-pref="prefCountry" placeholder="India" />
+              </div>
+              <div class="field">
+                <label for="wizPreferredLocations">Preferred Locations (comma-separated)</label>
+                <input type="text" id="wizPreferredLocations" data-sync-pref="prefPreferredLocations" placeholder="Bengaluru, Pune, Remote" />
+              </div>
+              <div class="field">
+                <label for="wizWillingRelocate">Willing to Relocate?</label>
+                <select id="wizWillingRelocate" data-sync-pref="prefWillingRelocate">
+                  <option value="">Select...</option>
+                  <option value="Yes">Yes</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
+              <div class="field" id="wizRelocationCitiesWrap">
+                <label for="wizRelocationCities">Relocation Cities (comma-separated)</label>
+                <input type="text" id="wizRelocationCities" data-sync-pref="prefRelocationCities" placeholder="Hyderabad, Gurugram" />
+              </div>
+              <div class="field">
+                <label for="wizWorkMode">Work Mode Preference</label>
+                <select id="wizWorkMode" data-sync-pref="prefWorkMode">
+                  <option value="">Select...</option>
+                  <option value="Remote">Remote</option>
+                  <option value="Hybrid">Hybrid</option>
+                  <option value="Onsite">Onsite</option>
+                  <option value="Flexible">Flexible</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wizShiftFlexible">Shift Flexible?</label>
+                <select id="wizShiftFlexible" data-sync-pref="prefShiftFlexible">
+                  <option value="">Select...</option>
+                  <option value="Yes">Yes</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wizWorkAuth">Work Authorization</label>
+                <input type="text" id="wizWorkAuth" data-sync-pref="prefWorkAuth" placeholder="Authorized to work in India" />
+              </div>
+              <div class="field">
+                <label for="wizRequiresSponsorship">Requires Visa Sponsorship?</label>
+                <select id="wizRequiresSponsorship" data-sync-pref="prefRequiresSponsorship">
+                  <option value="">Select...</option>
+                  <option value="No">No</option>
+                  <option value="Yes">Yes</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wizBgvConsent">Background Verification (BGV) Consent</label>
+                <select id="wizBgvConsent" data-sync-pref="prefBgvConsent">
+                  <option value="">Leave unset (ask me)</option>
+                  <option value="Yes">Yes</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="wizard-step-pane" id="wizPane4" data-wiz-pane="4">
+            <div class="form-grid-3" style="margin-bottom:14px;">
+              <div class="field">
+                <label for="wizTotalExp">Total Experience (Years) *</label>
+                <input type="text" id="wizTotalExp" data-sync-pref="prefTotalExp" placeholder="e.g. 6" />
+              </div>
+              <div class="field">
+                <label for="wizRelevantExp">Relevant Experience (Years)</label>
+                <input type="text" id="wizRelevantExp" data-sync-pref="prefRelevantExp" placeholder="e.g. 5" />
+              </div>
+              <div class="field">
+                <label for="wizHighestDegree">Highest Degree</label>
+                <input type="text" id="wizHighestDegree" data-sync-pref="prefHighestDegree" placeholder="B.Tech / M.Tech / MCA" />
+              </div>
+              <div class="field">
+                <label for="wizGraduationYear">Graduation Year</label>
+                <input type="text" id="wizGraduationYear" data-sync-pref="prefGraduationYear" placeholder="2019" />
+              </div>
+              <div class="field">
+                <label for="wizCollege">College / University</label>
+                <input type="text" id="wizCollege" data-sync-pref="prefCollege" />
+              </div>
+              <div class="field">
+                <label for="wizEmploymentStatus">Employment Status (Cutshort)</label>
+                <input type="text" id="wizEmploymentStatus" data-sync-pref="prefEmploymentStatus" placeholder="Employed / Serving Notice / Immediate" />
+              </div>
+              <div class="field">
+                <label for="wizMinSalaryLpa">Min Salary Floor (LPA)</label>
+                <input type="number" id="wizMinSalaryLpa" min="0" step="0.5" data-sync-pref="prefMinSalaryLpa" />
+              </div>
+              <div class="field">
+                <label for="wizMaxAgeHours">Max Posting Age (Hours)</label>
+                <input type="number" id="wizMaxAgeHours" min="0" step="1" data-sync-pref="prefMaxAgeHours" />
+              </div>
+              <div class="field">
+                <label for="wizExcludedCompanies">Excluded Companies</label>
+                <input type="text" id="wizExcludedCompanies" data-sync-pref="prefExcludedCompanies" />
+              </div>
+            </div>
+
+            <div class="form-grid" style="margin-bottom:14px;">
+              <div class="field">
+                <label class="toggle-row" for="wizCutshortAccuracyConfirmed" style="margin-top:0; padding-top:0; border-top:none;">
+                  <input type="checkbox" id="wizCutshortAccuracyConfirmed" data-sync-pref="prefCutshortAccuracyConfirmed" />
+                  <span><strong>Cutshort Declaration:</strong> I confirm my profile details are accurate</span>
+                </label>
+                <label class="toggle-row" for="wizAllowUndisclosedSalary" style="margin-top:8px; padding-top:8px;">
+                  <input type="checkbox" id="wizAllowUndisclosedSalary" data-sync-pref="prefAllowUndisclosedSalary" />
+                  <span>Allow jobs with undisclosed salary</span>
+                </label>
+              </div>
+              <div class="field">
+                <label class="toggle-row" for="wizDirectOnly" style="margin-top:0; padding-top:0; border-top:none;">
+                  <input type="checkbox" id="wizDirectOnly" data-sync-pref="prefDirectOnly" />
+                  <span>Direct-Only Apply (block external ATS redirects)</span>
+                </label>
+                <label class="toggle-row" for="wizRequireExactTs" style="margin-top:8px; padding-top:8px;">
+                  <input type="checkbox" id="wizRequireExactTs" data-sync-pref="prefRequireExactTs" />
+                  <span>Require Exact Publication Timestamp</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-grid" style="margin-bottom:14px;">
+              <div class="field">
+                <label for="wizAchievements">Achievements (Cutshort)</label>
+                <textarea id="wizAchievements" data-sync-pref="prefAchievements" rows="2" placeholder="Key verified achievements from your résumé"></textarea>
+              </div>
+              <div class="field">
+                <label for="wizIntroMessage">Intro Message (Cutshort)</label>
+                <textarea id="wizIntroMessage" data-sync-pref="prefIntroMessage" rows="2" placeholder="Brief recruiter intro message"></textarea>
+              </div>
+            </div>
+
+            <div style="border-top:1px solid var(--border); padding-top:12px;">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                <div style="font-weight:700; font-size:13.5px;">Per-Portal Readiness Meter</div>
+                <span class="pill pill-primary" id="portalReadinessOverallPill">0% Ready</span>
+              </div>
+              <div id="portalReadinessMeter" class="readiness-grid"></div>
+            </div>
+          </div>
+
+          <div class="wizard-footer">
+            <div style="display:flex; align-items:center; gap:8px;">
+              <button class="btn" id="wizPrevBtn" type="button">Back</button>
+              <span id="wizStepIndicator" style="font-size:12.5px; color:var(--text-muted);">Step 1 of 4</span>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+              <button class="btn btn-primary" id="wizNextBtn" type="button">Next Step →</button>
+              <button class="btn" id="wizSkipOptionalBtn" type="button" style="display:none;">Skip Optional &amp; Start Anyway</button>
+              <button class="btn btn-primary" id="wizConfirmStartBtn" type="button" style="display:none;">Confirm &amp; Start</button>
+            </div>
           </div>
         </div>
 
@@ -880,12 +1311,40 @@
                 <input type="email" id="prefEmail" />
               </div>
               <div class="field">
+                <label for="prefPhone">Phone / WhatsApp</label>
+                <input type="text" id="prefPhone" placeholder="+91 9876543210" />
+              </div>
+              <div class="field">
+                <label for="prefCurrentTitle">Current Title / Designation</label>
+                <input type="text" id="prefCurrentTitle" placeholder="Senior SDET" />
+              </div>
+              <div class="field">
+                <label for="prefTargetRole">Target Role (Default Search)</label>
+                <input type="text" id="prefTargetRole" placeholder="Staff SDET" />
+              </div>
+              <div class="field">
                 <label for="prefCollege">College / University</label>
                 <input type="text" id="prefCollege" />
               </div>
               <div class="field">
+                <label for="prefHighestDegree">Highest Degree</label>
+                <input type="text" id="prefHighestDegree" placeholder="B.Tech / M.Tech" />
+              </div>
+              <div class="field">
+                <label for="prefGraduationYear">Graduation Year</label>
+                <input type="text" id="prefGraduationYear" placeholder="2019" />
+              </div>
+              <div class="field">
                 <label for="prefLinkedin">LinkedIn URL</label>
                 <input type="text" id="prefLinkedin" />
+              </div>
+              <div class="field">
+                <label for="prefGithub">GitHub URL</label>
+                <input type="text" id="prefGithub" />
+              </div>
+              <div class="field">
+                <label for="prefPortfolio">Portfolio / Website URL</label>
+                <input type="text" id="prefPortfolio" />
               </div>
               <div class="field">
                 <label for="prefFirstName">First Name (ATS)</label>
@@ -912,6 +1371,14 @@
                 </select>
               </div>
               <div class="field">
+                <label for="prefBgvConsent">BGV Consent</label>
+                <select id="prefBgvConsent">
+                  <option value="">Leave unset</option>
+                  <option value="Yes">Yes</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
+              <div class="field">
                 <label for="prefEeoDecline">Optional EEO Self-ID Policy</label>
                 <select id="prefEeoDecline">
                   <option value="false">Leave optional EEO blank (Recommended)</option>
@@ -935,6 +1402,7 @@
               <div class="field">
                 <label for="prefVariableCtc">Variable / Bonus CTC (LPA)</label>
                 <input type="text" id="prefVariableCtc" />
+                <div class="field-hint" id="ctcSumHint"></div>
               </div>
               <div class="field">
                 <label for="prefExpectedCtc">Expected CTC (LPA)</label>
@@ -948,6 +1416,18 @@
                   <option value="No">No</option>
                 </select>
               </div>
+              <div class="field">
+                <label for="prefHoldingOffer">Holding Offer</label>
+                <select id="prefHoldingOffer">
+                  <option value="">Select...</option>
+                  <option value="No">No</option>
+                  <option value="Yes">Yes</option>
+                </select>
+              </div>
+              <div class="field" id="prefOfferCtcWrap">
+                <label for="prefOfferCtc">Competing Offer CTC (LPA)</label>
+                <input type="text" id="prefOfferCtc" />
+              </div>
             </div>
           </div>
 
@@ -957,6 +1437,13 @@
               <div class="field">
                 <label for="prefNoticeDays">Notice Days</label>
                 <input type="number" id="prefNoticeDays" min="0" />
+                <div class="notice-pills" id="prefNoticePills">
+                  <button type="button" class="chip-btn notice-pill-btn" data-days="0" data-label="Immediate">0d</button>
+                  <button type="button" class="chip-btn notice-pill-btn" data-days="15" data-label="15 days">15d</button>
+                  <button type="button" class="chip-btn notice-pill-btn" data-days="30" data-label="30 days">30d</button>
+                  <button type="button" class="chip-btn notice-pill-btn" data-days="60" data-label="60 days">60d</button>
+                  <button type="button" class="chip-btn notice-pill-btn" data-days="90" data-label="90 days">90d</button>
+                </div>
               </div>
               <div class="field">
                 <label for="prefNoticeLabel">Notice Label</label>
@@ -974,9 +1461,10 @@
                   <option value="No">No</option>
                 </select>
               </div>
-              <div class="field">
+              <div class="field" id="lwdFieldWrap">
                 <label for="prefLastWorkingDay">Last Working Day / Notice End Date</label>
                 <input type="date" id="prefLastWorkingDay" />
+                <div class="field-hint" id="lwdRemainingHint"></div>
               </div>
               <div class="field">
                 <label for="prefNoticeNegotiable">Notice Negotiable / Buyout</label>
@@ -985,6 +1473,10 @@
                   <option value="Yes">Yes</option>
                   <option value="No">No</option>
                 </select>
+              </div>
+              <div class="field">
+                <label for="prefMinNegotiableNoticeDays">Min Negotiable Notice Days</label>
+                <input type="number" id="prefMinNegotiableNoticeDays" min="0" />
               </div>
             </div>
           </div>
@@ -995,6 +1487,10 @@
               <div class="field">
                 <label for="prefCity">Current City</label>
                 <input type="text" id="prefCity" />
+              </div>
+              <div class="field">
+                <label for="prefCountry">Country</label>
+                <input type="text" id="prefCountry" placeholder="India" />
               </div>
               <div class="field">
                 <label for="prefPreferredLocations">Preferred Locations (comma-separated)</label>
@@ -1035,7 +1531,7 @@
 
           <div class="card pref-section">
             <div class="card-title">
-              <span>Experience &amp; Skills</span>
+              <span>Experience, Skills &amp; Cutshort</span>
               <button class="btn btn-sm" id="addSkillRowBtn" type="button">+ Add Skill</button>
             </div>
             <div class="form-grid" style="margin-bottom:14px;">
@@ -1051,6 +1547,12 @@
             <div class="field" style="margin-bottom:14px;">
               <label>Skill Experience Years</label>
               <div id="skillRowsContainer" class="skill-rows"></div>
+            </div>
+            <div class="field" style="margin-bottom:14px;">
+              <label class="toggle-row" for="prefCutshortAccuracyConfirmed" style="margin-top:0; padding-top:0; border-top:none;">
+                <input type="checkbox" id="prefCutshortAccuracyConfirmed" />
+                <span>Cutshort Profile Accuracy Confirmed (required for Cutshort Step 2 modal)</span>
+              </label>
             </div>
             <div class="form-grid">
               <div class="field">
@@ -1098,6 +1600,10 @@
                 <label class="toggle-row" for="prefRequireExactTs" style="margin-top:8px; padding-top:8px;">
                   <input type="checkbox" id="prefRequireExactTs" />
                   <span>Require Exact Publication Timestamp (fail closed)</span>
+                </label>
+                <label class="toggle-row" for="prefAllowUndisclosedSalary" style="margin-top:8px; padding-top:8px;">
+                  <input type="checkbox" id="prefAllowUndisclosedSalary" checked />
+                  <span>Allow jobs with undisclosed salary</span>
                 </label>
               </div>
             </div>
@@ -2103,7 +2609,7 @@
             saveWrap.style.display = 'flex';
             saveWrap.style.alignItems = 'center';
             saveWrap.style.gap = '8px';
-            saveWrap.style.marginBottom = '12px';
+            saveWrap.style.marginBottom = '8px';
             saveWrap.style.fontSize = '13px';
             const saveChk = document.createElement('input');
             saveChk.type = 'checkbox';
@@ -2112,6 +2618,24 @@
             saveTxt.textContent = 'Save this answer to my Q&A Bank for future applications';
             saveWrap.append(saveChk, saveTxt);
             card.appendChild(saveWrap);
+
+            let saveFactChk = null;
+            if (h.suggested_fact_key) {
+              const factWrap = document.createElement('label');
+              factWrap.style.display = 'flex';
+              factWrap.style.alignItems = 'center';
+              factWrap.style.gap = '8px';
+              factWrap.style.marginBottom = '12px';
+              factWrap.style.fontSize = '13px';
+              saveFactChk = document.createElement('input');
+              saveFactChk.type = 'checkbox';
+              saveFactChk.className = 'save-to-fact-chk';
+              saveFactChk.checked = true;
+              const factTxt = document.createElement('span');
+              factTxt.textContent = `Also save to Candidate Profile (${h.suggested_fact_key})`;
+              factWrap.append(saveFactChk, factTxt);
+              card.appendChild(factWrap);
+            }
 
             const actions = document.createElement('div');
             actions.style.display = 'flex';
@@ -2137,6 +2661,10 @@
                     value: vals.length === 1 ? vals[0] : val,
                     values: vals,
                     saveAnswer: saveChk.checked,
+                    ...(h.suggested_fact_key ? {
+                      saveToFact: Boolean(saveFactChk?.checked),
+                      factKey: h.suggested_fact_key,
+                    } : {}),
                     source: 'dashboard_ui',
                   }),
                 });
@@ -2172,6 +2700,265 @@
         }
       }
 
+      function toIsoDateForInput(raw) {
+        const s = String(raw || '').trim();
+        if (!s) return '';
+        if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+        const dm = /^(\d{2})[-/](\d{2})[-/](\d{4})$/.exec(s);
+        if (dm) return `${dm[3]}-${dm[2]}-${dm[1]}`;
+        return s;
+      }
+
+      function computeDaysRemainingFromIso(isoStr) {
+        const iso = toIsoDateForInput(isoStr);
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+        if (!m) return null;
+        const target = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+        const now = new Date();
+        const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+        return Math.max(0, Math.round((target - today) / 86400000));
+      }
+
+      function computeLivePortalReadinessFromForm() {
+        const candidate = el('prefCandidate').value.trim();
+        const email = el('prefEmail').value.trim();
+        const phone = el('prefPhone').value.trim();
+        const linkedin = el('prefLinkedin').value.trim();
+        const currentCtc = el('prefCurrentCtc').value.trim();
+        const fixedCtc = el('prefFixedCtc').value.trim();
+        const expectedCtc = el('prefExpectedCtc').value.trim();
+        const servingNotice = el('prefServingNotice').value;
+        const lwd = el('prefLastWorkingDay').value.trim();
+        const noticeDays = el('prefNoticeDays').value.trim();
+        const noticeLabel = el('prefNoticeLabel').value.trim();
+        const city = el('prefCity').value.trim();
+        const totalExp = el('prefTotalExp').value.trim();
+        const empStatus = el('prefEmploymentStatus').value.trim();
+        const cutshortAcc = Boolean(el('prefCutshortAccuracyConfirmed').checked);
+
+        const hasNotice = servingNotice === 'Yes'
+          ? Boolean(lwd)
+          : Boolean(noticeDays !== '' || noticeLabel);
+        const coreChecks = [
+          ['candidate', Boolean(candidate)],
+          ['email', Boolean(email)],
+          ['current_ctc_lpa', Boolean(currentCtc)],
+          ['fixed_ctc_lpa', Boolean(fixedCtc)],
+          ['expected_ctc_lpa', Boolean(expectedCtc)],
+          [servingNotice === 'Yes' ? 'notice_end_date' : 'notice_days', hasNotice],
+          ['city', Boolean(city)],
+          ['experience_years', Boolean(totalExp)],
+        ];
+
+        const portalDefs = {
+          naukri: [...coreChecks],
+          cutshort: [
+            ...coreChecks,
+            ['employment_status', Boolean(empStatus)],
+            ['profile_accuracy_user_confirmed', cutshortAcc],
+          ],
+          hirist: [...coreChecks],
+          instahyre: [...coreChecks],
+          ats: [
+            ...coreChecks,
+            ['phone', Boolean(phone)],
+            ['linkedin_url', Boolean(linkedin)],
+          ],
+        };
+
+        const portals = {};
+        let totalPct = 0;
+        for (const [site, checks] of Object.entries(portalDefs)) {
+          const missing = checks.filter(([, ok]) => !ok).map(([k]) => k);
+          const pct = Math.round(((checks.length - missing.length) / checks.length) * 100);
+          portals[site] = { score_pct: pct, ready: missing.length === 0, missing_critical: missing };
+          totalPct += pct;
+        }
+        return {
+          overall_pct: Math.round(totalPct / Object.keys(portalDefs).length),
+          portals,
+        };
+      }
+
+      function renderPortalReadinessMeter() {
+        const container = el('portalReadinessMeter');
+        const overallPill = el('portalReadinessOverallPill');
+        if (!container) return;
+        const live = computeLivePortalReadinessFromForm();
+        const labels = {
+          naukri: 'Naukri',
+          cutshort: 'Cutshort',
+          hirist: 'Hirist',
+          instahyre: 'Instahyre',
+          ats: 'ATS',
+        };
+        if (overallPill) {
+          overallPill.textContent = `${live.overall_pct}% Ready`;
+          overallPill.className = live.overall_pct >= 90 ? 'pill pill-success' : 'pill pill-primary';
+        }
+        container.replaceChildren();
+        for (const [site, info] of Object.entries(live.portals)) {
+          const card = document.createElement('div');
+          card.className = `readiness-card${info.ready ? ' ready' : ''}`;
+          card.dataset.readinessSite = site;
+
+          const head = document.createElement('div');
+          head.className = 'readiness-card-head';
+          const nameSpan = document.createElement('span');
+          nameSpan.textContent = labels[site] || site;
+          const pctSpan = document.createElement('span');
+          pctSpan.textContent = `${info.score_pct}%`;
+          pctSpan.style.color = info.ready ? 'var(--success)' : 'var(--warning)';
+          head.append(nameSpan, pctSpan);
+          card.appendChild(head);
+
+          if (info.missing_critical.length > 0) {
+            const missWrap = document.createElement('div');
+            missWrap.className = 'readiness-missing';
+            for (const key of info.missing_critical.slice(0, 4)) {
+              const badge = document.createElement('span');
+              badge.className = 'readiness-badge';
+              badge.textContent = key.replace(/_/g, ' ');
+              missWrap.appendChild(badge);
+            }
+            if (info.missing_critical.length > 4) {
+              const more = document.createElement('span');
+              more.className = 'readiness-badge';
+              more.textContent = `+${info.missing_critical.length - 4}`;
+              missWrap.appendChild(more);
+            }
+            card.appendChild(missWrap);
+          } else {
+            const ok = document.createElement('div');
+            ok.style.fontSize = '11.5px';
+            ok.style.color = 'var(--success)';
+            ok.style.fontWeight = '600';
+            ok.textContent = 'Ready';
+            card.appendChild(ok);
+          }
+          container.appendChild(card);
+        }
+      }
+
+      function syncWizardInputsFromPrefs() {
+        document.querySelectorAll('#onboardingWizard [data-sync-pref]').forEach((wizEl) => {
+          const prefEl = el(wizEl.dataset.syncPref);
+          if (!prefEl) return;
+          if (wizEl.type === 'checkbox') {
+            wizEl.checked = Boolean(prefEl.checked);
+          } else {
+            wizEl.value = prefEl.value;
+          }
+        });
+      }
+
+      function updateConditionalOnboardingUI() {
+        // 1. Fixed + Variable CTC sum check
+        const total = Number(el('prefCurrentCtc').value.trim());
+        const fixed = Number(el('prefFixedCtc').value.trim());
+        const variable = Number(el('prefVariableCtc').value.trim());
+        let sumText = '';
+        let sumClass = 'field-hint';
+        if (
+          el('prefFixedCtc').value.trim() !== '' &&
+          el('prefVariableCtc').value.trim() !== '' &&
+          Number.isFinite(fixed) &&
+          Number.isFinite(variable)
+        ) {
+          const sum = Math.round((fixed + variable) * 100) / 100;
+          if (el('prefCurrentCtc').value.trim() !== '' && Number.isFinite(total) && Math.abs(sum - total) > 0.05) {
+            sumText = `Fixed (${fixed}) + Variable (${variable}) = ${sum} LPA (differs from Current Total ${total} LPA)`;
+            sumClass = 'field-hint warn';
+          } else {
+            sumText = `Fixed + Variable = ${sum} LPA`;
+            sumClass = 'field-hint ok';
+          }
+        }
+        for (const hintId of ['ctcSumHint', 'wizCtcSumHint']) {
+          const h = el(hintId);
+          if (h) {
+            h.textContent = sumText;
+            h.className = sumClass;
+          }
+        }
+
+        // 2. Holding Offer conditional reveal
+        const holdingYes = el('prefHoldingOffer').value === 'Yes';
+        if (el('wizOfferCtcWrap')) el('wizOfferCtcWrap').style.display = holdingYes ? 'flex' : 'none';
+        if (el('prefOfferCtcWrap')) el('prefOfferCtcWrap').style.opacity = holdingYes ? '1' : '0.6';
+
+        // 3. Serving Notice conditional LWD highlight + remaining days vs quick pills
+        const servingYes = el('prefServingNotice').value === 'Yes';
+        const daysLeft = computeDaysRemainingFromIso(el('prefLastWorkingDay').value);
+        const lwdHintText = daysLeft !== null
+          ? `${daysLeft} days remaining until LWD`
+          : (servingYes ? 'Enter your Last Working Day to auto-calculate remaining notice days' : '');
+        for (const hintId of ['lwdRemainingHint', 'wizLwdRemainingHint']) {
+          const h = el(hintId);
+          if (h) {
+            h.textContent = lwdHintText;
+            h.className = daysLeft !== null ? 'field-hint ok' : (servingYes ? 'field-hint warn' : 'field-hint');
+          }
+        }
+        if (el('wizLwdWrap')) {
+          el('wizLwdWrap').classList.toggle('field-highlight', servingYes);
+        }
+        if (el('lwdFieldWrap')) {
+          el('lwdFieldWrap').classList.toggle('field-highlight', servingYes);
+        }
+        if (el('wizNoticePillsWrap')) {
+          el('wizNoticePillsWrap').style.display = servingYes ? 'none' : 'flex';
+        }
+        if (servingYes && daysLeft !== null && el('prefNoticeDays').value.trim() === '') {
+          el('prefNoticeDays').value = String(daysLeft);
+          if (el('wizNoticeDays')) el('wizNoticeDays').value = String(daysLeft);
+        }
+
+        // 4. Willing to relocate conditional reveal
+        const willingRelocateNo = el('prefWillingRelocate').value === 'No';
+        if (el('wizRelocationCitiesWrap')) {
+          el('wizRelocationCitiesWrap').style.display = willingRelocateNo ? 'none' : 'flex';
+        }
+
+        renderPortalReadinessMeter();
+      }
+
+      function setWizardStep(stepNum) {
+        const clamped = Math.max(1, Math.min(4, Number(stepNum) || 1));
+        state.wizardStep = clamped;
+        document.querySelectorAll('#onboardingWizard .wizard-step-tab').forEach((btn) => {
+          const s = Number(btn.dataset.wizStep);
+          btn.classList.toggle('active', s === clamped);
+          btn.classList.toggle('done', s < clamped);
+        });
+        document.querySelectorAll('#onboardingWizard .wizard-step-pane').forEach((pane) => {
+          pane.classList.toggle('active', Number(pane.dataset.wizPane) === clamped);
+        });
+        if (el('wizStepIndicator')) el('wizStepIndicator').textContent = `Step ${clamped} of 4`;
+        if (el('wizPrevBtn')) el('wizPrevBtn').disabled = clamped === 1;
+        if (el('wizNextBtn')) el('wizNextBtn').style.display = clamped < 4 ? 'inline-flex' : 'none';
+        if (el('wizConfirmStartBtn')) el('wizConfirmStartBtn').style.display = clamped === 4 ? 'inline-flex' : 'none';
+        if (el('wizSkipOptionalBtn')) el('wizSkipOptionalBtn').style.display = clamped === 4 ? 'inline-flex' : 'none';
+        renderPortalReadinessMeter();
+      }
+
+      function setWizardOpen(open) {
+        state.wizardOpen = Boolean(open);
+        const wiz = el('onboardingWizard');
+        const fullForm = el('preferencesForm');
+        const toggleBtn = el('togglePrefsViewModeBtn');
+        if (wiz) wiz.style.display = state.wizardOpen ? 'block' : 'none';
+        if (fullForm) fullForm.style.display = state.wizardOpen ? 'none' : 'block';
+        if (toggleBtn) {
+          toggleBtn.textContent = state.wizardOpen ? 'All Fields View' : 'Guided 4-Step Wizard';
+        }
+        if (state.wizardOpen) {
+          syncWizardInputsFromPrefs();
+          setWizardStep(state.wizardStep || 1);
+          updateConditionalOnboardingUI();
+        }
+      }
+
       function renderPreferences() {
         const d = state.data || {};
         const f = d.candidate_facts || {};
@@ -2179,13 +2966,21 @@
 
         el('prefCandidate').value = d.candidate || '';
         el('prefEmail').value = d.email || '';
+        el('prefPhone').value = f.phone || f.mobile || '';
+        el('prefCurrentTitle').value = f.current_title || '';
+        el('prefTargetRole').value = f.target_role || '';
         el('prefCollege').value = f.college || '';
+        el('prefHighestDegree').value = f.highest_degree || '';
+        el('prefGraduationYear').value = f.graduation_year ?? '';
         el('prefLinkedin').value = f.linkedin_url || '';
+        el('prefGithub').value = f.github_url || '';
+        el('prefPortfolio').value = f.portfolio_url || '';
         el('prefFirstName').value = f.first_name || '';
         el('prefLastName').value = f.last_name || '';
         el('prefCurrentCompany').value = f.current_company || '';
         el('prefWorkAuth').value = f.work_authorization || '';
         el('prefRequiresSponsorship').value = boolSelectValue(f.requires_sponsorship);
+        el('prefBgvConsent').value = boolSelectValue(f.bgv_consent);
         el('prefEeoDecline').value = f.eeo_default_decline === true ? 'true' : 'false';
 
         el('prefCurrentCtc').value = f.current_ctc_lpa ?? '';
@@ -2193,15 +2988,19 @@
         el('prefVariableCtc').value = f.variable_ctc_lpa ?? '';
         el('prefExpectedCtc').value = f.expected_ctc_lpa ?? '';
         el('prefCtcNegotiable').value = boolSelectValue(f.ctc_negotiable);
+        el('prefHoldingOffer').value = boolSelectValue(f.holding_offer);
+        el('prefOfferCtc').value = f.offer_ctc_lpa ?? '';
 
         el('prefNoticeDays').value = f.notice_days ?? f.notice_period_days ?? c.notice_period_days ?? '';
         el('prefNoticeLabel').value = f.notice_period_label || c.notice_period_label || '';
         el('prefEmploymentStatus').value = f.employment_status || c.employment_status || '';
         el('prefServingNotice').value = boolSelectValue(f.serving_notice);
-        el('prefLastWorkingDay').value = f.notice_end_date || f.last_working_day || c.notice_end_date || '';
+        el('prefLastWorkingDay').value = toIsoDateForInput(f.notice_end_date || f.last_working_day || c.notice_end_date || '');
         el('prefNoticeNegotiable').value = boolSelectValue(f.notice_negotiable);
+        el('prefMinNegotiableNoticeDays').value = f.min_negotiable_notice_days ?? '';
 
         el('prefCity').value = f.city || c.current_city || '';
+        el('prefCountry').value = f.country || '';
         el('prefPreferredLocations').value = toListString(f.preferred_locations);
         el('prefRelocationCities').value = toListString(f.relocation_cities);
         el('prefWillingRelocate').value = boolSelectValue(f.willing_to_relocate);
@@ -2210,6 +3009,7 @@
 
         el('prefTotalExp').value = f.experience_years ?? f.total_experience_years ?? '';
         el('prefRelevantExp').value = f.relevant_experience_years ?? '';
+        el('prefCutshortAccuracyConfirmed').checked = c.profile_accuracy_user_confirmed === true;
         el('prefAchievements').value = c.achievements || f.achievements || '';
         el('prefIntroMessage').value = c.intro_message || f.intro_message || '';
 
@@ -2234,12 +3034,16 @@
         el('prefMaxAgeHours').value = jf.max_age_hours ?? '';
         el('prefDirectOnly').checked = jf.direct_only === true;
         el('prefRequireExactTs').checked = jf.require_exact_timestamp === true;
+        el('prefAllowUndisclosedSalary').checked = jf.allow_undisclosed_salary !== false;
 
         const onboardingBanner = el('firstRunOnboardingBanner');
         if (onboardingBanner) {
-          const needsOnboarding = !String(d.candidate || '').trim() || !String(d.email || '').trim();
-          onboardingBanner.style.display = needsOnboarding ? 'block' : 'none';
+          const needsIdentity = !String(d.candidate || '').trim() || !String(d.email || '').trim();
+          onboardingBanner.style.display = needsIdentity ? 'block' : 'none';
         }
+
+        syncWizardInputsFromPrefs();
+        updateConditionalOnboardingUI();
       }
 
       function renderQaBank() {
@@ -2591,13 +3395,18 @@
         renderOpenRouterCache();
         if (!state.initialOnboardingChecked) {
           state.initialOnboardingChecked = true;
-          if (!String(state.data?.candidate || '').trim() || !String(state.data?.email || '').trim()) {
+          const readiness = state.data?.readiness;
+          const missingIdentity = !String(state.data?.candidate || '').trim() || !String(state.data?.email || '').trim();
+          const awaitingOnboarding = state.data?.run_status?.phase === 'awaiting_onboarding';
+          const shouldAutoWizard = !readiness?.onboarding_completed && (missingIdentity || awaitingOnboarding);
+          if (shouldAutoWizard) {
+            setWizardOpen(true);
             switchView('preferences');
           }
         }
       }
 
-      async function savePreferences(e) {
+      async function savePreferences(e, { onboardingCompleted = false } = {}) {
         if (e) e.preventDefault();
         const skillMap = {};
         document.querySelectorAll('#skillRowsContainer .skill-row').forEach((row) => {
@@ -2610,30 +3419,44 @@
         });
 
         const noticeDaysRaw = el('prefNoticeDays').value.trim();
+        const minNegDaysRaw = el('prefMinNegotiableNoticeDays').value.trim();
         const body = {
           candidate: el('prefCandidate').value.trim(),
           email: el('prefEmail').value.trim(),
+          ...(onboardingCompleted ? { onboarding_completed: true } : {}),
           candidateFacts: {
+            phone: el('prefPhone').value.trim(),
+            current_title: el('prefCurrentTitle').value.trim(),
+            target_role: el('prefTargetRole').value.trim(),
             college: el('prefCollege').value.trim(),
+            highest_degree: el('prefHighestDegree').value.trim(),
+            graduation_year: el('prefGraduationYear').value.trim(),
             linkedin_url: el('prefLinkedin').value.trim(),
+            github_url: el('prefGithub').value.trim(),
+            portfolio_url: el('prefPortfolio').value.trim(),
             first_name: el('prefFirstName').value.trim(),
             last_name: el('prefLastName').value.trim(),
             current_company: el('prefCurrentCompany').value.trim(),
             work_authorization: el('prefWorkAuth').value.trim(),
             requires_sponsorship: el('prefRequiresSponsorship').value,
+            bgv_consent: el('prefBgvConsent').value,
             eeo_default_decline: el('prefEeoDecline').value === 'true',
             current_ctc_lpa: el('prefCurrentCtc').value.trim(),
             fixed_ctc_lpa: el('prefFixedCtc').value.trim(),
             variable_ctc_lpa: el('prefVariableCtc').value.trim(),
             expected_ctc_lpa: el('prefExpectedCtc').value.trim(),
             ctc_negotiable: el('prefCtcNegotiable').value,
+            holding_offer: el('prefHoldingOffer').value,
+            offer_ctc_lpa: el('prefOfferCtc').value.trim(),
             notice_days: noticeDaysRaw === '' ? '' : Number(noticeDaysRaw),
             notice_period_label: el('prefNoticeLabel').value.trim(),
             employment_status: el('prefEmploymentStatus').value.trim(),
             serving_notice: el('prefServingNotice').value,
             notice_end_date: el('prefLastWorkingDay').value,
             notice_negotiable: el('prefNoticeNegotiable').value,
+            min_negotiable_notice_days: minNegDaysRaw === '' ? '' : Number(minNegDaysRaw),
             city: el('prefCity').value.trim(),
+            country: el('prefCountry').value.trim(),
             preferred_locations: parseListString(el('prefPreferredLocations').value),
             relocation_cities: parseListString(el('prefRelocationCities').value),
             willing_to_relocate: el('prefWillingRelocate').value,
@@ -2646,6 +3469,7 @@
           cutshortPreferences: {
             achievements: el('prefAchievements').value.trim(),
             intro_message: el('prefIntroMessage').value.trim(),
+            profile_accuracy_user_confirmed: Boolean(el('prefCutshortAccuracyConfirmed').checked),
           },
           rateProfile: el('prefRateProfile').value || 'balanced',
           jobFilters: {
@@ -2654,6 +3478,7 @@
             min_salary_lpa: el('prefMinSalaryLpa').value.trim() === ''
               ? null
               : Number(el('prefMinSalaryLpa').value.trim()),
+            allow_undisclosed_salary: Boolean(el('prefAllowUndisclosedSalary').checked),
             max_age_hours: el('prefMaxAgeHours').value.trim() === '' || Number(el('prefMaxAgeHours').value.trim()) <= 0
               ? null
               : Number(el('prefMaxAgeHours').value.trim()),
@@ -2663,9 +3488,62 @@
         };
 
         await api('/api/preferences', { method: 'PUT', body: JSON.stringify(body) });
-        showToast('Preferences saved');
+        showToast(onboardingCompleted ? 'Onboarding confirmed — ready to run!' : 'Preferences saved');
+        if (onboardingCompleted) {
+          setWizardOpen(false);
+        }
         await loadState();
       }
+
+      // Wire 4-step Onboarding Wizard sync & conditional handlers
+      document.querySelectorAll('#onboardingWizard [data-sync-pref]').forEach((wizEl) => {
+        const eventName = (wizEl.tagName === 'SELECT' || wizEl.type === 'checkbox' || wizEl.type === 'date')
+          ? 'change'
+          : 'input';
+        wizEl.addEventListener(eventName, () => {
+          const prefEl = el(wizEl.dataset.syncPref);
+          if (!prefEl) return;
+          if (wizEl.type === 'checkbox') {
+            prefEl.checked = wizEl.checked;
+          } else {
+            prefEl.value = wizEl.value;
+          }
+          updateConditionalOnboardingUI();
+        });
+      });
+
+      document.querySelectorAll('#preferencesForm input, #preferencesForm select, #preferencesForm textarea').forEach((prefEl) => {
+        const eventName = (prefEl.tagName === 'SELECT' || prefEl.type === 'checkbox' || prefEl.type === 'date')
+          ? 'change'
+          : 'input';
+        prefEl.addEventListener(eventName, () => {
+          syncWizardInputsFromPrefs();
+          updateConditionalOnboardingUI();
+        });
+      });
+
+      document.querySelectorAll('.notice-pill-btn').forEach((pillBtn) => {
+        pillBtn.addEventListener('click', () => {
+          el('prefNoticeDays').value = pillBtn.dataset.days || '';
+          el('prefNoticeLabel').value = pillBtn.dataset.label || '';
+          syncWizardInputsFromPrefs();
+          updateConditionalOnboardingUI();
+        });
+      });
+
+      document.querySelectorAll('#onboardingWizard .wizard-step-tab').forEach((btn) => {
+        btn.addEventListener('click', () => setWizardStep(Number(btn.dataset.wizStep)));
+      });
+      el('wizPrevBtn')?.addEventListener('click', () => setWizardStep((state.wizardStep || 1) - 1));
+      el('wizNextBtn')?.addEventListener('click', () => setWizardStep((state.wizardStep || 1) + 1));
+      el('togglePrefsViewModeBtn')?.addEventListener('click', () => setWizardOpen(!state.wizardOpen));
+      el('wizardSwitchAllFieldsBtn')?.addEventListener('click', () => setWizardOpen(false));
+      el('wizConfirmStartBtn')?.addEventListener('click', () => {
+        savePreferences(null, { onboardingCompleted: true }).catch((err) => showToast(err.message));
+      });
+      el('wizSkipOptionalBtn')?.addEventListener('click', () => {
+        savePreferences(null, { onboardingCompleted: true }).catch((err) => showToast(err.message));
+      });
 
       el('refreshBtn').addEventListener('click', () => loadState().then(() => showToast('Refreshed')));
       el('btnDryRun').addEventListener('click', () => {

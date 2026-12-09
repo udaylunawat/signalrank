@@ -1093,9 +1093,13 @@ test('dashboard UI auto-opens Preferences onboarding when identity missing, save
     const page = await browser.newPage();
     await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
 
-    // Auto-opened Preferences view with first-run banner and pre-checked filters
+    // Auto-opened Preferences view with first-run banner (and guided wizard); switch to All Fields View to test full form
     await page.locator('#view-preferences.active').waitFor({ state: 'visible', timeout: 5000 });
     assert.equal(await page.locator('#firstRunOnboardingBanner').isVisible(), true);
+    if (await page.locator('#onboardingWizard').isVisible().catch(() => false)) {
+      await page.click('#wizardSwitchAllFieldsBtn');
+      await page.locator('#preferencesForm').waitFor({ state: 'visible', timeout: 5000 });
+    }
     assert.equal(await page.locator('#prefDirectOnly').isChecked(), true);
     assert.equal(await page.locator('#prefRequireExactTs').isChecked(), true);
     assert.equal(await page.locator('#prefMaxAgeHours').inputValue(), '24');
@@ -1130,6 +1134,129 @@ test('dashboard UI auto-opens Preferences onboarding when identity missing, save
     assert.equal(await page.locator('#runStatusLowMemPill').isVisible(), true);
   } finally {
     await browser.close();
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Onboarding: /api/state readiness, onboarding_completed stamp, suggested_fact_key, and safe structured handover write-back', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'autoapply-dashboard-readiness-'));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Alex Example',
+    email: 'alex.example@example.invalid',
+    candidate_facts: {},
+    sites: {},
+    playwright_attempts: [],
+    reconciliations: [],
+    saved_form_answers: [],
+  }, null, 2));
+
+  const srv = await startDashboardServer({ pilotDir: dir, ledgerPath, port: 0 });
+  try {
+    // 1. GET /api/state exposes readiness with missing critical fields
+    const initial = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.ok(initial.readiness && typeof initial.readiness === 'object');
+    assert.equal(initial.readiness.onboarding_completed, false);
+    assert.equal(initial.readiness.is_ready_for_run, false);
+    assert.ok(initial.readiness.missing_critical_all.includes('current_ctc_lpa'));
+
+    // 2. PUT /api/preferences with onboarding_completed + Cutshort profile_accuracy_user_confirmed + ISO LWD
+    const prefRes = await fetch(`${srv.url}/api/preferences`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        onboarding_completed: true,
+        candidateFacts: {
+          current_ctc_lpa: 24,
+          expected_ctc_lpa: 36,
+          serving_notice: 'Yes',
+          notice_end_date: '2026-12-31',
+          city: 'Bengaluru',
+          experience_years: 8,
+        },
+        cutshortPreferences: {
+          employment_status: 'On notice period',
+          profile_accuracy_user_confirmed: true,
+        },
+      }),
+    });
+    assert.equal(prefRes.status, 200);
+    const afterPrefs = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.equal(afterPrefs.readiness.onboarding_completed, true);
+    assert.equal(afterPrefs.candidate_facts.notice_end_date, '2026-12-31');
+    assert.equal(afterPrefs.cutshort_preferences.notice_end_date, '31-12-2026');
+    assert.equal(afterPrefs.cutshort_preferences.profile_accuracy_user_confirmed, true);
+
+    // 3. POST /api/handover attaches suggested_fact_key and /resolve writes back structured candidate_facts
+    const hCtc = await (await fetch(`${srv.url}/api/handover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'form_question',
+        site: 'naukri',
+        questionText: 'What is your current fixed CTC in LPA?',
+        controlType: 'text',
+      }),
+    })).json();
+    assert.equal(hCtc.handover.suggested_fact_key, 'fixed_ctc_lpa');
+
+    const resCtc = await (await fetch(`${srv.url}/api/handover/${encodeURIComponent(hCtc.token)}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'answer', value: '20' }),
+    })).json();
+    assert.equal(resCtc.ok, true);
+    assert.deepEqual(resCtc.saved_fact, { key: 'fixed_ctc_lpa', value: '20' });
+    assert.ok(resCtc.saved_entry);
+
+    const afterCtc = await (await fetch(`${srv.url}/api/state`)).json();
+    assert.equal(afterCtc.candidate_facts.fixed_ctc_lpa, 20);
+    assert.equal(afterCtc.readiness.portals.naukri.ready, true);
+
+    // 4. saveToFact: false skips candidate_facts write-back while still saving Q&A
+    const hTitle = await (await fetch(`${srv.url}/api/handover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'form_question',
+        site: 'naukri',
+        questionText: 'What is your current job title?',
+        controlType: 'text',
+      }),
+    })).json();
+    assert.equal(hTitle.handover.suggested_fact_key, 'current_title');
+
+    const resTitle = await (await fetch(`${srv.url}/api/handover/${encodeURIComponent(hTitle.token)}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'answer', value: 'Staff SDET', saveToFact: false }),
+    })).json();
+    assert.equal(resTitle.saved_fact, null);
+    assert.equal((await (await fetch(`${srv.url}/api/state`)).json()).candidate_facts.current_title, undefined);
+
+    // 5. Legal / Visa / EEO questions NEVER get suggested_fact_key and NEVER write back to candidate_facts
+    const hVisa = await (await fetch(`${srv.url}/api/handover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'form_question',
+        site: 'greenhouse',
+        questionText: 'Do you require visa sponsorship now or in the future?',
+        controlType: 'radio',
+        options: ['Yes', 'No'],
+      }),
+    })).json();
+    assert.equal(hVisa.handover.suggested_fact_key, null);
+
+    const resVisa = await (await fetch(`${srv.url}/api/handover/${encodeURIComponent(hVisa.token)}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'answer', value: 'No', factKey: 'requires_sponsorship' }),
+    })).json();
+    assert.equal(resVisa.saved_fact, null);
+    assert.equal((await (await fetch(`${srv.url}/api/state`)).json()).candidate_facts.requires_sponsorship, undefined);
+  } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
   }

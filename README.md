@@ -51,7 +51,7 @@ node apply.mjs --resume ~/path/to/resume.pdf
 # or: npm run apply -- --resume ~/path/to/resume.pdf
 ```
 
-This single command starts the local **Assistance Dashboard** (`http://127.0.0.1:4317`), launches a managed sandboxed Chrome window (automatically enabling 1-tab **Low Memory Mode** on `≤ 8 GB` RAM hosts), preserves your existing `pilot-ledger.json` (or opens **Preferences** on first run to confirm your verified Name, Email, and facts), and lets you review/approve everything before any live submission.
+This single command starts the local **Assistance Dashboard** (`http://127.0.0.1:4317`), automatically prefers attaching to your **already logged-in Chrome window** via loopback CDP (`AUTOAPPLY_CDP_URL` / `127.0.0.1:9222` / `9228`) and falls back cleanly to a managed sandboxed Chrome profile if remote debugging is not enabled (automatically enabling 1-tab **Low Memory Mode** on `≤ 8 GB` RAM hosts), preserves your existing `pilot-ledger.json` (or opens the 4-Step **Onboarding Wizard** on first run to confirm your verified Name, Email, and facts), and lets you review/approve everything before any live submission.
 
 **2. Live Authorized Run:**
 
@@ -60,7 +60,8 @@ node apply.mjs --resume ~/path/to/resume.pdf --execute --sites naukri,instahyre,
 ```
 
 **Key optional flags:**
-- `--attach` / `--cdp-url <ws>`: Reuse your already logged-in Chrome via loopback CDP (`127.0.0.1:9222`).
+- `--attach` / `--cdp-url <ws>`: Strictly require attaching to your already logged-in Chrome via loopback CDP (by default, `apply.mjs` auto-attaches whenever `127.0.0.1:9222`/`9228` is listening and falls back to a managed profile otherwise).
+- `--new-browser` / `--managed-profile`: Always launch a separate managed persistent Chrome window instead of attaching to your existing Chrome window.
 - `--pilot-dir <dir>`: Point at an existing or custom private pilot directory (default `private/pilot`).
 - `--profile-import <export.json>`: Import a sanitized Dashboard preferences export for fast 2nd-laptop setup.
 - `--allow-approximate-timestamps`: Allow portals that omit exact feed timestamps (e.g., Instahyre/Hirist) when `--max-age-hours` is active.

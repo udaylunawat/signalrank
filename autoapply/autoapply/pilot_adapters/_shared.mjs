@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
+  computeRemainingNoticeDaysFromLwd,
   matchesJobFilters,
   parseExactPostedTimestamp,
   parseExperienceRangeFromText,
@@ -518,10 +519,11 @@ export async function assertPageJobSuitability(page, {
 
   let remainingNoticeDays = null;
   const noticeEnd = ledger?.candidate_facts?.notice_end_date ?? ledger?.sites?.cutshort?.notice_end_date;
-  if (typeof noticeEnd === 'string' && /^(\d{2})-(\d{2})-(\d{4})$/.test(noticeEnd.trim())) {
-    const [, dd, mm, yyyy] = /^(\d{2})-(\d{2})-(\d{4})$/.exec(noticeEnd.trim());
-    const diff = Math.ceil((Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd)) - Date.now()) / 86400000);
-    if (Number.isFinite(diff) && diff >= 0 && diff <= 180) remainingNoticeDays = diff;
+  const lwdDays = typeof noticeEnd === 'string' && noticeEnd.trim()
+    ? computeRemainingNoticeDaysFromLwd(noticeEnd)
+    : null;
+  if (lwdDays !== null && lwdDays <= 180) {
+    remainingNoticeDays = lwdDays;
   } else {
     const rawNoticeDays = ledger?.candidate_facts?.notice_days;
     if (rawNoticeDays !== null && rawNoticeDays !== undefined &&

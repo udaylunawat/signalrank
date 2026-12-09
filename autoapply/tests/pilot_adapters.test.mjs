@@ -19,11 +19,13 @@ import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import {
   buildCollegeMatcher,
   completeCutshortPostApplyQuestionnaire,
+  computeRemainingNoticeDays,
   formatNoticeEndDate,
   matchExperienceYearsToBucket,
   matchJoiningDaysToBucket,
   run as runCutshort,
 } from '../autoapply/pilot_adapters/cutshort.mjs';
+import { assertPageJobSuitability } from '../autoapply/pilot_adapters/_shared.mjs';
 import { run as runHirist } from '../autoapply/pilot_adapters/hirist.mjs';
 import {
   resolveDeterministicFact,
@@ -2473,4 +2475,118 @@ test('Defect #5: middle-name + mixed-case email passes on Naukri, Instahyre, Hir
       resumePath: envBadEmail.resumePath, resumeSha256: envBadEmail.resumeSha256,
     },
   }), assertNoPiiMismatch);
+});
+
+test('Onboarding LWD fix: Cutshort & _shared accept ISO YYYY-MM-DD and DD-MM-YYYY and format Cutshort modal to DD-MM-YYYY', async t => {
+  const fixedNow = Date.UTC(2026, 11, 1); // 2026-12-01 UTC
+  // Both ISO and DD-MM-YYYY format to DD-MM-YYYY for Cutshort modal
+  assert.equal(formatNoticeEndDate({}, { notice_end_date: '2026-12-31' }, fixedNow), '31-12-2026');
+  assert.equal(formatNoticeEndDate({ notice_end_date: '2026-12-31' }, {}, fixedNow), '31-12-2026');
+  assert.equal(formatNoticeEndDate({}, { notice_end_date: '31-12-2026' }, fixedNow), '31-12-2026');
+
+  // computeRemainingNoticeDays handles both ISO and DD-MM-YYYY identically
+  assert.equal(computeRemainingNoticeDays({ notice_end_date: '2026-12-31' }, fixedNow), 30);
+  assert.equal(computeRemainingNoticeDays({ notice_end_date: '31-12-2026' }, fixedNow), 30);
+
+  // _shared.mjs assertPageJobSuitability enforces skip_immediate_only_if_notice_gt_days using ISO LWD
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+  await page.setContent('<h1>Senior SDET</h1><p>Immediate joiners only. Bengaluru. 25 - 35 LPA.</p>');
+  const farIso = new Date(Date.now() + 45 * 86400000).toISOString().slice(0, 10);
+  const nearIso = new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 10);
+
+  await assert.rejects(
+    () => assertPageJobSuitability(page, {
+      site: 'naukri',
+      expectedTitle: 'Senior SDET',
+      ledger: {
+        candidate_facts: { notice_end_date: farIso },
+        job_filters: { skip_immediate_only_if_notice_gt_days: 15 },
+      },
+    }),
+    /immediate_joiner_only_mismatch/,
+  );
+  const nearVerdict = await assertPageJobSuitability(page, {
+    site: 'naukri',
+    expectedTitle: 'Senior SDET',
+    ledger: {
+      candidate_facts: { notice_end_date: nearIso },
+      job_filters: { skip_immediate_only_if_notice_gt_days: 15 },
+    },
+  });
+  assert.equal(nearVerdict.allowed, true);
+
+  // Cutshort Step 2 modal fills DD-MM-YYYY ("31-12-2026") when candidate_facts.notice_end_date is ISO ("2026-12-31")
+  let observedFilledDate = null;
+  const attachRoute = await startLoopbackFixture(t, url => {
+    if (url.pathname === '/profile/candidate-settings/profile') {
+      return { body: '<input name="fullName" value="Asha Test" /><p>asha.test@example.invalid</p>' };
+    }
+    if (url.pathname === '/profile/candidate-dashboard') {
+      return {
+        body: `<p>Your talent card</p><p>Asha Test</p><p>Conversations with companies</p>
+          <button>Update resume</button><input id="cvInput" type="file" accept=".pdf" />
+          <div id="cutshortToast" style="display:none">Resume updated</div>
+          <script>document.getElementById('cvInput').addEventListener('change', () => { document.getElementById('cutshortToast').style.display = 'block'; });</script>`,
+      };
+    }
+    if (url.pathname === '/job/SDET-ISO-LWD-Abc999XY') {
+      return {
+        body: `<h1>SDET ISO LWD</h1><button id="applyJob">Apply to this job</button>
+          <script>
+            document.getElementById('applyJob').addEventListener('click', () => {
+              const mr = document.createElement('div');
+              mr.id = 'modal-root';
+              mr.innerHTML = '<div role="dialog" aria-modal="true">'
+                + '<h2>Please verify your data before applying</h2>'
+                + '<input id="lwdInput" type="text" placeholder="dd-mm-yyyy" value="" />'
+                + '<button id="saveContinue" type="button">Save and continue</button>'
+                + '</div>';
+              document.body.appendChild(mr);
+              document.getElementById('saveContinue').addEventListener('click', () => {
+                const v = document.getElementById('lwdInput').value.trim();
+                window.__filledLwd = v;
+                if (/^\\d{2}-\\d{2}-\\d{4}$/.test(v)) {
+                  mr.remove();
+                  document.getElementById('applyJob').outerHTML = '<button>Applied</button>';
+                }
+              });
+            });
+          </script>`,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+  const ctxCut = await sharedBrowser.newContext();
+  t.after(() => ctxCut.close());
+  await attachRoute(ctxCut, ['cutshort.io', 'www.cutshort.io']);
+  const env = makeFixtureEnv(t, {
+    sites: { cutshort: { pending: [], profile_accuracy_user_confirmed: true } },
+  });
+  const ledgerData = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  ledgerData.candidate_facts = { notice_end_date: '2026-12-31', notice_days: 30 };
+  writeFileSync(env.ledgerPath, JSON.stringify(ledgerData, null, 2));
+
+  const cutPage = await ctxCut.newPage();
+  const res = await runCutshort({
+    context: ctxCut,
+    page: cutPage,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'cutshort',
+      execute: true,
+      batchId: env.batchId,
+      deferHistoryReconciliation: true,
+      jobUrl: 'https://cutshort.io/job/SDET-ISO-LWD-Abc999XY',
+      expectedTitle: 'SDET ISO LWD',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+  });
+  observedFilledDate = await cutPage.evaluate(() => window.__filledLwd);
+  assert.equal(res.status, 'submitted');
+  assert.equal(observedFilledDate, '31-12-2026');
 });

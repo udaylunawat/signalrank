@@ -15,6 +15,7 @@ import {
   runPreflightChecks,
   stageResumeAndEnsureLedger,
 } from '../autoapply/apply_launcher.mjs';
+import { startDashboardServer } from '../autoapply/dashboard_server.mjs';
 import { assertPrivateFilePermissions } from '../autoapply/file_permissions.mjs';
 import { browserOptions } from '../autoapply/browser_config.mjs';
 import { chromium } from '../autoapply/browser_runtime.mjs';
@@ -43,6 +44,9 @@ test('parseApplyArgs parses Windows and POSIX paths, safe defaults, opt-outs, an
   const helpParsed = parseApplyArgs(['--help'], {}, { rootDir: '/workspace/autoapply' });
   assert.equal(helpParsed.help, true);
   assert.match(formatApplyHelp(), /node apply\.mjs --resume/);
+  assert.match(formatApplyHelp(), /--skip-onboarding/);
+  assert.match(formatApplyHelp(), /--new-browser/);
+  assert.match(formatApplyHelp(), /--managed-profile/);
 
   const winParsed = parseApplyArgs(
     ['--resume', 'C:\\Users\\alex\\Documents\\resume.pdf'],
@@ -57,8 +61,11 @@ test('parseApplyArgs parses Windows and POSIX paths, safe defaults, opt-outs, an
   assert.equal(winParsed.directOnly, true);
   assert.equal(winParsed.maxAgeHours, 24);
   assert.equal(winParsed.requireExactTimestamp, true);
+  assert.equal(winParsed.attachMode, 'auto');
+  assert.equal(winParsed.attach, 'auto');
   assert.equal(winParsed.port, 4317);
   assert.equal(winParsed.openBrowser, true);
+  assert.equal(winParsed.skipOnboarding, false);
   assert.equal(winParsed.pilotDir, resolve('/workspace/autoapply', 'private', 'pilot'));
   assert.equal(winParsed.profileDir, resolve('/workspace/autoapply', 'private', 'browser-profile'));
 
@@ -74,6 +81,7 @@ test('parseApplyArgs parses Windows and POSIX paths, safe defaults, opt-outs, an
     '--low-memory',
     '--attach=auto',
     '--no-open',
+    '--skip-onboarding',
     '--port', '4400',
   ], {}, { rootDir: '/workspace/autoapply' });
   assert.equal(custom.execute, true);
@@ -86,14 +94,41 @@ test('parseApplyArgs parses Windows and POSIX paths, safe defaults, opt-outs, an
   assert.equal(custom.query, 'senior sdet');
   assert.equal(custom.location, 'bengaluru');
   assert.equal(custom.lowMemory, true);
+  assert.equal(custom.attachMode, 'auto');
   assert.equal(custom.attach, 'auto');
   assert.equal(custom.openBrowser, false);
+  assert.equal(custom.skipOnboarding, true);
   assert.equal(custom.port, 4400);
+
+  const strictAttach = parseApplyArgs(['--resume', 'cv.pdf', '--attach'], {}, { rootDir: '/workspace/autoapply' });
+  assert.equal(strictAttach.attachMode, 'strict');
+  assert.equal(strictAttach.attach, true);
+
+  const strictCdp = parseApplyArgs(
+    ['--resume', 'cv.pdf', '--cdp-url', 'ws://127.0.0.1:9228/devtools/browser'],
+    {},
+    { rootDir: '/workspace/autoapply' },
+  );
+  assert.equal(strictCdp.attachMode, 'strict');
+  assert.equal(strictCdp.attach, true);
+  assert.equal(strictCdp.cdpUrl, 'ws://127.0.0.1:9228/devtools/browser');
+
+  const newBrowser = parseApplyArgs(['--resume', 'cv.pdf', '--new-browser'], {}, { rootDir: '/workspace/autoapply' });
+  assert.equal(newBrowser.attachMode, 'none');
+  assert.equal(newBrowser.attach, false);
+
+  const managedProfile = parseApplyArgs(['--resume', 'cv.pdf', '--managed-profile'], {}, { rootDir: '/workspace/autoapply' });
+  assert.equal(managedProfile.attachMode, 'none');
+  assert.equal(managedProfile.attach, false);
 
   assert.throws(() => parseApplyArgs([], {}), /Missing required --resume/);
   assert.throws(
     () => parseApplyArgs(['--resume', 'cv.pdf', '--dry-run', '--execute'], {}),
     /Choose either --dry-run or --execute/,
+  );
+  assert.throws(
+    () => parseApplyArgs(['--resume', 'cv.pdf', '--attach', '--new-browser'], {}),
+    /Choose either --attach\/--cdp-url or --new-browser\/--managed-profile/,
   );
   assert.throws(
     () => parseApplyArgs(['--resume', 'cv.pdf', '--sites', 'unknownportal'], {}),
@@ -342,6 +377,7 @@ test('runOneCommandApply orchestrates Dashboard + runAutonomousBatch + auth_requ
     '--email', 'alex.example@example.invalid',
     '--port', '0',
     '--no-open',
+    '--skip-onboarding',
   ], {}, { rootDir: root });
 
   // Background watcher: resolves the login handover via the real Dashboard HTTP API once created
@@ -399,6 +435,8 @@ test('runOneCommandApply orchestrates Dashboard + runAutonomousBatch + auth_requ
     const state = await stateRes.json();
     assert.equal(state.run_status.active, false);
     assert.equal(state.run_status.phase, 'idle');
+    assert.equal(typeof state.run_status.low_memory_mode, 'boolean');
+    assert.ok(logs.some((l) => l.startsWith('Readiness: ')));
 
     const ctrlRes = await fetch(`${runOutcome.dashboardUrl}/api/control`, {
       method: 'POST',
@@ -415,4 +453,483 @@ test('runOneCommandApply orchestrates Dashboard + runAutonomousBatch + auth_requ
 
   // Executor lock cleanly released on shutdown
   assert.equal(existsSync(join(pilotDir, 'executor.lock')), false);
+});
+
+test('runOneCommandApply readiness gate waits for onboarding_completed_at even after name+email alone, and skips wait when already ready', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'apply-readiness-gate-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pdf = writeSyntheticPdf(root, 'gate-resume.pdf');
+
+  // Case 1: Fresh ledger pauses in awaiting_onboarding even after saving candidate+email alone,
+  // then unblocks once onboarding_completed: true is saved.
+  const freshPilotDir = join(root, 'private', 'pilot-fresh');
+  const freshLogs = [];
+  let dashUrl = null;
+  let sawAwaitingOnboarding = false;
+  let sawBooleanLowMem = false;
+  let batchCalledCount = 0;
+
+  const freshOpts = parseApplyArgs([
+    '--resume', pdf.path,
+    '--pilot-dir', freshPilotDir,
+    '--sites', 'naukri,cutshort',
+    '--per-site-limit', '1',
+    '--port', '0',
+    '--no-open',
+  ], {}, { rootDir: root });
+
+  const onboardingDriver = (async () => {
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline && !dashUrl) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(dashUrl, 'Dashboard URL should be announced');
+
+    // Wait until phase === 'awaiting_onboarding'
+    while (Date.now() < deadline) {
+      const st = await (await fetch(`${dashUrl}/api/state`)).json();
+      if (st.run_status?.phase === 'awaiting_onboarding') {
+        sawAwaitingOnboarding = true;
+        sawBooleanLowMem = typeof st.run_status.low_memory_mode === 'boolean';
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.equal(sawAwaitingOnboarding, true);
+    assert.equal(sawBooleanLowMem, true);
+
+    // Save ONLY candidate + email (NO onboarding_completed) -> must keep waiting!
+    const partialRes = await fetch(`${dashUrl}/api/preferences`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ candidate: 'Alex Example', email: 'alex.gate@example.invalid' }),
+    });
+    assert.equal(partialRes.status, 200);
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(batchCalledCount, 0, 'Launcher must NOT unblock on candidate+email alone without onboarding_completed_at');
+
+    // Confirm Onboarding Wizard -> must unblock cleanly
+    const completeRes = await fetch(`${dashUrl}/api/preferences`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        candidate: 'Alex Example',
+        email: 'alex.gate@example.invalid',
+        onboarding_completed: true,
+        candidateFacts: {
+          current_ctc_lpa: '24',
+          fixed_ctc_lpa: '20',
+          variable_ctc_lpa: '4',
+          expected_ctc_lpa: '32',
+          notice_days: 30,
+          city: 'Bengaluru',
+          experience_years: '7',
+        },
+        cutshortPreferences: {
+          employment_status: 'Employed',
+          profile_accuracy_user_confirmed: true,
+        },
+      }),
+    });
+    assert.equal(completeRes.status, 200);
+  })();
+
+  const freshOutcome = await runOneCommandApply(freshOpts, {
+    resolvePlaywright: () => 'ok',
+    openSessionFn: async () => ({ context: { setDefaultTimeout() {}, pages: () => [] }, mode: 'mock', close: async () => {} }),
+    runAutonomousBatchFn: async () => {
+      batchCalledCount += 1;
+      return { status: 'batch_preflight_complete', execute: false, jobs_discovered: 0, jobs_processed: 0, jobs_ready: 0, portal_statuses: {} };
+    },
+    waitForExit: false,
+    registerSignals: false,
+    profileWaitPollMs: 40,
+    profileWaitTimeoutMs: 8000,
+    log: (line) => {
+      freshLogs.push(line);
+      const m = /AutoApply Dashboard:\s*(http:\/\/\S+)/.exec(line);
+      if (m) dashUrl = m[1];
+    },
+    logErr: (line) => freshLogs.push(`ERR: ${line}`),
+  });
+  await onboardingDriver;
+  await freshOutcome.shutdown();
+
+  assert.equal(batchCalledCount, 1);
+  assert.ok(freshLogs.some((l) => /missing critical fields:/i.test(l)));
+  assert.ok(freshLogs.some((l) => /Onboarding confirmed in ledger/i.test(l)));
+  assert.ok(freshLogs.some((l) => l.startsWith('Readiness: ')));
+
+  // Case 2: Already-ready ledger proceeds immediately without entering awaiting_onboarding
+  const readyPilotDir = join(root, 'private', 'pilot-ready');
+  mkdirSync(readyPilotDir, { recursive: true });
+  writeFileSync(join(readyPilotDir, 'pilot-ledger.json'), JSON.stringify({
+    candidate: 'Alex Ready',
+    email: 'alex.ready@example.invalid',
+    candidate_facts: {
+      current_ctc_lpa: 24,
+      fixed_ctc_lpa: 20,
+      variable_ctc_lpa: 4,
+      expected_ctc_lpa: 32,
+      serving_notice: 'No',
+      notice_days: 30,
+      city: 'Bengaluru',
+      experience_years: '7',
+    },
+    sites: {},
+    playwright_attempts: [],
+    reconciliations: [],
+    saved_form_answers: [],
+  }, null, 2));
+
+  const readyLogs = [];
+  let readyBatchCalls = 0;
+  const readyOpts = parseApplyArgs([
+    '--resume', pdf.path,
+    '--pilot-dir', readyPilotDir,
+    '--sites', 'naukri',
+    '--per-site-limit', '1',
+    '--port', '0',
+    '--no-open',
+  ], {}, { rootDir: root });
+
+  const readyOutcome = await runOneCommandApply(readyOpts, {
+    resolvePlaywright: () => 'ok',
+    openSessionFn: async () => ({ context: { setDefaultTimeout() {}, pages: () => [] }, mode: 'mock', close: async () => {} }),
+    runAutonomousBatchFn: async () => {
+      readyBatchCalls += 1;
+      return { status: 'batch_preflight_complete', execute: false, jobs_discovered: 0, jobs_processed: 0, jobs_ready: 0, portal_statuses: {} };
+    },
+    waitForExit: false,
+    registerSignals: false,
+    profileWaitTimeoutMs: 500,
+    log: (line) => readyLogs.push(line),
+    logErr: (line) => readyLogs.push(`ERR: ${line}`),
+  });
+  await readyOutcome.shutdown();
+
+  assert.equal(readyBatchCalls, 1);
+  assert.equal(readyLogs.some((l) => /First-run onboarding required/i.test(l)), false);
+  assert.ok(readyLogs.some((l) => /Readiness:.*Naukri 75%/.test(l)));
+
+  // Case 3: --skip-onboarding bypasses onboarding wait even on an empty ledger
+  const skipPilotDir = join(root, 'private', 'pilot-skip');
+  mkdirSync(skipPilotDir, { recursive: true });
+  const skipLogs = [];
+  let skipBatchCalls = 0;
+  const skipOpts = parseApplyArgs([
+    '--resume', pdf.path,
+    '--pilot-dir', skipPilotDir,
+    '--sites', 'naukri',
+    '--per-site-limit', '1',
+    '--port', '0',
+    '--no-open',
+    '--skip-onboarding',
+  ], {}, { rootDir: root });
+
+  const skipOutcome = await runOneCommandApply(skipOpts, {
+    resolvePlaywright: () => 'ok',
+    openSessionFn: async () => ({ context: { setDefaultTimeout() {}, pages: () => [] }, mode: 'mock', close: async () => {} }),
+    runAutonomousBatchFn: async () => {
+      skipBatchCalls += 1;
+      return { status: 'batch_preflight_complete', execute: false, jobs_discovered: 0, jobs_processed: 0, jobs_ready: 0, portal_statuses: {} };
+    },
+    waitForExit: false,
+    registerSignals: false,
+    profileWaitTimeoutMs: 500,
+    log: (line) => skipLogs.push(line),
+    logErr: (line) => skipLogs.push(`ERR: ${line}`),
+  });
+  await skipOutcome.shutdown();
+
+  assert.equal(skipBatchCalls, 1);
+  assert.equal(skipLogs.some((l) => /First-run onboarding required/i.test(l)), false);
+  assert.ok(skipLogs.some((l) => l.startsWith('Readiness: ')));
+});
+
+test('Dashboard 4-Step Guided Onboarding Wizard walks through LWD, CTC sum helper, Cutshort consent, Readiness Meter, and Confirm & Start', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'apply-wizard-ui-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ledgerPath = join(root, 'pilot-ledger.json');
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: '',
+    email: '',
+    candidate_facts: {},
+    sites: {},
+    playwright_attempts: [],
+    reconciliations: [],
+    saved_form_answers: [],
+  }, null, 2));
+
+  const dash = await startDashboardServer({
+    pilotDir: root,
+    ledgerPath,
+    host: '127.0.0.1',
+    port: 0,
+  });
+  t.after(() => dash.close());
+
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+
+  await page.goto(dash.url, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#onboardingWizard', { state: 'visible', timeout: 8000 });
+
+  // Step 1: Identity & Links
+  await page.fill('#wizCandidate', 'Alex Wizard');
+  await page.fill('#wizEmail', 'alex.wizard@example.invalid');
+  await page.fill('#wizPhone', '+91 9876543210');
+  await page.fill('#wizCurrentTitle', 'Senior SDET');
+  await page.fill('#wizCurrentCompany', 'Acme Labs');
+  await page.fill('#wizLinkedin', 'https://linkedin.com/in/alex-wizard');
+  await page.click('#wizNextBtn');
+
+  // Step 2: Compensation & Notice/LWD
+  await page.waitForSelector('#wizPane2.active', { state: 'visible' });
+  await page.fill('#wizCurrentCtc', '25');
+  await page.fill('#wizFixedCtc', '20');
+  await page.fill('#wizVariableCtc', '3');
+  const warnHint = await page.textContent('#wizCtcSumHint');
+  assert.match(warnHint, /differs from Current Total 25 LPA/);
+
+  await page.fill('#wizVariableCtc', '5');
+  const okHint = await page.textContent('#wizCtcSumHint');
+  assert.match(okHint, /Fixed \+ Variable = 25 LPA/);
+  await page.fill('#wizExpectedCtc', '32');
+
+  // Serving Notice -> Yes highlights LWD and calculates remaining days
+  await page.selectOption('#wizServingNotice', 'Yes');
+  const futureDate = new Date(Date.now() + 20 * 86400000);
+  const futureIso = futureDate.toISOString().slice(0, 10);
+  const expectedDdMmYyyy = `${futureIso.slice(8, 10)}-${futureIso.slice(5, 7)}-${futureIso.slice(0, 4)}`;
+  await page.fill('#wizLastWorkingDay', futureIso);
+  const lwdHint = await page.textContent('#wizLwdRemainingHint');
+  assert.match(lwdHint, /\d+ days remaining until LWD/);
+  await page.click('#wizNextBtn');
+
+  // Step 3: Location & Work Auth
+  await page.waitForSelector('#wizPane3.active', { state: 'visible' });
+  await page.fill('#wizCity', 'Bengaluru');
+  await page.fill('#wizCountry', 'India');
+  await page.fill('#wizPreferredLocations', 'Bengaluru, Remote');
+  await page.click('#wizNextBtn');
+
+  // Step 4: Experience, Cutshort Accuracy & Readiness Meter
+  await page.waitForSelector('#wizPane4.active', { state: 'visible' });
+  await page.fill('#wizTotalExp', '7');
+  await page.fill('#wizEmploymentStatus', 'Serving Notice');
+  await page.check('#wizCutshortAccuracyConfirmed');
+
+  const meterText = await page.textContent('#portalReadinessMeter');
+  assert.match(meterText, /Naukri/);
+  assert.match(meterText, /Cutshort/);
+  assert.match(meterText, /ATS/);
+  const overallText = await page.textContent('#portalReadinessOverallPill');
+  assert.match(overallText, /100% Ready/);
+
+  // Confirm & Start persists onboarding_completed_at + normalized LWD + Cutshort consent
+  await page.click('#wizConfirmStartBtn');
+  await page.waitForFunction(() => {
+    const el = document.getElementById('onboardingWizard');
+    return el && getComputedStyle(el).display === 'none';
+  }, { timeout: 5000 });
+
+  const saved = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(saved.candidate, 'Alex Wizard');
+  assert.equal(saved.email, 'alex.wizard@example.invalid');
+  assert.equal(saved.candidate_facts.phone, '+91 9876543210');
+  assert.equal(saved.candidate_facts.current_title, 'Senior SDET');
+  assert.equal(saved.candidate_facts.notice_end_date, futureIso);
+  assert.equal(saved.sites.cutshort.notice_end_date, expectedDdMmYyyy);
+  assert.equal(saved.sites.cutshort.profile_accuracy_user_confirmed, true);
+  assert.ok(saved.candidate_facts.onboarding_completed_at, 'onboarding_completed_at should be stamped');
+});
+
+test('runOneCommandApply defaults to attachMode=auto (prefers existing CDP Chrome, falls back cleanly, and respects --new-browser / --managed-profile / strict --attach)', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'apply-attach-default-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pdf = writeSyntheticPdf(root, 'resume.pdf');
+
+  // 1. Default attachMode: 'auto' attaches to existing Chrome when CDP probe finds a loopback URL
+  const attachPilotDir = join(root, 'private', 'pilot-attach-ok');
+  mkdirSync(attachPilotDir, { recursive: true });
+  const attachLogs = [];
+  let bridgeTarget = null;
+  let managedCalls = 0;
+  let handshakeMarked = false;
+  let bridgeClosed = false;
+  let browserClosed = false;
+
+  const attachOpts = parseApplyArgs([
+    '--resume', pdf.path,
+    '--pilot-dir', attachPilotDir,
+    '--sites', 'naukri',
+    '--per-site-limit', '1',
+    '--port', '0',
+    '--no-open',
+    '--skip-onboarding',
+  ], {}, { rootDir: root });
+  assert.equal(attachOpts.attachMode, 'auto');
+
+  const attachOutcome = await runOneCommandApply(attachOpts, {
+    resolvePlaywright: () => 'ok',
+    probeLoopbackCdpUrlFn: async () => 'ws://127.0.0.1:9222/devtools/browser/existing-1',
+    openApprovedCdpBridgeFn: async (ws) => {
+      bridgeTarget = ws;
+      return {
+        wsEndpoint: 'ws://127.0.0.1:59999/devtools/browser/proxy-1',
+        markHandshakeComplete: () => { handshakeMarked = true; },
+        close: async () => { bridgeClosed = true; },
+      };
+    },
+    connectOverCdpFn: async () => ({
+      contexts: () => [{ setDefaultTimeout() {}, pages: () => [] }],
+      close: async () => { browserClosed = true; },
+    }),
+    openManagedSessionFn: async () => {
+      managedCalls += 1;
+      return { context: { setDefaultTimeout() {}, pages: () => [] }, mode: 'managed', close: async () => {} };
+    },
+    runAutonomousBatchFn: async () => ({
+      status: 'batch_preflight_complete', execute: false, jobs_discovered: 0, jobs_processed: 0, jobs_ready: 0, portal_statuses: {},
+    }),
+    waitForExit: false,
+    registerSignals: false,
+    log: (line) => attachLogs.push(line),
+    logErr: (line) => attachLogs.push(`ERR: ${line}`),
+  });
+  await attachOutcome.shutdown();
+
+  assert.equal(bridgeTarget, 'ws://127.0.0.1:9222/devtools/browser/existing-1');
+  assert.equal(handshakeMarked, true);
+  assert.equal(managedCalls, 0);
+  assert.equal(browserClosed, true);
+  assert.equal(bridgeClosed, true);
+  assert.ok(
+    attachLogs.some((l) => l.includes('Attached to existing Chrome window (ws://127.0.0.1:9222/devtools/browser/existing-1)')),
+  );
+
+  // 2. Default attachMode: 'auto' falls back to managed persistent profile when probe returns null
+  const fallbackPilotDir = join(root, 'private', 'pilot-attach-fallback');
+  mkdirSync(fallbackPilotDir, { recursive: true });
+  const fallbackLogs = [];
+  let fallbackManagedCalls = 0;
+  let fallbackBridgeCalls = 0;
+
+  const fallbackOpts = parseApplyArgs([
+    '--resume', pdf.path,
+    '--pilot-dir', fallbackPilotDir,
+    '--sites', 'naukri',
+    '--per-site-limit', '1',
+    '--port', '0',
+    '--no-open',
+    '--skip-onboarding',
+  ], {}, { rootDir: root });
+
+  const fallbackOutcome = await runOneCommandApply(fallbackOpts, {
+    resolvePlaywright: () => 'ok',
+    probeLoopbackCdpUrlFn: async () => null,
+    openApprovedCdpBridgeFn: async () => {
+      fallbackBridgeCalls += 1;
+      throw new Error('should not call bridge when auto probe returns null');
+    },
+    openManagedSessionFn: async () => {
+      fallbackManagedCalls += 1;
+      return { context: { setDefaultTimeout() {}, pages: () => [] }, mode: 'managed', close: async () => {} };
+    },
+    runAutonomousBatchFn: async () => ({
+      status: 'batch_preflight_complete', execute: false, jobs_discovered: 0, jobs_processed: 0, jobs_ready: 0, portal_statuses: {},
+    }),
+    waitForExit: false,
+    registerSignals: false,
+    log: (line) => fallbackLogs.push(line),
+    logErr: (line) => fallbackLogs.push(`ERR: ${line}`),
+  });
+  await fallbackOutcome.shutdown();
+
+  assert.equal(fallbackBridgeCalls, 0);
+  assert.equal(fallbackManagedCalls, 1);
+  assert.ok(
+    fallbackLogs.some((l) => l.includes('No existing Chrome CDP detected on 9222/9228') && l.includes('chrome://inspect/#remote-debugging')),
+  );
+
+  // 3. --new-browser / --managed-profile skips CDP probing completely and launches managed profile directly
+  const managedPilotDir = join(root, 'private', 'pilot-new-browser');
+  mkdirSync(managedPilotDir, { recursive: true });
+  const managedLogs = [];
+  let probeCalls = 0;
+  let directManagedCalls = 0;
+
+  const managedOpts = parseApplyArgs([
+    '--resume', pdf.path,
+    '--pilot-dir', managedPilotDir,
+    '--sites', 'naukri',
+    '--per-site-limit', '1',
+    '--port', '0',
+    '--no-open',
+    '--skip-onboarding',
+    '--new-browser',
+  ], {}, { rootDir: root });
+  assert.equal(managedOpts.attachMode, 'none');
+
+  const managedOutcome = await runOneCommandApply(managedOpts, {
+    resolvePlaywright: () => 'ok',
+    probeLoopbackCdpUrlFn: async () => {
+      probeCalls += 1;
+      return 'ws://127.0.0.1:9222/devtools/browser/should-not-probe';
+    },
+    openManagedSessionFn: async () => {
+      directManagedCalls += 1;
+      return { context: { setDefaultTimeout() {}, pages: () => [] }, mode: 'managed', close: async () => {} };
+    },
+    runAutonomousBatchFn: async () => ({
+      status: 'batch_preflight_complete', execute: false, jobs_discovered: 0, jobs_processed: 0, jobs_ready: 0, portal_statuses: {},
+    }),
+    waitForExit: false,
+    registerSignals: false,
+    log: (line) => managedLogs.push(line),
+    logErr: (line) => managedLogs.push(`ERR: ${line}`),
+  });
+  await managedOutcome.shutdown();
+
+  assert.equal(probeCalls, 0);
+  assert.equal(directManagedCalls, 1);
+  assert.equal(managedLogs.some((l) => /No existing Chrome CDP detected/.test(l)), false);
+
+  // 4. Strict --attach fails cleanly instead of falling back when CDP connection fails
+  const strictPilotDir = join(root, 'private', 'pilot-strict-attach');
+  mkdirSync(strictPilotDir, { recursive: true });
+  let strictManagedCalls = 0;
+  const strictOpts = parseApplyArgs([
+    '--resume', pdf.path,
+    '--pilot-dir', strictPilotDir,
+    '--sites', 'naukri',
+    '--per-site-limit', '1',
+    '--port', '0',
+    '--no-open',
+    '--skip-onboarding',
+    '--attach',
+  ], {}, { rootDir: root });
+  assert.equal(strictOpts.attachMode, 'strict');
+
+  await assert.rejects(
+    () => runOneCommandApply(strictOpts, {
+      resolvePlaywright: () => 'ok',
+      probeLoopbackCdpUrlFn: async () => null,
+      openApprovedCdpBridgeFn: async () => {
+        throw new Error('CDP port 9222 unreachable');
+      },
+      openManagedSessionFn: async () => {
+        strictManagedCalls += 1;
+        return { context: { setDefaultTimeout() {}, pages: () => [] }, mode: 'managed', close: async () => {} };
+      },
+      waitForExit: false,
+      registerSignals: false,
+      log: () => {},
+      logErr: () => {},
+    }),
+    /CDP port 9222 unreachable/,
+  );
+  assert.equal(strictManagedCalls, 0);
 });

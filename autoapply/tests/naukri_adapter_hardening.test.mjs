@@ -558,3 +558,214 @@ test('Defect #3: Naukri exact publication timestamp gate blocks 25.2h stale or m
   assert.equal(ready.status, 'ready');
   assert.equal(ready.evidence.freshness.exact, true);
 });
+
+test('Onboarding: Naukri CTC & general YoE range-bucket matching + new facts in tryHandleChatbot', async t => {
+  const facts = {
+    current_ctc_lpa: 22,
+    fixed_ctc_lpa: 18,
+    expected_ctc_lpa: 32,
+    experience_years: 9,
+    current_company: 'Acme Cloud Labs',
+    current_title: 'Lead SDET',
+    holding_offer: 'Yes',
+    offer_ctc_lpa: 30,
+    highest_degree: 'B.Tech',
+    graduation_year: 2017,
+    notice_end_date: '2026-12-31',
+    skill_experience_years: { Playwright: 4 },
+  };
+
+  // CTC range buckets (current, fixed, expected, offer)
+  assert.deepEqual(
+    resolveOptionSelection('What is your expected CTC in LPA?', ['Up to 15 LPA', '15-20 LPA', '20-30 Lakhs', '30+ LPA'], facts),
+    ['30+ LPA'],
+  );
+  assert.deepEqual(
+    resolveOptionSelection('What is your current annual salary?', ['Up to 15 LPA', '15-20 LPA', '20-30 Lakhs', 'Above 30 LPA'], facts),
+    ['20-30 Lakhs'],
+  );
+  assert.deepEqual(
+    resolveOptionSelection('What is your current fixed CTC?', ['Up to 15 LPA', '15-20 LPA', '20-30 Lakhs'], facts),
+    ['15-20 LPA'],
+  );
+  assert.deepEqual(
+    resolveOptionSelection('Expected compensation range?', ['Below 25 LPA', 'Above 25 LPA'], facts),
+    ['Above 25 LPA'],
+  );
+
+  // General experience_years range buckets (without specific skill)
+  assert.deepEqual(
+    resolveOptionSelection('What is your total work experience?', ['<3 years', '3-5 years', '6-10 years', '10+ years'], facts),
+    ['6-10 years'],
+  );
+  assert.deepEqual(
+    resolveOptionSelection('Total years of experience', ['0-3 years', '4-7 years', '8+ years'], facts),
+    ['8+ years'],
+  );
+  // Unknown specific skill must STILL fail closed (must NOT fall back to total experience_years!)
+  assert.equal(
+    resolveOptionSelection('How many years of experience do you have in Rust?', ['0-3 years', '4-7 years', '8+ years'], facts),
+    null,
+  );
+
+  // Holding offer Yes/No + highest degree options
+  assert.deepEqual(
+    resolveOptionSelection('Are you currently holding any offer in hand?', ['Yes', 'No'], facts),
+    ['Yes'],
+  );
+  assert.deepEqual(
+    resolveOptionSelection('What is your highest educational qualification?', ['Diploma', 'B.Tech', 'M.Tech', 'MBA'], facts),
+    ['B.Tech'],
+  );
+
+  // End-to-end multi-round Naukri chatbot using current_company, current_title, holding_offer, expected CTC bucket, and total YoE bucket
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+  await page.setContent(`
+    <div class="chatbot_Drawer">
+      <div class="botMsg">What is your current company?</div>
+      <input type="text" id="chatInput" />
+      <button id="sendBtn" class="sendMsg">Save</button>
+    </div>
+    <script>
+      const drawer = document.querySelector('.chatbot_Drawer');
+      let step = 0;
+      function bind(btnId, check) {
+        document.getElementById(btnId).addEventListener('click', () => {
+          if (!check()) return;
+          step++;
+          if (step === 1) {
+            drawer.innerHTML = '<div class="botMsg">What is your current job title?</div>'
+              + '<input type="text" id="titleInput" /><button id="save1" class="sendMsg">Save</button>';
+            bind('save1', () => document.getElementById('titleInput').value.trim() === 'Lead SDET');
+          } else if (step === 2) {
+            drawer.innerHTML = '<div class="botMsg">Are you holding any offer in hand?</div>'
+              + '<div role="radiogroup"><div role="radio" id="rYes" aria-checked="false" onclick="this.setAttribute(\\'aria-checked\\',\\'true\\')">Yes</div>'
+              + '<div role="radio" id="rNo" aria-checked="false" onclick="this.setAttribute(\\'aria-checked\\',\\'true\\')">No</div></div>'
+              + '<button id="save2" class="sendMsg">Save</button>';
+            bind('save2', () => document.getElementById('rYes').getAttribute('aria-checked') === 'true');
+          } else if (step === 3) {
+            drawer.innerHTML = '<div class="botMsg">What is your expected CTC in LPA?</div>'
+              + '<div class="chipInDrawer" id="c1">15-20 LPA</div>'
+              + '<div class="chipInDrawer" id="c2">20-30 Lakhs</div>'
+              + '<div class="chipInDrawer" id="c3">30+ LPA</div>';
+            document.getElementById('c3').addEventListener('click', () => {
+              step++;
+              drawer.innerHTML = '<div class="botMsg">What is your total work experience?</div>'
+                + '<div class="chipInDrawer" id="y1">3-5 years</div>'
+                + '<div class="chipInDrawer" id="y2">6-10 years</div>';
+              document.getElementById('y2').addEventListener('click', () => {
+                drawer.innerHTML = '<div class="botMsg">You have successfully applied to "Lead SDET"</div>';
+              });
+            });
+          }
+        });
+      }
+      bind('sendBtn', () => document.getElementById('chatInput').value.trim() === 'Acme Cloud Labs');
+    </script>
+  `);
+
+  const trace = [];
+  const outcome = await tryHandleChatbot(page, facts, trace);
+  assert.equal(outcome, 'confirmed_text');
+  assert.equal(trace.filter(entry => entry.resolvedAnswer).length, 5);
+});
+
+test('Live Naukri fix: round-0 waits up to 4000ms for 600ms async-delayed chatbot drawer and handles role=dialog + case-variant chatBot drawer', async t => {
+  // 1) Direct tryHandleChatbot on a drawer that mounts 600ms after invocation (simulates live React fetch/animation)
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+  await page.setContent(`
+    <div id="mount"></div>
+    <script>
+      setTimeout(() => {
+        const d = document.createElement('div');
+        d.className = 'styles_chatBotDrawerWrapper__xyz';
+        d.innerHTML = '<div class="botMsg">What is your current CTC in LPA?</div>'
+          + '<div id="ce" contenteditable="true"></div>'
+          + '<button id="saveBtn" class="sendMsg">Save</button>';
+        document.getElementById('mount').appendChild(d);
+        document.getElementById('saveBtn').addEventListener('click', () => {
+          if (document.getElementById('ce').innerText.trim() === '24') {
+            d.innerHTML = '<p>You have successfully applied</p>';
+          }
+        });
+      }, 600);
+    </script>
+  `);
+  const delayedTrace = [];
+  const delayedOutcome = await tryHandleChatbot(page, { current_ctc_lpa: 24 }, delayedTrace);
+  assert.equal(delayedOutcome, 'confirmed_text');
+  assert.equal(delayedTrace.some(entry => entry.outcome === 'drawer_not_visible'), false);
+
+  // 2) End-to-end runNaukri where Apply triggers a 600ms-delayed role="dialog" questionnaire + full confirmation
+  let appliedDone = false;
+  const attachRoute = await startNaukriLoopback(t, url => {
+    if (url.pathname === '/mnjuser/profile') {
+      return {
+        body: `<p>Alex Example</p><p>alex.example@example.invalid</p><p>Resume headline</p>
+          <input id="attachCV" type="file" accept=".pdf" />
+          <div id="toast" style="display:none">Resume has been successfully uploaded</div>
+          <script>document.getElementById('attachCV').addEventListener('change', () => { document.getElementById('toast').style.display = 'block'; });</script>`,
+      };
+    }
+    if (url.pathname === '/job-listings-delayed-drawer-120326501899') {
+      return {
+        body: `<h1>Senior SDET</h1>
+          ${appliedDone ? '<button>Applied</button>' : '<button id="apply-button">Apply</button>'}
+          <script>
+            document.getElementById('apply-button')?.addEventListener('click', () => {
+              setTimeout(() => {
+                const dlg = document.createElement('div');
+                dlg.setAttribute('role', 'dialog');
+                dlg.innerHTML = '<div class="botMsg">What is your notice period (in days)?</div>'
+                  + '<input type="text" id="npInput" />'
+                  + '<button id="npSave" type="button">Save</button>';
+                document.body.appendChild(dlg);
+                document.getElementById('npSave').addEventListener('click', () => {
+                  if (document.getElementById('npInput').value.trim() === '60') {
+                    dlg.innerHTML = '<p>Applied to "Senior SDET"</p>';
+                  }
+                });
+              }, 600);
+            });
+          </script>`,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+  const ctx2 = await sharedBrowser.newContext();
+  t.after(() => ctx2.close());
+  await attachRoute(ctx2, ['naukri.com', 'www.naukri.com']);
+  let loads = 0;
+  ctx2.on('response', r => {
+    if (r.url().includes('/job-listings-delayed-drawer-120326501899')) {
+      loads += 1;
+      if (loads >= 2) appliedDone = true;
+    }
+  });
+  const env = makeNaukriFixtureEnv(t);
+  const ledgerData = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
+  ledgerData.candidate_facts = { notice_days: 60 };
+  writeFileSync(env.ledgerPath, JSON.stringify(ledgerData, null, 2));
+
+  const res = await runNaukri({
+    context: ctx2,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'naukri',
+      execute: true,
+      directOnly: true,
+      batchId: env.batchId,
+      jobUrl: 'https://www.naukri.com/job-listings-delayed-drawer-120326501899',
+      expectedTitle: 'Senior SDET',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(res.status, 'submitted');
+});

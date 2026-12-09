@@ -4,8 +4,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  SAFE_HANDOVER_FACT_KEYS,
+  computeRemainingNoticeDaysFromLwd,
   findSavedFormAnswer,
   hasPastInterviewDate,
+  inferCanonicalFactKey,
   matchOptionValue,
   matchValuesToOptions,
   matchesJobFilters,
@@ -13,9 +16,12 @@ import {
   normalizeSavedAnswerValues,
   parseExactPostedTimestamp,
   parseExperienceRangeFromText,
+  parseLwdDate,
   parseSalaryLpaFromText,
+  resolveDeterministicFact,
   resolveExtendedDeterministicFact,
   resolveExtendedOptionSelection,
+  resolveOptionSelection,
 } from '../autoapply/form_answers.mjs';
 import {
   deleteSavedFormAnswer,
@@ -803,4 +809,149 @@ test('matchesJobFilters enforces exact 24h boundary (23.9h pass vs 25.2h reject)
     { nowMs },
   );
   assert.deepEqual(missingRelaxed, { allowed: true, reason: null });
+});
+
+test('parseLwdDate & computeRemainingNoticeDaysFromLwd accept both ISO and DD-MM-YYYY', () => {
+  const fromIso = parseLwdDate('2026-12-31');
+  assert.ok(fromIso);
+  assert.equal(fromIso.iso, '2026-12-31');
+  assert.equal(fromIso.ddmmyyyy, '31-12-2026');
+  assert.equal(fromIso.dateUtc.toISOString(), '2026-12-31T00:00:00.000Z');
+
+  const fromDmy = parseLwdDate('31-12-2026');
+  assert.ok(fromDmy);
+  assert.equal(fromDmy.iso, '2026-12-31');
+  assert.equal(fromDmy.ddmmyyyy, '31-12-2026');
+
+  assert.equal(parseLwdDate('2026-02-30'), null);
+  assert.equal(parseLwdDate('invalid'), null);
+
+  const nowMs = Date.UTC(2026, 11, 11, 0, 0, 0); // 2026-12-11
+  assert.equal(computeRemainingNoticeDaysFromLwd('2026-12-31', nowMs), 20);
+  assert.equal(computeRemainingNoticeDaysFromLwd('31-12-2026', nowMs), 20);
+  assert.equal(computeRemainingNoticeDaysFromLwd('2026-12-11', nowMs), 0);
+  assert.equal(computeRemainingNoticeDaysFromLwd('2026-12-01', nowMs), null); // in the past
+});
+
+test('expanded deterministic fact and option resolvers cover company, title, phone, education, offers, LWD, and explicit BGV', () => {
+  const nowMs = Date.UTC(2026, 11, 11, 0, 0, 0);
+  const facts = {
+    current_company: 'Acme Labs',
+    current_title: 'Staff QA Engineer',
+    phone: '+91-9876543210',
+    highest_degree: 'B.Tech',
+    graduation_year: 2018,
+    college: 'NIT Surathkal',
+    github_url: 'https://github.com/alex-example',
+    portfolio_url: 'https://alex.example.invalid',
+    holding_offer: 'Yes',
+    offer_ctc_lpa: 34,
+    min_negotiable_notice_days: 15,
+    serving_notice: 'Yes',
+    notice_end_date: '31-12-2026',
+    notice_negotiable: 'Yes',
+    ctc_negotiable: 'No',
+    willing_to_relocate: 'Yes',
+  };
+
+  assert.equal(resolveDeterministicFact('What is your current company?', facts), 'Acme Labs');
+  assert.equal(resolveDeterministicFact('What was your previous company?', facts), null);
+  assert.equal(resolveDeterministicFact('Current designation / job title?', facts), 'Staff QA Engineer');
+  assert.equal(resolveDeterministicFact('WhatsApp / mobile number', facts), '+91-9876543210');
+  assert.equal(resolveDeterministicFact('Highest educational qualification', facts), 'B.Tech');
+  assert.equal(resolveDeterministicFact('Year of passing / graduation year', facts), '2018');
+  assert.equal(resolveDeterministicFact('Are you holding any offer in hand?', facts), 'Yes');
+  assert.equal(resolveDeterministicFact('What is your offered CTC in LPA?', facts), '34');
+  assert.equal(resolveDeterministicFact('Minimum negotiable notice period in days', facts), '15');
+  assert.equal(resolveDeterministicFact('What is your Last Working Day (LWD)?', facts), '2026-12-31');
+  assert.equal(resolveDeterministicFact('Remaining notice days left?', facts, { nowMs }), '20');
+  assert.equal(resolveDeterministicFact('GitHub profile URL', facts), 'https://github.com/alex-example');
+  assert.equal(resolveDeterministicFact('Portfolio website URL', facts), 'https://alex.example.invalid');
+
+  // BGV consent MUST NOT be guessed when unset, and resolves ONLY when explicitly set
+  assert.equal(resolveDeterministicFact('Do you consent to background verification (BGV)?', facts), null);
+  assert.equal(resolveOptionSelection('Do you consent to BGV check?', ['Yes', 'No'], facts), null);
+  assert.equal(resolveDeterministicFact('Do you consent to background verification (BGV)?', { ...facts, bgv_consent: true }), 'Yes');
+  assert.deepEqual(resolveOptionSelection('Do you consent to BGV check?', ['Yes', 'No'], { ...facts, bgv_consent: true }), ['Yes']);
+
+  // Option resolvers for offers, notice/CTC negotiability, relocation, degree
+  assert.deepEqual(resolveOptionSelection('Are you holding any offer in hand?', ['Yes', 'No'], facts), ['Yes']);
+  assert.deepEqual(resolveOptionSelection('Is your notice period negotiable?', ['Yes', 'No'], facts), ['Yes']);
+  assert.deepEqual(resolveOptionSelection('Is your expected CTC negotiable?', ['Yes', 'No'], facts), ['No']);
+  assert.deepEqual(resolveOptionSelection('Are you willing to relocate?', ['Yes', 'No'], facts), ['Yes']);
+  assert.deepEqual(
+    resolveOptionSelection('Are you willing to relocate to Bengaluru?', ['Yes', 'No'], {
+      ...facts,
+      city: 'Pune',
+      relocation_cities: ['Bengaluru', 'Pune'],
+    }),
+    ['Yes'],
+  );
+  // P0-10: unlisted destination city MUST fail closed (return null)
+  assert.equal(
+    resolveOptionSelection('Are you willing to relocate to Chennai?', ['Yes', 'No'], {
+      ...facts,
+      city: 'Pune',
+      relocation_cities: ['Bengaluru', 'Pune'],
+    }),
+    null,
+  );
+  assert.deepEqual(resolveOptionSelection('Highest degree', ['B.Tech', 'M.Tech', 'MBA'], facts), ['B.Tech']);
+});
+
+test('inferCanonicalFactKey maps safe screening questions and strictly returns null for legal/EEO/visa/skill-specific questions', () => {
+  assert.equal(SAFE_HANDOVER_FACT_KEYS.has('notice_end_date'), true);
+  assert.equal(SAFE_HANDOVER_FACT_KEYS.has('work_authorization'), false);
+  assert.equal(SAFE_HANDOVER_FACT_KEYS.has('requires_sponsorship'), false);
+  assert.equal(SAFE_HANDOVER_FACT_KEYS.has('bgv_consent'), false);
+
+  const safeCases = [
+    ['What is your Last Working Day (LWD)?', 'notice_end_date'],
+    ['Are you currently serving notice period?', 'serving_notice'],
+    ['Minimum negotiable notice period in days', 'min_negotiable_notice_days'],
+    ['Is your notice period negotiable?', 'notice_negotiable'],
+    ['What is your notice period?', 'notice_days'],
+    ['Current fixed CTC in LPA', 'fixed_ctc_lpa'],
+    ['Current variable bonus component in LPA', 'variable_ctc_lpa'],
+    ['Current total CTC in LPA', 'current_ctc_lpa'],
+    ['Expected CTC in LPA', 'expected_ctc_lpa'],
+    ['Is your expected salary negotiable?', 'ctc_negotiable'],
+    ['Are you holding any other offer in hand?', 'holding_offer'],
+    ['Offered CTC in hand (LPA)', 'offer_ctc_lpa'],
+    ['Current city / location', 'city'],
+    ['Are you willing to relocate?', 'willing_to_relocate'],
+    ['Preferred work mode (Remote/Hybrid/Onsite)', 'work_mode'],
+    ['Total years of experience', 'experience_years'],
+    ['Relevant years of experience', 'relevant_experience_years'],
+    ['What is your current company?', 'current_company'],
+    ['Current job title / designation', 'current_title'],
+    ['Mobile / phone number', 'phone'],
+    ['Highest educational qualification', 'highest_degree'],
+    ['Graduation year', 'graduation_year'],
+    ['College / university name', 'college'],
+    ['LinkedIn profile URL', 'linkedin_url'],
+    ['GitHub URL', 'github_url'],
+    ['Personal website / portfolio URL', 'portfolio_url'],
+  ];
+  for (const [q, expected] of safeCases) {
+    const inferred = inferCanonicalFactKey(q);
+    assert.equal(inferred, expected, `Expected ${expected} for "${q}", got ${inferred}`);
+    assert.ok(SAFE_HANDOVER_FACT_KEYS.has(inferred));
+  }
+
+  // Strictly null for legal, EEO, visa, sponsorship, disability, criminal, terms, BGV, and skill-specific YoE
+  const blockedCases = [
+    'Do you require visa sponsorship now or in the future?',
+    'Are you legally authorized to work in the United States?',
+    'What is your gender / race / ethnicity (EEO)?',
+    'Do you have a disability or veteran status?',
+    'Have you ever been convicted of a felony or criminal offense?',
+    'Do you agree to the Terms and Conditions and Privacy Policy?',
+    'Do you consent to a background verification check (BGV)?',
+    'How many years of experience do you have in Kubernetes?',
+    'Expected salary in USD',
+  ];
+  for (const q of blockedCases) {
+    assert.equal(inferCanonicalFactKey(q), null, `Expected null for unsafe/specific question: "${q}"`);
+  }
 });

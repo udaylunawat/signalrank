@@ -6,12 +6,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'no
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
+  CANDIDATE_FACT_FIELDS,
   MAX_BATCH_SITE_LIMIT,
   PORTAL_ALLOWED_HOSTS,
-  advancePilotBatch, canonicalJob, claimPilotAttempt, exportPreferencesSnapshot,
+  advancePilotBatch, canonicalJob, claimPilotAttempt, computePortalReadiness,
+  exportPreferencesSnapshot, formatDateDdMmYyyy,
   hashProfileIdentity, importPreferencesSnapshot, isAttemptKeyBlocked,
   isHostAllowedForSite, isSharedProfileResumeCurrent, markAttemptUnconfirmed,
-  matchCandidateIdentity, normalizeJobFilters,
+  matchCandidateIdentity, normalizeDateToIso, normalizeJobFilters,
   recordReconciliation, recordSelectorDrift, recordSharedProfileResumeUpload,
   updateCandidatePreferences, updatePilotAttempt, updatePortalRateState,
   upsertAssistedAtsQueueItems, upsertSavedFormAnswer,
@@ -977,4 +979,161 @@ test('normalizeJobFilters preserves max_age_hours, require_exact_timestamp, dire
       }),
     /timestamp_unavailable/,
   );
+});
+
+test('normalizeDateToIso & formatDateDdMmYyyy handle ISO/DMY dates and reject invalid calendar dates', () => {
+  assert.equal(normalizeDateToIso('2026-12-31'), '2026-12-31');
+  assert.equal(normalizeDateToIso('31-12-2026'), '2026-12-31');
+  assert.equal(normalizeDateToIso('05/03/2026'), '2026-03-05');
+  assert.equal(normalizeDateToIso('2024-02-29'), '2024-02-29'); // leap year
+  assert.equal(normalizeDateToIso('2026-02-29'), null); // non-leap year
+  assert.equal(normalizeDateToIso('31-04-2026'), null); // April has 30 days
+  assert.equal(normalizeDateToIso('not-a-date'), null);
+  assert.equal(normalizeDateToIso(''), null);
+
+  assert.equal(formatDateDdMmYyyy('2026-12-31'), '31-12-2026');
+  assert.equal(formatDateDdMmYyyy('31-12-2026'), '31-12-2026');
+  assert.equal(formatDateDdMmYyyy('2026-02-30'), null);
+});
+
+test('updateCandidatePreferences normalizes LWD across candidate_facts & cutshort, stamps onboarding_completed_at, and round-trips snapshot', t => {
+  const f = fixture(t);
+  for (const key of [
+    'phone', 'country', 'current_title', 'target_role', 'github_url', 'portfolio_url',
+    'highest_degree', 'graduation_year', 'holding_offer', 'offer_ctc_lpa',
+    'min_negotiable_notice_days', 'bgv_consent', 'onboarding_completed_at',
+  ]) {
+    assert.ok(CANDIDATE_FACT_FIELDS.includes(key), `Missing ${key} in CANDIDATE_FACT_FIELDS`);
+  }
+
+  const stamp = '2026-12-09T06:00:00.000Z';
+  const updated = updateCandidatePreferences(f.ledgerPath, {
+    candidate: 'Alex Example',
+    email: 'alex@example.invalid',
+    candidateFacts: {
+      phone: '+91-9876543210',
+      country: 'India',
+      current_company: 'Acme Labs',
+      current_title: 'Staff SDET',
+      target_role: 'Lead SDET',
+      github_url: 'https://github.com/alex-example',
+      portfolio_url: 'https://alex.example.invalid',
+      highest_degree: 'B.Tech Computer Science',
+      graduation_year: 2018,
+      current_ctc_lpa: 28,
+      fixed_ctc_lpa: 24,
+      variable_ctc_lpa: 4,
+      expected_ctc_lpa: 36,
+      holding_offer: 'Yes',
+      offer_ctc_lpa: 33,
+      serving_notice: 'Yes',
+      notice_end_date: '31-12-2026',
+      min_negotiable_notice_days: 15,
+      bgv_consent: true,
+      city: 'Bengaluru',
+      experience_years: 8,
+      employment_status: 'Serving Notice',
+      linkedin_url: 'https://linkedin.com/in/alex-example',
+    },
+    cutshortPreferences: {
+      profile_accuracy_user_confirmed: true,
+      intro_message: 'Synthetic intro',
+    },
+    onboarding_completed: true,
+    now: stamp,
+  });
+
+  // candidate_facts keeps ISO YYYY-MM-DD while sites.cutshort formats DD-MM-YYYY!
+  assert.equal(updated.candidate_facts.notice_end_date, '2026-12-31');
+  assert.equal(updated.cutshort.notice_end_date, '31-12-2026');
+  assert.equal(updated.cutshort.profile_accuracy_user_confirmed, true);
+  assert.equal(updated.candidate_facts.onboarding_completed_at, stamp);
+  assert.equal(updated.candidate_facts.offer_ctc_lpa, 33);
+  assert.equal(updated.candidate_facts.graduation_year, 2018);
+
+  // Export & import snapshot round-trip into a fresh ledger
+  const savedLedger = JSON.parse(readFileSync(f.ledgerPath, 'utf8'));
+  const snapshot = exportPreferencesSnapshot(savedLedger);
+  assert.equal(snapshot.candidate_facts.notice_end_date, '2026-12-31');
+  assert.equal(snapshot.candidate_facts.github_url, 'https://github.com/alex-example');
+  assert.equal(snapshot.candidate_facts.bgv_consent, true);
+  assert.equal(snapshot.cutshort_preferences.profile_accuracy_user_confirmed, true);
+  assert.equal(snapshot.cutshort_preferences.notice_end_date, '31-12-2026');
+  assert.equal(snapshot.playwright_attempts, undefined);
+
+  const f2 = fixture(t);
+  const imported = importPreferencesSnapshot(f2.ledgerPath, snapshot);
+  assert.equal(imported.candidate_facts.notice_end_date, '2026-12-31');
+  assert.equal(imported.candidate_facts.current_title, 'Staff SDET');
+  assert.equal(imported.cutshort.profile_accuracy_user_confirmed, true);
+  assert.equal(imported.cutshort.notice_end_date, '31-12-2026');
+});
+
+test('computePortalReadiness enforces conditional LWD vs notice_days, Cutshort consent, and ATS contact requirements', () => {
+  // 1. Bare ledger with only candidate + email is NOT ready
+  const bare = computePortalReadiness({ candidate: 'Alex', email: 'alex@example.invalid', candidate_facts: {} });
+  assert.equal(bare.is_ready_for_run, false);
+  assert.equal(bare.onboarding_completed, false);
+  assert.ok(bare.portals.naukri.missing_critical.includes('current_ctc_lpa'));
+  assert.ok(bare.portals.naukri.missing_critical.includes('notice_days'));
+  assert.ok(bare.portals.cutshort.missing_critical.includes('cutshort.profile_accuracy_user_confirmed'));
+  assert.ok(bare.portals.cutshort.missing_critical.includes('employment_status'));
+  assert.ok(bare.portals.ats.missing_critical.includes('phone'));
+  assert.ok(bare.portals.ats.missing_critical.includes('linkedin_url'));
+
+  // 2. Conditional rule: serving_notice === 'Yes' requires notice_end_date (LWD) instead of notice_days
+  const servingNoLwd = computePortalReadiness({
+    candidate: 'Alex',
+    email: 'alex@example.invalid',
+    candidate_facts: {
+      current_ctc_lpa: 28,
+      fixed_ctc_lpa: 24,
+      expected_ctc_lpa: 36,
+      serving_notice: 'Yes',
+      city: 'Bengaluru',
+      experience_years: 8,
+      willing_to_relocate: 'Yes',
+    },
+  }, ['naukri']);
+  assert.equal(servingNoLwd.portals.naukri.ready, false);
+  assert.deepEqual(servingNoLwd.portals.naukri.missing_critical, ['notice_end_date']);
+  assert.ok(servingNoLwd.portals.naukri.missing_recommended.includes('relocation_cities'));
+
+  // 3. Complete ledger across all 5 portals hits 100% readiness
+  const full = computePortalReadiness({
+    candidate: 'Alex Example',
+    email: 'alex@example.invalid',
+    candidate_facts: {
+      current_ctc_lpa: 28,
+      fixed_ctc_lpa: 24,
+      expected_ctc_lpa: 36,
+      serving_notice: 'Yes',
+      notice_end_date: '2026-12-31',
+      city: 'Bengaluru',
+      experience_years: 8,
+      employment_status: 'Serving Notice',
+      phone: '+91-9876543210',
+      linkedin_url: 'https://linkedin.com/in/alex',
+      current_company: 'Acme Labs',
+      current_title: 'Staff SDET',
+      preferred_locations: ['Bengaluru', 'Remote'],
+      willing_to_relocate: 'No',
+      work_mode: 'Hybrid',
+      skill_experience_years: { playwright: 4 },
+      highest_degree: 'B.Tech',
+      work_authorization: 'India Citizen',
+      requires_sponsorship: 'No',
+      onboarding_completed_at: '2026-12-09T06:00:00.000Z',
+    },
+    sites: { cutshort: { profile_accuracy_user_confirmed: true } },
+  });
+  assert.equal(full.overall_pct, 100);
+  assert.equal(full.onboarding_completed, true);
+  assert.equal(full.is_ready_for_run, true);
+  assert.deepEqual(full.missing_critical_all, []);
+  assert.deepEqual(full.missing_recommended_all, []);
+  for (const site of ['naukri', 'cutshort', 'hirist', 'instahyre', 'ats']) {
+    assert.equal(full.portals[site].ready, true);
+    assert.equal(full.portals[site].score_pct, 100);
+  }
 });

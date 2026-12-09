@@ -13,7 +13,7 @@ This guide walks through setting up the standalone **AutoApply 2027** workspace 
 
 ## Quick Start (One Command — Windows & macOS)
 
-After `cd autoapply && npm ci` (Node `>= 26` + Google Chrome), you can start the local Dashboard, managed sandboxed Chrome, and guarded AutoApply workflow in **one command**:
+After `cd autoapply && npm ci` (Node `>= 26` + Google Chrome), you can start the local Dashboard, connect to your already logged-in Chrome window (with automatic managed sandboxed Chrome fallback), and run the guarded AutoApply workflow in **one command**:
 
 ### 1. Dry-Run Preflight (Default — Safe, Zero Submissions)
 
@@ -37,8 +37,8 @@ npm run apply -- --resume ~/path/to/resume.pdf
 
 What this does automatically:
 - Starts the local **Assistance Dashboard** (`http://127.0.0.1:4317`, automatically picking an open loopback port if `4317` is busy) and opens it in your browser.
-- Launches a managed sandboxed Chrome window and automatically activates 1-tab **Low Memory Mode** on laptops with `≤ 8 GB` RAM (or `< 1.5 GB` available RAM).
-- Stages your PDF with SHA-256 verification and preserves 100% of any existing `pilot-ledger.json` (on first run, opens **Preferences** in the Dashboard so you can confirm your verified Name, Email, and facts before running).
+- **Prefers your existing logged-in Chrome window automatically**: probes loopback CDP (`AUTOAPPLY_CDP_URL`, `127.0.0.1:9222`, `127.0.0.1:9228`) first so existing logged-in tabs are reused; if no remote-debugging port is listening (`chrome://inspect/#remote-debugging`), prints a one-line tip and falls back cleanly to a managed sandboxed Chrome profile (automatically activating 1-tab **Low Memory Mode** on laptops with `≤ 8 GB` RAM or `< 1.5 GB` available RAM).
+- Stages your PDF with SHA-256 verification and preserves 100% of any existing `pilot-ledger.json` (on first run, opens the 4-Step **Onboarding Wizard** in the Dashboard so you can confirm your verified Name, Email, and facts before running).
 - Runs in safe **Dry-Run Preflight** mode by default so you can inspect matches, complete any portal login/CAPTCHA manually via the Assistance Inbox, and review before authorizing live applications.
 
 ### 2. Live Authorized Run (`--execute`)
@@ -61,7 +61,9 @@ node apply.mjs --resume ~/path/to/resume.pdf --execute --sites naukri,instahyre,
 
 | Flag | Purpose |
 |---|---|
-| `--attach` / `--cdp-url <ws>` | Attach to an already logged-in Chrome window via loopback CDP (`chrome://inspect/#remote-debugging`, `127.0.0.1:9222`) instead of launching a managed profile. |
+| `--attach` / `--cdp-url <ws>` | Strictly require attaching to an already logged-in Chrome window via loopback CDP (`chrome://inspect/#remote-debugging`, `127.0.0.1:9222`/`9228`) and fail if unreachable. *(Default behavior auto-attaches when listening and falls back otherwise.)* |
+| `--new-browser` / `--managed-profile` | Always launch a separate managed persistent Chrome window instead of probing/attaching to an existing Chrome CDP window. |
+| `--skip-onboarding` | Bypass the first-run Onboarding Wizard readiness gate. |
 | `--pilot-dir <dir>` | Use an existing or custom gitignored pilot workspace (default `private/pilot`). |
 | `--profile-import <export.json>` | Import a sanitized Dashboard preferences JSON snapshot for instant setup on a second laptop. |
 | `--allow-approximate-timestamps` | Keep postings on portals that omit exact timestamps (e.g., Instahyre/Hirist) when `--max-age-hours` (default `24`) is enabled. |

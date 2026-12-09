@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import {
-  findSavedFormAnswer, hasPastInterviewDate, parseExactPostedTimestamp,
-  resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
+  computeRemainingNoticeDaysFromLwd, findSavedFormAnswer, hasPastInterviewDate,
+  parseExactPostedTimestamp, resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
 import { classifyObservedPage } from '../naukri.mjs';
 import {
@@ -345,9 +345,83 @@ function matchOptionByLabel(options, wanted) {
   return options.find(o => wordRe.test(normalize(o.label))) || null;
 }
 
+function matchYearsToBucket(numYears, normalizedOptions) {
+  const num = Number(numYears);
+  if (!Number.isFinite(num) || num < 0 || !Array.isArray(normalizedOptions) || normalizedOptions.length === 0) {
+    return null;
+  }
+  const parsedBuckets = normalizedOptions.map(label => {
+    const low = label.toLowerCase();
+    if (/no experience|not much|none|fresher/i.test(low)) return { label, min: 0, max: 0.49 };
+    const lt = /^(?:<|less than|below|under)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
+    if (lt) return { label, min: 0, max: Number(lt[1]) - 0.01 };
+    const upto = /^(?:<=|up\s*to|upto|max(?:imum)?)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
+    if (upto) return { label, min: 0, max: Number(upto[1]) };
+    const gtStrict = /^(?:>|more than|above|over)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
+    if (gtStrict) return { label, min: Number(gtStrict[1]) + 0.01, max: Infinity };
+    const gtPlus = /^(?:>=|at\s*least|minimum)?\s*(\d+(?:\.\d+)?)\s*\+\s*(?:years?|yrs?)\b/i.exec(low);
+    if (gtPlus) return { label, min: Number(gtPlus[1]), max: Infinity };
+    const rng = /(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b/i.exec(low);
+    if (rng) return { label, min: Number(rng[1]), max: Number(rng[2]) };
+    return null;
+  }).filter(Boolean);
+
+  const exact = parsedBuckets.filter(b => num >= b.min && num <= b.max);
+  if (exact.length > 0) {
+    exact.sort((a, b) => b.min - a.min);
+    return exact[0].label;
+  }
+  return null;
+}
+
+export function matchCtcToBucket(ctcLpa, normalizedOptions) {
+  const num = Number(ctcLpa);
+  if (!Number.isFinite(num) || num <= 0 || !Array.isArray(normalizedOptions) || normalizedOptions.length === 0) {
+    return null;
+  }
+  const unitRe = /(?:lpa|lakhs?|lacs?|l(?:\s*\/\s*yr)?\b|₹|inr)/i;
+  const parsedBuckets = normalizedOptions.map(label => {
+    const low = label.toLowerCase();
+    if (!unitRe.test(low)) return null;
+    const rng = /(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:lpa|lakhs?|lacs?|l\b)?\s*(?:-|–|—|\bto\b)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:lpa|lakhs?|lacs?|l\b)/i.exec(low);
+    if (rng) {
+      const lo = Number(rng[1]);
+      const hi = Number(rng[2]);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && lo <= hi) {
+        return { label, min: lo, max: hi };
+      }
+    }
+    const lt = /^(?:<|less\s*than|below|under)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:lpa|lakhs?|lacs?|l\b)/i.exec(low);
+    if (lt) return { label, min: 0, max: Number(lt[1]) - 0.01 };
+    const upto = /^(?:<=|up\s*to|upto|max(?:imum)?)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:lpa|lakhs?|lacs?|l\b)/i.exec(low);
+    if (upto) return { label, min: 0, max: Number(upto[1]) };
+    const gtStrict = /^(?:>|more\s*than|above|over)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:lpa|lakhs?|lacs?|l\b)/i.exec(low);
+    if (gtStrict) return { label, min: Number(gtStrict[1]) + 0.01, max: Infinity };
+    const gtPlus = /^(?:>=|at\s*least|minimum)?\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*\+\s*(?:lpa|lakhs?|lacs?|l\b)/i.exec(low);
+    if (gtPlus) return { label, min: Number(gtPlus[1]), max: Infinity };
+    return null;
+  }).filter(Boolean);
+
+  const exact = parsedBuckets.filter(b => num >= b.min && num <= b.max);
+  if (exact.length > 0) {
+    exact.sort((a, b) => b.min - a.min);
+    return exact[0].label;
+  }
+  return null;
+}
+
 export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
   const q = normalize(questionText).toLowerCase();
   if (!optionLabels.length) return null;
+  // P0-10 guard: never answer Yes to relocating to an unlisted city when relocation_cities is set
+  if (/\brelocat(?:e|ion|ing)?\b/i.test(q) &&
+      Array.isArray(facts.relocation_cities) &&
+      facts.relocation_cities.length > 0) {
+    const allowed = facts.relocation_cities.flatMap(expandCityVariants);
+    if (mentionsUnlistedCity(q, allowed)) {
+      return null;
+    }
+  }
   const extended = resolveExtendedOptionSelection(questionText, optionLabels, facts);
   if (extended?.length) return extended;
   const normalizedOptions = optionLabels.map(opt => normalize(opt));
@@ -357,6 +431,7 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
       normalizedOptions.some(o => /^yes$/i.test(o)) &&
       normalizedOptions.some(o => /^no$/i.test(o))) {
     const yesOpt = normalizedOptions.find(o => /^yes$/i.test(o));
+    const noOpt = normalizedOptions.find(o => /^no$/i.test(o));
     if (/\brelocat(?:e|ion|ing)?\b/i.test(q) && facts.willing_to_relocate === 'Yes') {
       const allowed = Array.isArray(facts.relocation_cities) && facts.relocation_cities.length
         ? facts.relocation_cities.flatMap(expandCityVariants)
@@ -371,6 +446,16 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
     }
     if (/\b(?:ctc|salary|compensation).*negotiable|negotiable.*(?:ctc|salary|compensation)\b/i.test(q) && facts.ctc_negotiable === 'Yes') {
       return [yesOpt];
+    }
+    if (/\b(?:holding\s+(?:any\s+)?offer|offer\s+in\s+hand|active\s+offer|have\s+(?:any\s+)?offer)\b/i.test(q) && facts.holding_offer != null) {
+      const ho = String(facts.holding_offer).trim().toLowerCase();
+      if (ho === 'yes' || ho === 'true') return [yesOpt];
+      if (ho === 'no' || ho === 'false') return [noOpt];
+    }
+    if (/\b(?:background\s*(?:verification|check)|bgv)\b/i.test(q) && facts.bgv_consent != null) {
+      const bgv = String(facts.bgv_consent).trim().toLowerCase();
+      if (bgv === 'yes' || bgv === 'true') return [yesOpt];
+      if (bgv === 'no' || bgv === 'false') return [noOpt];
     }
     const skillHit = matchSkillYears(q, facts);
     if (skillHit) {
@@ -391,28 +476,56 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
     return null;
   }
 
+  // CTC range buckets (e.g. "15-20 LPA", "20-30 Lakhs", "30+ LPA", "Above 25 LPA", "Up to 15 LPA")
+  if (/\b(?:ctc|salary|compensation|package|lpa|lakhs?|cctc|ectc)\b/i.test(q) &&
+      !/%|\b(?:percent(?:age)?|usd|eur|gbp|monthly|per\s*month|hourly|per\s*hour)\b|[$€£]/i.test(q)) {
+    let targetCtc = null;
+    if (/\b(?:expected|desired|target|ectc)\b/i.test(q)) {
+      targetCtc = facts.expected_ctc_lpa;
+    } else if (/\boffer\b/i.test(q)) {
+      targetCtc = facts.offer_ctc_lpa;
+    } else if (/\b(?:fixed|base)\b/i.test(q)) {
+      targetCtc = facts.fixed_ctc_lpa ?? facts.current_ctc_lpa;
+    } else if (/\b(?:variable|bonus|incentive)\b/i.test(q)) {
+      targetCtc = facts.variable_ctc_lpa;
+    } else {
+      targetCtc = facts.current_ctc_lpa;
+    }
+    if (targetCtc != null && String(targetCtc).trim() !== '') {
+      const ctcBucket = matchCtcToBucket(targetCtc, normalizedOptions);
+      if (ctcBucket) return [ctcBucket];
+    }
+  }
+
   // Skill experience range buckets (e.g. "<3 years", "3-5 years", "5-7 years", ">9 years")
   const skillMatch = matchSkillYears(q, facts);
   if (skillMatch?.years != null) {
-    const num = Number(skillMatch.years);
-    if (Number.isFinite(num)) {
-      const parsedBuckets = normalizedOptions.map(label => {
-        const low = label.toLowerCase();
-        if (/no experience|not much|none|fresher/i.test(low)) return { label, min: 0, max: 0.49 };
-        const lt = /^(?:<|less than|below|under)\s*(\d+(?:\.\d+)?)\s*years?/i.exec(low);
-        if (lt) return { label, min: 0, max: Number(lt[1]) - 0.01 };
-        const gt = /^(?:>|more than|above|over)\s*(\d+(?:\.\d+)?)\s*years?|(\d+(?:\.\d+)?)\s*\+\s*years?/i.exec(low);
-        if (gt) return { label, min: Number(gt[1] ?? gt[2]), max: Infinity };
-        const rng = /(\d+(?:\.\d+)?)\s*[-–to]+\s*(\d+(?:\.\d+)?)\s*years?/i.exec(low);
-        if (rng) return { label, min: Number(rng[1]), max: Number(rng[2]) };
-        return null;
-      }).filter(Boolean);
-      const exact = parsedBuckets.filter(b => num >= b.min && num <= b.max);
-      if (exact.length > 0) {
-        exact.sort((a, b) => b.min - a.min);
-        return [exact[0].label];
-      }
+    const skillBucket = matchYearsToBucket(skillMatch.years, normalizedOptions);
+    if (skillBucket) return [skillBucket];
+  }
+
+  // General total / relevant experience_years range buckets (only when no unknown specific skill is asked)
+  const extractedSkill = extractSkillPhrase(q);
+  if ((!extractedSkill || isPurelyGenericQaPhrase(extractedSkill)) &&
+      /\b(?:total|overall|relevant|work|professional|years?\s*(?:of\s*)?experience|experience\s*(?:in\s*years?)?)\b/i.test(q)) {
+    const targetYears = /\brelevant\b/i.test(q) && facts.relevant_experience_years != null
+      ? facts.relevant_experience_years
+      : (facts.experience_years ?? facts.total_experience_years);
+    if (targetYears != null && String(targetYears).trim() !== '') {
+      const expBucket = matchYearsToBucket(targetYears, normalizedOptions);
+      if (expBucket) return [expBucket];
     }
+  }
+
+  // Highest degree / qualification options
+  if (/\b(?:highest\s*(?:degree|qualification|education)|educational\s*qualification|degree\s*completed)\b/i.test(q) &&
+      facts.highest_degree) {
+    const degLow = normalize(facts.highest_degree).toLowerCase();
+    const exact = normalizedOptions.find(o => o.toLowerCase() === degLow);
+    if (exact) return [exact];
+    const wordRe = new RegExp(`(?<![a-z0-9])${escapeRegex(degLow)}(?![a-z0-9])`, 'i');
+    const degMatches = normalizedOptions.filter(o => wordRe.test(o));
+    if (degMatches.length === 1) return [degMatches[0]];
   }
 
   // Relocation / work location checkboxes or radios
@@ -451,7 +564,13 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
 
   // Notice period options
   if (/\bnotice\s*period\b|\bhow\s*soon\b/i.test(q)) {
+    const servingYes = facts.serving_notice === true || /^(?:yes|y|true)$/i.test(String(facts.serving_notice ?? '').trim());
+    const remDays = servingYes && facts.notice_end_date
+      ? computeRemainingNoticeDaysFromLwd(facts.notice_end_date)
+      : null;
     const candidates = [
+      remDays !== null && remDays <= 7 ? 'Immediate' : null,
+      remDays !== null ? `${remDays} days` : null,
       facts.notice_period_label,
       facts.notice_days != null ? `${facts.notice_days} days` : null,
       facts.notice_days != null ? String(facts.notice_days) : null,
@@ -472,12 +591,26 @@ export function resolveOptionSelection(questionText, optionLabels, facts = {}) {
 
 const GREETING_ONLY_RE = /thank you for showing interest|kindly answer all(?: the recruiter'?s questions)?/i;
 
+const NAUKRI_DRAWER_SELECTORS = [
+  '.chatbot_Drawer',
+  '.chatbot_DrawerContentWrapper',
+  '[class*="chatbot_Drawer" i]',
+  '[class*="chatbot_DrawerContentWrapper" i]',
+  '[class*="_chatBotContainer" i]',
+  '[class*="chatbot" i]',
+  '[class*="apply-dialog" i]',
+].join(', ');
+
+const NAUKRI_FALLBACK_CONTAINER_SELECTORS = '[class*="drawer" i], [role="dialog"]';
+const NAUKRI_QUESTIONNAIRE_CONTROL_SELECTORS =
+  '.botMsg, .botItem, [contenteditable="true"], input[type="radio"], input[type="checkbox"], [role="radiogroup"], [role="radio"], [class*="chipInDrawer" i], input[type="text"], input[type="number"], textarea';
+
 /**
  * Single batched browser-side snapshot of the entire chatbot state.
  * Replaces ~13 serial Playwright CDP round-trips per chatbot round with ONE page.evaluate().
  */
 async function snapshotChatbotState(page) {
-  return await page.evaluate(() => {
+  return await page.evaluate(({ primarySel, fallbackSel, controlSel }) => {
     if (/\/myapply\/saveApply/i.test(location.pathname)) {
       return { status: 'confirmed_save_apply' };
     }
@@ -506,19 +639,49 @@ async function snapshotChatbotState(page) {
       }
     }
 
-    const drawerCandidates = document.querySelectorAll(
-      '[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]',
-    );
+    for (const prev of document.querySelectorAll('[data-autoapply-naukri-drawer]')) {
+      prev.removeAttribute('data-autoapply-naukri-drawer');
+    }
+
     let drawer = null;
-    for (const cand of drawerCandidates) {
+    for (const cand of document.querySelectorAll(primarySel)) {
       if (isVisible(cand)) {
         drawer = cand;
         break;
       }
     }
     if (!drawer) {
-      return { status: 'no_drawer' };
+      for (const cand of document.querySelectorAll(fallbackSel)) {
+        if (!isVisible(cand)) continue;
+        // Skip unrelated search-only dialogs; require at least one visible questionnaire/bot control
+        const hasControl = [...cand.querySelectorAll(controlSel)].some(el => {
+          if (el.tagName === 'INPUT' && el.type === 'search') return false;
+          if (isVisible(el)) return true;
+          if (el.id) {
+            const lbl = cand.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+            if (isVisible(lbl)) return true;
+          }
+          return false;
+        });
+        if (hasControl) {
+          drawer = cand;
+          break;
+        }
+      }
     }
+    if (!drawer) {
+      const visibleContainers = [...document.querySelectorAll(`${primarySel}, ${fallbackSel}, [class*="modal" i]`)]
+        .filter(isVisible)
+        .slice(0, 6)
+        .map(el => ({
+          tag: el.tagName,
+          id: el.id || null,
+          role: el.getAttribute('role') || null,
+          className: typeof el.className === 'string' ? el.className.slice(0, 120) : null,
+        }));
+      return { status: 'no_drawer', visibleContainers };
+    }
+    drawer.setAttribute('data-autoapply-naukri-drawer', '1');
 
     const drawerText = norm(drawer.innerText);
     if (confirmRe.test(drawerText)) {
@@ -632,6 +795,10 @@ async function snapshotChatbotState(page) {
       controls: { checkboxes, radios, chips, textInputs },
       submit: { exists: submitExists, disabled: submitDisabled },
     };
+  }, {
+    primarySel: NAUKRI_DRAWER_SELECTORS,
+    fallbackSel: NAUKRI_FALLBACK_CONTAINER_SELECTORS,
+    controlSel: NAUKRI_QUESTIONNAIRE_CONTROL_SELECTORS,
   });
 }
 
@@ -725,7 +892,7 @@ async function resolveWithOpenRouterIfConfigured(questionText, controlType, opti
 }
 
 async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, timeout = 5000 } = {}) {
-  await page.waitForFunction(({ prevCount, prevSig }) => {
+  await page.waitForFunction(({ prevCount, prevSig, primarySel, fallbackSel }) => {
     if (/\/myapply\/saveApply/i.test(location.pathname)) return true;
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const bodyText = norm(document.body?.innerText);
@@ -737,8 +904,10 @@ async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, 
       return true;
     }
     const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
-    const drawer = [...document.querySelectorAll('[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]')]
-      .find(isVisible);
+    const drawer =
+      [...document.querySelectorAll('[data-autoapply-naukri-drawer="1"]')].find(isVisible) ||
+      [...document.querySelectorAll(primarySel)].find(isVisible) ||
+      [...document.querySelectorAll(fallbackSel)].find(isVisible);
     if (!drawer) return true;
     const drawerText = norm(drawer.innerText);
     if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(drawerText)) {
@@ -751,12 +920,20 @@ async function waitForChatbotStepUpdate(page, { prevBotMsgCount, prevSignature, 
     if (nonEmptyMsgs.length > prevCount) return true;
     const latestMsg = nonEmptyMsgs.length > 0 ? nonEmptyMsgs[nonEmptyMsgs.length - 1] : '';
     return Boolean(prevSig && latestMsg && !prevSig.startsWith(`${latestMsg}::`));
-  }, { prevCount: prevBotMsgCount, prevSig: prevSignature }, { timeout, polling: 15 }).catch(() => null);
+  }, {
+    prevCount: prevBotMsgCount,
+    prevSig: prevSignature,
+    primarySel: NAUKRI_DRAWER_SELECTORS,
+    fallbackSel: NAUKRI_FALLBACK_CONTAINER_SELECTORS,
+  }, { timeout, polling: 15 }).catch(() => null);
 }
 
 export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}) {
   let previousSignature = '';
-  const drawer = page.locator('[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]').filter({ visible: true }).first();
+  const initialWaitMs = Number.isFinite(Number(handoverCtx?.initialDrawerWaitMs)) && Number(handoverCtx.initialDrawerWaitMs) > 0
+    ? Number(handoverCtx.initialDrawerWaitMs)
+    : 4000;
+  const drawer = page.locator(`[data-autoapply-naukri-drawer="1"], ${NAUKRI_DRAWER_SELECTORS}`).filter({ visible: true }).first();
   for (let round = 0; round < 12; round++) {
     const snap = await snapshotChatbotState(page);
     if (snap.status === 'confirmed_save_apply') {
@@ -773,20 +950,44 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
     }
     if (snap.status === 'no_drawer') {
       if (round === 0) {
-        // Condition-based short wait: wakes immediately if a delayed drawer opens,
-        // without burning 2x300ms fixed sleeps when the drawer is genuinely hidden/absent.
-        const appeared = await page.waitForFunction(() => {
+        // Condition-driven wait (up to 4000ms): wakes immediately as soon as EITHER a visible
+        // chatbot/questionnaire drawer mounts OR an explicit confirmation/applied state appears.
+        const appeared = await page.waitForFunction(({ primarySel, fallbackSel, controlSel }) => {
+          if (/\/myapply\/saveApply/i.test(location.pathname)) return true;
+          const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
           const isVis = el => Boolean(
             el && el.getClientRects().length > 0 &&
             getComputedStyle(el).visibility !== 'hidden' &&
             getComputedStyle(el).display !== 'none',
           );
-          return [...document.querySelectorAll('[class*="chatbot_Drawer"], [class*="_chatBotContainer"], [class*="chatbot"], [class*="apply-dialog"]')]
-            .some(isVis);
-        }, null, { timeout: 250, polling: 15 }).then(() => true).catch(() => false);
+          const bodyText = norm(document.body?.innerText);
+          if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(bodyText)) {
+            return true;
+          }
+          if ([...document.querySelectorAll('#already-applied, .already-applied, button, [role="button"]')]
+            .some(b => isVis(b) && /^(?:already )?applied$/i.test(norm(b.innerText)))) {
+            return true;
+          }
+          if ([...document.querySelectorAll(primarySel)].some(isVis)) return true;
+          return [...document.querySelectorAll(fallbackSel)].some(cand =>
+            isVis(cand) && [...cand.querySelectorAll(controlSel)].some(el =>
+              !(el.tagName === 'INPUT' && el.type === 'search') && isVis(el),
+            ),
+          );
+        }, {
+          primarySel: NAUKRI_DRAWER_SELECTORS,
+          fallbackSel: NAUKRI_FALLBACK_CONTAINER_SELECTORS,
+          controlSel: NAUKRI_QUESTIONNAIRE_CONTROL_SELECTORS,
+        }, { timeout: initialWaitMs, polling: 25 }).then(() => true).catch(() => false);
         if (appeared) continue;
       }
-      trace.push({ round, outcome: 'drawer_not_visible' });
+      trace.push({
+        round,
+        outcome: 'drawer_not_visible',
+        ...(Array.isArray(snap.visibleContainers) && snap.visibleContainers.length > 0
+          ? { visible_containers: snap.visibleContainers }
+          : {}),
+      });
       return null;
     }
     if (snap.status === 'confirmed_text_drawer') {
@@ -1529,7 +1730,7 @@ export async function run({
 
       try {
         await clickApplyButton(page, apply);
-        const waitConfirmationPromise = page.waitForFunction(({ directOnlyMode }) => {
+        const waitConfirmationPromise = page.waitForFunction(({ directOnlyMode, primarySel, fallbackSel, controlSel }) => {
           if (directOnlyMode) {
             const host = (location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
             const isLocal = host === '127.0.0.1' || host === 'localhost' || host === '::1';
@@ -1550,11 +1751,23 @@ export async function run({
             return 'applied_button';
           }
           const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
-          if ([...document.querySelectorAll('[class*="chatbot_Drawer"],[class*="_chatBotContainer"],[class*="chatbot"],[class*="apply-dialog"],[role="dialog"] input,[role="dialog"] [role="radiogroup"]')].some(isVisible)) {
+          if ([...document.querySelectorAll(primarySel)].some(isVisible)) {
+            return 'questionnaire_opened';
+          }
+          if ([...document.querySelectorAll(fallbackSel)].some(cand =>
+            isVisible(cand) && [...cand.querySelectorAll(controlSel)].some(el =>
+              !(el.tagName === 'INPUT' && el.type === 'search') && isVisible(el),
+            ),
+          )) {
             return 'questionnaire_opened';
           }
           return false;
-        }, { directOnlyMode: directOnly }, { timeout: 30000 })
+        }, {
+          directOnlyMode: directOnly,
+          primarySel: NAUKRI_DRAWER_SELECTORS,
+          fallbackSel: NAUKRI_FALLBACK_CONTAINER_SELECTORS,
+          controlSel: NAUKRI_QUESTIONNAIRE_CONTROL_SELECTORS,
+        }, { timeout: 30000 })
           .then(async handle => {
             const val = await handle.jsonValue();
             await handle.dispose();

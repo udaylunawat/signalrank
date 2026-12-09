@@ -1,9 +1,10 @@
 import { basename } from 'node:path';
 import {
-  findSavedFormAnswer, resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
+  computeRemainingNoticeDaysFromLwd, findSavedFormAnswer, parseLwdDate,
+  resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
 import {
-  canonicalJob, claimPilotAttempt, hashProfileIdentity, isHostAllowedForSite,
+  canonicalJob, claimPilotAttempt, formatDateDdMmYyyy, hashProfileIdentity, isHostAllowedForSite,
   matchCandidateIdentity, recordSavedFormAnswerUse, recordSharedProfileResumeUpload,
   updatePilotAttempt, upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
@@ -373,6 +374,8 @@ export function buildCollegeMatcher(collegeValue) {
 export function formatNoticeEndDate(cutshortLedger, candidateFacts, nowMs = Date.now()) {
   for (const candidate of [cutshortLedger?.notice_end_date, candidateFacts?.notice_end_date]) {
     if (typeof candidate === 'string' && candidate.trim()) {
+      const formatted = formatDateDdMmYyyy(candidate) || parseLwdDate(candidate)?.ddmmyyyy;
+      if (formatted) return formatted;
       return candidate.trim();
     }
   }
@@ -739,12 +742,8 @@ export function matchExperienceYearsToBucket(years, optionLabels = []) {
 
 export function computeRemainingNoticeDays(facts = {}, nowMs = Date.now()) {
   if (typeof facts.notice_end_date === 'string' && facts.notice_end_date.trim()) {
-    const m = /^(\d{2})-(\d{2})-(\d{4})$/.exec(facts.notice_end_date.trim());
-    if (m) {
-      const targetMs = Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
-      const diff = Math.ceil((targetMs - nowMs) / 86400000);
-      if (Number.isFinite(diff) && diff >= 0 && diff <= 180) return diff;
-    }
+    const diff = computeRemainingNoticeDaysFromLwd(facts.notice_end_date, nowMs);
+    if (diff !== null && diff <= 180) return diff;
   }
   if (facts.notice_days != null && Number.isFinite(Number(facts.notice_days))) {
     return Number(facts.notice_days);

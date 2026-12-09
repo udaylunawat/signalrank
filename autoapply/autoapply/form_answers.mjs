@@ -370,11 +370,86 @@ const NON_CURRENT_CTC_RE = /\b(?:expected|desired|target)\b/i;
 const NON_LPA_UNIT_RE = /%|\b(?:percent(?:age)?|usd|eur|gbp|monthly|per\s*month|hourly|per\s*hour)\b|[$€£]/i;
 const YES_NO_CTC_RE = /\b(?:do\s+you\s+have|is\s+there|are\s+you|does\s+your)\b/i;
 
-export function resolveExtendedDeterministicFact(questionText, facts = {}) {
+const LWD_ISO_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/;
+const LWD_DMY_RE = /^(\d{2})[-/](\d{2})[-/](\d{4})$/;
+
+/**
+ * Parse a Last Working Day (LWD) date accepting both ISO `YYYY-MM-DD` and `DD-MM-YYYY` / `DD/MM/YYYY`.
+ * Returns `{ iso, ddmmyyyy, dateUtc }` or `null` if invalid.
+ */
+export function parseLwdDate(value) {
+  let year;
+  let month;
+  let day;
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime())) return null;
+    year = value.getUTCFullYear();
+    month = value.getUTCMonth() + 1;
+    day = value.getUTCDate();
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const isoMatch = LWD_ISO_PREFIX_RE.exec(trimmed);
+    if (isoMatch) {
+      year = Number(isoMatch[1]);
+      month = Number(isoMatch[2]);
+      day = Number(isoMatch[3]);
+    } else {
+      const dmyMatch = LWD_DMY_RE.exec(trimmed);
+      if (!dmyMatch) return null;
+      day = Number(dmyMatch[1]);
+      month = Number(dmyMatch[2]);
+      year = Number(dmyMatch[3]);
+    }
+  } else {
+    return null;
+  }
+
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const dateUtc = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dateUtc.getUTCFullYear() !== year ||
+    dateUtc.getUTCMonth() !== month - 1 ||
+    dateUtc.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const mm = String(month).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+  return {
+    iso: `${year}-${mm}-${dd}`,
+    ddmmyyyy: `${dd}-${mm}-${year}`,
+    dateUtc,
+  };
+}
+
+/**
+ * Compute remaining notice days from an LWD date string (`YYYY-MM-DD` or `DD-MM-YYYY`).
+ * Returns integer days in `[0, 365]`, or `null` when invalid or out of range.
+ */
+export function computeRemainingNoticeDaysFromLwd(value, nowMs = Date.now()) {
+  const parsed = parseLwdDate(value);
+  if (!parsed) return null;
+  const refNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const diff = Math.ceil((parsed.dateUtc.getTime() - refNow) / 86_400_000);
+  if (!Number.isFinite(diff) || diff < 0 || diff > 365) return null;
+  return diff;
+}
+
+export function resolveExtendedDeterministicFact(questionText, facts = {}, { nowMs = Date.now() } = {}) {
   const q = normalizeSpaces(questionText).toLowerCase();
   if (!q || !facts || typeof facts !== 'object') return null;
 
   const isLpaNumericCurrentCtc = !NON_CURRENT_CTC_RE.test(q) && !NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q);
+
+  // Offer CTC in hand (check BEFORE generic current/expected CTC)
+  if (!NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q) &&
+      /\b(?:offer(?:ed)?\s*(?:in\s*hand\s*)?(?:ctc|salary|compensation|package|lpa)|(?:ctc|salary|package)\s*(?:of\s*)?(?:your\s*)?(?:current\s*)?offer)\b/i.test(q) &&
+      facts.offer_ctc_lpa != null && String(facts.offer_ctc_lpa).trim() !== '') {
+    return String(facts.offer_ctc_lpa);
+  }
 
   // Variable / bonus component of CTC (check BEFORE generic current/expected CTC)
   if (isLpaNumericCurrentCtc &&
@@ -392,16 +467,80 @@ export function resolveExtendedDeterministicFact(questionText, facts = {}) {
     return String(facts.fixed_ctc_lpa);
   }
 
+  // Holding another offer (Yes/No)
+  if (/\b(?:holding\s+(?:any\s+)?offer|offer\s+in\s+hand|have\s+(?:any\s+)?(?:other\s+)?offer|any\s+existing\s+offer)\b/i.test(q) &&
+      facts.holding_offer != null && String(facts.holding_offer).trim() !== '') {
+    const yn = parseExplicitYesNo(facts.holding_offer);
+    return yn === 'yes' ? 'Yes' : yn === 'no' ? 'No' : String(facts.holding_offer).trim();
+  }
+
+  // Minimum negotiable notice days (check BEFORE generic notice period)
+  if (/\b(?:min(?:imum)?\s*(?:negotiable\s*)?notice|negotiated\s*notice|earliest\s*(?:possible\s*)?joining\s*(?:in\s*)?days|notice\s*(?:period\s*)?(?:after|with)\s*negotiation)\b/i.test(q) &&
+      facts.min_negotiable_notice_days != null && String(facts.min_negotiable_notice_days).trim() !== '') {
+    return String(facts.min_negotiable_notice_days);
+  }
+
   // Last working day / notice end date
   if (/\b(?:last\s*working\s*day|lwd|notice\s*end\s*date|joining\s*date|available\s*from)\b/i.test(q) &&
       facts.notice_end_date) {
-    return String(facts.notice_end_date);
+    const parsed = parseLwdDate(facts.notice_end_date);
+    return parsed ? parsed.iso : String(facts.notice_end_date);
   }
 
   // Serving notice / resigned status
   if (/\b(?:currently\s*serving\s*notice|are\s*you\s*serving\s*notice|have\s*you\s*resigned|resigned\s*\?)\b/i.test(q) &&
-      facts.serving_notice) {
-    return String(facts.serving_notice);
+      facts.serving_notice != null && String(facts.serving_notice).trim() !== '') {
+    const yn = parseExplicitYesNo(facts.serving_notice);
+    return yn === 'yes' ? 'Yes' : yn === 'no' ? 'No' : String(facts.serving_notice);
+  }
+
+  // Remaining notice period days derived from LWD when serving notice
+  if (/\b(?:remaining\s*notice|notice\s*(?:period\s*)?(?:remaining|left)|days\s*(?:left|remaining)\s*(?:in\s*)?notice)\b/i.test(q) &&
+      parseExplicitYesNo(facts.serving_notice) === 'yes' &&
+      facts.notice_end_date) {
+    const remaining = computeRemainingNoticeDaysFromLwd(facts.notice_end_date, nowMs);
+    if (remaining !== null) return String(remaining);
+  }
+
+  // Current company / employer
+  if (!/\b(?:previous|past|former|last)\b/i.test(q) &&
+      /\b(?:current\s*(?:company|employer|organi[sz]ation)|present\s*(?:company|employer|organi[sz]ation)|name\s+of\s+(?:your\s+)?current\s*(?:company|employer)|where\s+do\s+you\s+currently\s+work)\b/i.test(q)) {
+    const company = facts.current_company ?? facts.current_employer;
+    if (company != null && String(company).trim() !== '') return String(company).trim();
+  }
+
+  // Current title / designation
+  if (!/\b(?:previous|past|former|target|desired|expected)\b/i.test(q) &&
+      /\b(?:current\s*(?:job\s*)?(?:title|role|designation|position)|present\s*(?:job\s*)?(?:title|designation|role)|your\s+designation)\b/i.test(q)) {
+    const title = facts.current_title ?? facts.current_role;
+    if (title != null && String(title).trim() !== '') return String(title).trim();
+  }
+
+  // Phone / mobile / WhatsApp number
+  if (/\b(?:phone|mobile|contact|whatsapp)\s*(?:no\.?|num(?:ber)?)?\b/i.test(q) &&
+      !/\b(?:email|linkedin|address|person|name)\b/i.test(q)) {
+    const phone = facts.phone ?? facts.mobile;
+    if (phone != null && String(phone).trim() !== '') return String(phone).trim();
+  }
+
+  // Highest degree / qualification
+  if (/\b(?:highest\s*(?:education|degree|qualification)|educational?\s*qualification|degree\s*(?:held|completed))\b/i.test(q) &&
+      facts.highest_degree != null && String(facts.highest_degree).trim() !== '') {
+    return String(facts.highest_degree).trim();
+  }
+
+  // Graduation / passing year
+  if (/\b(?:graduation\s*year|year\s*of\s*(?:graduation|passing|completion)|passing\s*year|pass[\s-]*out\s*year|batch\s*year)\b/i.test(q) &&
+      facts.graduation_year != null && String(facts.graduation_year).trim() !== '') {
+    return String(facts.graduation_year).trim();
+  }
+
+  // Explicit BGV consent (NEVER guessed when unset!)
+  if (/\b(?:bgv|background\s*(?:verification|check))\b/i.test(q) &&
+      facts.bgv_consent != null && String(facts.bgv_consent).trim() !== '') {
+    const yn = parseExplicitYesNo(facts.bgv_consent);
+    if (yn === 'yes') return 'Yes';
+    if (yn === 'no') return 'No';
   }
 
   // Preferred work mode
@@ -440,13 +579,22 @@ export function resolveExtendedDeterministicFact(questionText, facts = {}) {
     if (locs) return locs.join(', ');
   }
 
-  // LinkedIn profile
+  // LinkedIn / GitHub / Portfolio URLs
   if (/\blinkedin\b/i.test(q) && facts.linkedin_url) {
     return String(facts.linkedin_url);
+  }
+  if (/\bgithub\b/i.test(q) && facts.github_url) {
+    return String(facts.github_url);
+  }
+  if (/\b(?:portfolio|personal\s*website|website\s*url)\b/i.test(q)) {
+    const portfolio = facts.portfolio_url ?? facts.website_url;
+    if (portfolio != null && String(portfolio).trim() !== '') return String(portfolio).trim();
   }
 
   return null;
 }
+
+export const resolveDeterministicFact = resolveExtendedDeterministicFact;
 
 function parseExplicitYesNo(val) {
   if (val === true) return 'yes';
@@ -462,12 +610,25 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
   if (!q || !Array.isArray(optionLabels) || optionLabels.length === 0) return null;
   const normalizedOptions = optionLabels.map(opt => normalizeSpaces(opt)).filter(Boolean);
 
-  // Yes/No for serving notice or shift flexibility
+  // Yes/No option handling for explicit boolean/Yes-No candidate facts
   const hasYes = normalizedOptions.find(o => /^yes$/i.test(o));
   const hasNo = normalizedOptions.find(o => /^no$/i.test(o));
   if (normalizedOptions.length === 2 && hasYes && hasNo) {
     if (/\b(?:serving\s*notice|resigned)\b/i.test(q) && facts.serving_notice != null) {
       const yn = parseExplicitYesNo(facts.serving_notice);
+      if (yn === 'yes') return [hasYes];
+      if (yn === 'no') return [hasNo];
+      return null;
+    }
+    if (/\b(?:holding\s+(?:any\s+)?offer|offer\s+in\s+hand|have\s+(?:any\s+)?(?:other\s+)?offer|any\s+existing\s+offer)\b/i.test(q) &&
+        facts.holding_offer != null) {
+      const yn = parseExplicitYesNo(facts.holding_offer);
+      if (yn === 'yes') return [hasYes];
+      if (yn === 'no') return [hasNo];
+      return null;
+    }
+    if (/\b(?:bgv|background\s*(?:verification|check))\b/i.test(q) && facts.bgv_consent != null) {
+      const yn = parseExplicitYesNo(facts.bgv_consent);
       if (yn === 'yes') return [hasYes];
       if (yn === 'no') return [hasNo];
       return null;
@@ -478,12 +639,207 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
       if (yn === 'no') return [hasNo];
       return null;
     }
+    if (/\b(?:relocat(?:e|ing|ion)|open\s+to\s+moving)\b/i.test(q) && facts.willing_to_relocate != null) {
+      const yn = parseExplicitYesNo(facts.willing_to_relocate);
+      if (yn === 'no') return [hasNo];
+      if (yn === 'yes') {
+        const namesTargetDestination = /\b(?:relocat(?:e|ing|ion)|moving)\s+(?:to|in|for)\s+[a-z]/i.test(q);
+        if (!namesTargetDestination) return [hasYes];
+        const allowedCities = [
+          facts.city,
+          ...(Array.isArray(facts.relocation_cities) ? facts.relocation_cities : []),
+          ...(Array.isArray(facts.preferred_locations) ? facts.preferred_locations : []),
+        ]
+          .map(c => normalizeSpaces(c).toLowerCase())
+          .filter(Boolean);
+        const expandedCities = new Set(allowedCities);
+        if (expandedCities.has('bengaluru') || expandedCities.has('bangalore')) {
+          expandedCities.add('bengaluru');
+          expandedCities.add('bangalore');
+        }
+        const matchedCity = [...expandedCities].some(city =>
+          new RegExp(`(?<![a-z0-9])${escapeRegex(city)}(?![a-z0-9])`, 'i').test(q),
+        );
+        return matchedCity ? [hasYes] : null;
+      }
+      return null;
+    }
+    if (/\bnotice\b.*\bnegotiab|\bnegotiab.*\bnotice\b/i.test(q) && facts.notice_negotiable != null) {
+      const yn = parseExplicitYesNo(facts.notice_negotiable);
+      if (yn === 'yes') return [hasYes];
+      if (yn === 'no') return [hasNo];
+      return null;
+    }
+    if (/\b(?:ctc|salary|compensation|package)\b.*\bnegotiab|\bnegotiab.*\b(?:ctc|salary|compensation|package)\b/i.test(q) &&
+        facts.ctc_negotiable != null) {
+      const yn = parseExplicitYesNo(facts.ctc_negotiable);
+      if (yn === 'yes') return [hasYes];
+      if (yn === 'no') return [hasNo];
+      return null;
+    }
+  }
+
+  // Highest degree / qualification dropdown/radio matching
+  if (/\b(?:highest\s*(?:education|degree|qualification)|educational?\s*qualification)\b/i.test(q) &&
+      facts.highest_degree) {
+    const match = matchOptionValue(facts.highest_degree, normalizedOptions);
+    if (match) return [match];
   }
 
   // Work mode options (Remote / Hybrid / Onsite / Work from office)
   if (/\b(?:work\s*mode|work\s*arrangement|remote|hybrid|onsite|work\s*from\s*office)\b/i.test(q) && facts.work_mode) {
     const match = matchOptionValue(facts.work_mode, normalizedOptions);
     if (match) return [match];
+  }
+
+  return null;
+}
+
+export const resolveOptionSelection = resolveExtendedOptionSelection;
+
+export const SAFE_HANDOVER_FACT_KEYS = Object.freeze(new Set([
+  'notice_end_date',
+  'notice_days',
+  'serving_notice',
+  'notice_negotiable',
+  'min_negotiable_notice_days',
+  'current_ctc_lpa',
+  'fixed_ctc_lpa',
+  'variable_ctc_lpa',
+  'expected_ctc_lpa',
+  'ctc_negotiable',
+  'holding_offer',
+  'offer_ctc_lpa',
+  'city',
+  'willing_to_relocate',
+  'work_mode',
+  'experience_years',
+  'relevant_experience_years',
+  'current_company',
+  'current_title',
+  'phone',
+  'college',
+  'highest_degree',
+  'graduation_year',
+  'linkedin_url',
+  'github_url',
+  'portfolio_url',
+]));
+
+const UNSAFE_HANDOVER_FACT_RE =
+  /\b(?:visa|sponsor(?:ship)?|work\s*authori[sz]ation|legally\s*authorized|citizen(?:ship)?|immigration|permit|eeo|equal\s*employment|gender|sex\b|pronouns|race|ethnicity|hispanic|latino|veteran|military|disability|disabled|religion|caste|marital|criminal|felony|convict(?:ion|ed)?|background\s*(?:check|verification)|bgv|consent|terms\s+and\s+conditions|privacy\s+policy|i\s+certify|i\s+agree|signature|non[-\s]?compete|nda|ssn|aadhaar|pan\s*card|passport|date\s*of\s*birth|dob)\b/i;
+
+/**
+ * Infer a canonical `candidate_facts` key from a screening/handover question.
+ * Strictly returns `null` for legal, EEO, visa, sponsorship, disability, criminal,
+ * terms/consent, or ambiguous/skill-specific questions.
+ */
+export function inferCanonicalFactKey(questionText) {
+  const q = normalizeSpaces(questionText).toLowerCase();
+  if (!q || UNSAFE_HANDOVER_FACT_RE.test(q)) return null;
+
+  // Notice & LWD
+  if (/\b(?:last\s*working\s*day|lwd|notice\s*end\s*date)\b/i.test(q)) {
+    return 'notice_end_date';
+  }
+  if (/\b(?:serving\s*notice|have\s*you\s*resigned|currently\s*resigned)\b/i.test(q)) {
+    return 'serving_notice';
+  }
+  if (/\b(?:min(?:imum)?\s*(?:negotiable\s*)?notice|negotiated\s*notice|earliest\s*(?:possible\s*)?joining\s*(?:in\s*)?days)\b/i.test(q)) {
+    return 'min_negotiable_notice_days';
+  }
+  if (/\bnotice\b.*\bnegotiab|\bnegotiab.*\bnotice\b/i.test(q)) {
+    return 'notice_negotiable';
+  }
+  if (/\bnotice\s*period\b|\bhow\s+soon\s+can\s+you\s+join\b|\bdays\s*(?:of\s*)?notice\b/i.test(q)) {
+    return 'notice_days';
+  }
+
+  // Offers & Compensation
+  if (/\b(?:offer(?:ed)?\s*(?:in\s*hand\s*)?(?:ctc|salary|compensation|package|lpa)|(?:ctc|salary|package)\s*(?:of\s*)?(?:your\s*)?(?:current\s*)?offer)\b/i.test(q) &&
+      !NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q)) {
+    return 'offer_ctc_lpa';
+  }
+  if (/\b(?:holding\s+(?:any\s+)?offer|offer\s+in\s+hand|have\s+(?:any\s+)?(?:other\s+)?offer|any\s+existing\s+offer)\b/i.test(q)) {
+    return 'holding_offer';
+  }
+  if (/\b(?:ctc|salary|compensation|package)\b.*\bnegotiab|\bnegotiab.*\b(?:ctc|salary|compensation|package)\b/i.test(q)) {
+    return 'ctc_negotiable';
+  }
+  if (!NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q)) {
+    if (!NON_CURRENT_CTC_RE.test(q) &&
+        /\b(?:variable|bonus|incentive|performance\s*pay)\b/i.test(q) &&
+        /\b(?:ctc|salary|compensation|package|pay|component|amount|lpa)\b/i.test(q)) {
+      return 'variable_ctc_lpa';
+    }
+    if (!NON_CURRENT_CTC_RE.test(q) &&
+        /\b(?:fixed|base)\b/i.test(q) &&
+        /\b(?:ctc|salary|compensation|package|pay|component|lpa)\b/i.test(q)) {
+      return 'fixed_ctc_lpa';
+    }
+    if (/\b(?:expected|desired|target)\b/i.test(q) &&
+        /\b(?:ctc|salary|compensation|package|lpa)\b/i.test(q)) {
+      return 'expected_ctc_lpa';
+    }
+    if (/\b(?:current|present|existing|total)\b/i.test(q) &&
+        /\b(?:ctc|salary|compensation|package|lpa)\b/i.test(q)) {
+      return 'current_ctc_lpa';
+    }
+  }
+
+  // Location & Work Mode
+  if (/\b(?:willing\s+to\s+relocat(?:e|ion)|open\s+to\s+relocat(?:e|ion)|relocat(?:e|ing|ion)\s*\?)\b/i.test(q)) {
+    return 'willing_to_relocate';
+  }
+  if (/\b(?:work\s*mode|work\s*arrangement|preferred\s*work\s*type|remote\s*or\s*hybrid)\b/i.test(q)) {
+    return 'work_mode';
+  }
+  if (/\b(?:current\s*(?:city|location)|present\s*(?:city|location)|where\s+are\s+you\s+(?:currently\s+)?(?:based|located))\b/i.test(q)) {
+    return 'city';
+  }
+
+  // Experience (skip skill-specific questions so we never overwrite total/relevant YoE!)
+  const hasSpecificSkillTopic = /\b(?:in|with|on|using)\s+[a-z0-9.+#-]+/i.test(q) &&
+    !/\b(?:in|with|on|using)\s+(?:years?|yrs?|months?|this\s+(?:role|field|domain)|the\s+(?:role|field|domain)|total)\b/i.test(q);
+  if (!hasSpecificSkillTopic) {
+    if (/\b(?:relevant\s+(?:years?\s*(?:of\s*)?)?(?:work\s*)?experience|years?\s*(?:of\s*)?relevant\s*(?:work\s*)?experience)\b/i.test(q)) {
+      return 'relevant_experience_years';
+    }
+    if (/\b(?:total\s*(?:years?\s*(?:of\s*)?)?(?:work\s*|it\s*|professional\s*)?experience|years?\s*of\s*(?:total\s*)?(?:work\s*|professional\s*)?experience)\b/i.test(q)) {
+      return 'experience_years';
+    }
+  }
+
+  // Identity, Education & Links
+  if (!/\b(?:previous|past|former|last)\b/i.test(q) &&
+      /\b(?:current\s*(?:company|employer|organi[sz]ation)|present\s*(?:company|employer|organi[sz]ation)|where\s+do\s+you\s+currently\s+work)\b/i.test(q)) {
+    return 'current_company';
+  }
+  if (!/\b(?:previous|past|former|target|desired|expected)\b/i.test(q) &&
+      /\b(?:current\s*(?:job\s*)?(?:title|role|designation|position)|present\s*(?:job\s*)?(?:title|designation|role)|your\s+designation)\b/i.test(q)) {
+    return 'current_title';
+  }
+  if (/\b(?:phone|mobile|contact|whatsapp)\s*(?:no\.?|num(?:ber)?)?\b/i.test(q) &&
+      !/\b(?:email|linkedin|address|person|name)\b/i.test(q)) {
+    return 'phone';
+  }
+  if (/\b(?:highest\s*(?:education|degree|qualification)|educational?\s*qualification)\b/i.test(q)) {
+    return 'highest_degree';
+  }
+  if (/\b(?:graduation\s*year|year\s*of\s*(?:graduation|passing|completion)|passing\s*year|pass[\s-]*out\s*year)\b/i.test(q)) {
+    return 'graduation_year';
+  }
+  if (/\b(?:college|university|institute|alma\s*mater)\b/i.test(q)) {
+    return 'college';
+  }
+  if (/\blinkedin\b/i.test(q)) {
+    return 'linkedin_url';
+  }
+  if (/\bgithub\b/i.test(q)) {
+    return 'github_url';
+  }
+  if (/\b(?:portfolio|personal\s*website|website\s*url)\b/i.test(q)) {
+    return 'portfolio_url';
   }
 
   return null;

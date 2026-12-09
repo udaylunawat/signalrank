@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   advancePilotBatch,
   clearOpenRouterMappings,
+  computePortalReadiness,
   deleteOpenRouterMapping,
   deleteSavedFormAnswer,
   exportPreferencesSnapshot,
@@ -16,6 +17,7 @@ import {
   upsertOpenRouterMapping,
   upsertSavedFormAnswer,
 } from './pilot_guard.mjs';
+import { inferCanonicalFactKey, SAFE_HANDOVER_FACT_KEYS } from './form_answers.mjs';
 import { buildSummary } from '../scripts/benchmark_summary.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -129,6 +131,7 @@ const CUTSHORT_SAFE_PREF_KEYS = [
   'linkedin_url',
   'achievements',
   'intro_message',
+  'profile_accuracy_user_confirmed',
 ];
 
 function buildCutshortPreferences(ledger) {
@@ -262,18 +265,26 @@ export function createHandoverStore() {
     if (pending.has(token) || resolved.has(token)) {
       throw Object.assign(new Error(`Handover token already exists: ${token}`), { statusCode: 409 });
     }
+    const kind = payload.kind || 'form_question';
+    const questionText = payload.questionText || payload.question || payload.prompt || '';
+    const suggestedFactKey = kind === 'form_question'
+      ? (typeof payload.suggested_fact_key === 'string' && SAFE_HANDOVER_FACT_KEYS.has(payload.suggested_fact_key)
+        ? payload.suggested_fact_key
+        : inferCanonicalFactKey(questionText))
+      : null;
     const handover = {
       token,
-      kind: payload.kind || 'form_question',
+      kind,
       site: payload.site || 'unknown',
       stage: payload.stage || '',
       jobUrl: payload.jobUrl || '',
       observedUrl: payload.observedUrl || '',
       reason: payload.reason || '',
       instructions: payload.instructions || '',
-      questionText: payload.questionText || payload.question || '',
+      questionText,
       controlType: payload.controlType || 'text',
       options: Array.isArray(payload.options) ? payload.options : [],
+      ...(kind === 'form_question' ? { suggested_fact_key: suggestedFactKey ?? null } : {}),
       ...(payload.expectedTitle ? { expectedTitle: payload.expectedTitle } : {}),
       ...(payload.resumeFileName ? { resumeFileName: payload.resumeFileName } : {}),
       ...(payload.resumeSha256 ? { resumeSha256: payload.resumeSha256 } : {}),
@@ -434,6 +445,7 @@ function buildStatePayload({
     assisted_ats_queue: Array.isArray(ledger.assisted_ats_queue) ? ledger.assisted_ats_queue : [],
     summary: safeBuildSummary(pilotDir),
     pending_handovers: handoverStore.listPending(),
+    readiness: computePortalReadiness(ledger),
     run_status: runStatus
       ? { ...runStatus, portals: runStatus.portals ? { ...runStatus.portals } : {} }
       : null,
@@ -688,6 +700,9 @@ export async function startDashboardServer({
           ...(body.rateProfile !== undefined || body.rate_profile !== undefined
             ? { rateProfile: body.rateProfile ?? body.rate_profile }
             : {}),
+          ...(body.onboardingCompleted !== undefined || body.onboarding_completed !== undefined
+            ? { onboardingCompleted: body.onboardingCompleted ?? body.onboarding_completed }
+            : {}),
         });
         broadcast('state_changed', { reason: 'preferences_updated' });
         sendJson(res, 200, { ok: true, ...updated });
@@ -911,16 +926,20 @@ export async function startDashboardServer({
 
         let savedEntry = null;
         let saveError = null;
+        let savedFact = null;
+        let saveFactError = null;
+        const vals = Array.isArray(body.values)
+          ? body.values.map((v) => String(v ?? '').trim()).filter(Boolean)
+          : (body.value != null && String(body.value).trim() ? [String(body.value).trim()] : []);
+        const isSensitiveQuestion = Boolean(handover.questionText && SENSITIVE_QUESTION_RE.test(handover.questionText));
+
         if (
           handover.kind === 'form_question' &&
           !abort &&
           body.saveAnswer !== false &&
           handover.questionText &&
-          !SENSITIVE_QUESTION_RE.test(handover.questionText)
+          !isSensitiveQuestion
         ) {
-          const vals = Array.isArray(body.values)
-            ? body.values.map((v) => String(v ?? '').trim()).filter(Boolean)
-            : (body.value != null && String(body.value).trim() ? [String(body.value).trim()] : []);
           if (vals.length > 0) {
             try {
               savedEntry = upsertSavedFormAnswer(resolvedLedgerPath, {
@@ -937,6 +956,29 @@ export async function startDashboardServer({
           }
         }
 
+        if (
+          handover.kind === 'form_question' &&
+          !abort &&
+          body.saveToFact !== false &&
+          !isSensitiveQuestion &&
+          vals.length > 0
+        ) {
+          const candidateKey = typeof body.factKey === 'string' && body.factKey.trim()
+            ? body.factKey.trim()
+            : (handover.suggested_fact_key || inferCanonicalFactKey(handover.questionText));
+          if (candidateKey && SAFE_HANDOVER_FACT_KEYS.has(candidateKey)) {
+            const factVal = vals.length === 1 ? vals[0] : vals.join(', ');
+            try {
+              updateCandidatePreferences(resolvedLedgerPath, {
+                candidateFacts: { [candidateKey]: factVal },
+              });
+              savedFact = { key: candidateKey, value: factVal };
+            } catch (err) {
+              saveFactError = String(err?.message || 'Failed to save structured fact');
+            }
+          }
+        }
+
         broadcast('handover_resolved', { token, handover, reply });
         broadcast('state_changed', { reason: 'handover_resolved', token });
         sendJson(res, 200, {
@@ -944,7 +986,9 @@ export async function startDashboardServer({
           token,
           reply,
           saved_entry: savedEntry,
+          saved_fact: savedFact,
           ...(saveError ? { save_error: saveError } : {}),
+          ...(saveFactError ? { save_fact_error: saveFactError } : {}),
         });
         return;
       }

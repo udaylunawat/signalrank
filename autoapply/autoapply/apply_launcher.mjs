@@ -20,6 +20,7 @@ import { startDashboardServer } from './dashboard_server.mjs';
 import { PilotBenchmark } from './pilot_benchmark.mjs';
 import {
   advancePilotBatch,
+  computePortalReadiness,
   importPreferencesSnapshot,
   updateCandidatePreferences,
   updatePortalRateState,
@@ -103,8 +104,9 @@ export function formatApplyHelp() {
     '  --query <text>                 Role / keyword filter for portal search',
     '  --location <city>              Preferred location for portal search',
     '  --low-memory / --no-low-memory Force or disable 1-tab Low Memory Mode (auto on <= 8 GiB RAM)',
-    '  --attach[=auto]                Attach to an existing loopback Chrome CDP session instead of managed profile',
-    '  --cdp-url <ws://...>           Loopback CDP WebSocket URL (default: ws://127.0.0.1:9222/devtools/browser)',
+    '  --attach                       Strictly require attaching to an existing Chrome CDP window (default: auto-attach if listening, else fallback)',
+    '  --cdp-url <ws://...>           Strict loopback CDP WebSocket URL (default probe: AUTOAPPLY_CDP_URL / 127.0.0.1:9222 / 9228)',
+    '  --new-browser / --managed-profile Always launch a separate managed persistent Chrome window instead of attaching to existing Chrome',
     '  --pilot-dir <dir>              Private pilot ledger & capture dir (default: <autoapply>/private/pilot)',
     '  --profile-dir <dir>            Managed Chrome profile dir (default: <autoapply>/private/browser-profile)',
     '  --profile-import <json>        Import candidate preferences snapshot JSON on bootstrap',
@@ -112,6 +114,7 @@ export function formatApplyHelp() {
     '  --email <str>                  Candidate email (optional CLI seed)',
     '  --port <0..65535>              Assistance Dashboard loopback port (default: 4317, auto-falls back if busy)',
     '  --no-open                      Do not auto-open the Assistance Dashboard in your browser',
+    '  --skip-onboarding              Bypass the first-run Onboarding Wizard readiness gate',
     '  --fast-reconcile               Defer post-submit history reload when strong confirmation is observed (default: true)',
     '  --help, -h                     Show this help message',
   ].join('\n');
@@ -135,8 +138,10 @@ export function parseApplyArgs(
   let query = '';
   let location = '';
   let lowMemory;
-  let attach = false;
+  let attachFlag = null;
+  let newBrowserFlag = false;
   let cdpUrl = '';
+  let cdpUrlExplicit = false;
   let pilotDirRaw = '';
   let profileDirRaw = '';
   let profileImportPath = '';
@@ -144,6 +149,7 @@ export function parseApplyArgs(
   let email = '';
   let portRaw = '';
   let openBrowser = true;
+  let skipOnboarding = false;
   let fastReconcile = true;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -167,15 +173,19 @@ export function parseApplyArgs(
     } else if (arg === '--no-low-memory') {
       lowMemory = false;
     } else if (arg === '--attach') {
-      attach = true;
+      attachFlag = 'strict';
     } else if (arg.startsWith('--attach=')) {
       const val = arg.slice('--attach='.length).trim().toLowerCase();
-      if (val === 'auto') attach = 'auto';
-      else if (val === 'true' || val === '1') attach = true;
-      else if (val === 'false' || val === '0') attach = false;
-      else throw new Error(`Invalid --attach value "${val}". Expected true, false, or auto.`);
+      if (val === 'auto') attachFlag = 'auto';
+      else if (val === 'true' || val === '1' || val === 'strict') attachFlag = 'strict';
+      else if (val === 'false' || val === '0' || val === 'none') attachFlag = 'none';
+      else throw new Error(`Invalid --attach value "${val}". Expected true, false, auto, strict, or none.`);
+    } else if (arg === '--new-browser' || arg === '--managed-profile') {
+      newBrowserFlag = true;
     } else if (arg === '--no-open' || arg === '--no-open-browser') {
       openBrowser = false;
+    } else if (arg === '--skip-onboarding') {
+      skipOnboarding = true;
     } else if (arg === '--fast-reconcile') {
       fastReconcile = true;
     } else if (arg === '--no-fast-reconcile') {
@@ -211,6 +221,7 @@ export function parseApplyArgs(
     } else if (arg === '--cdp-url' || arg.startsWith('--cdp-url=')) {
       const { value, consumed } = readFlagValue(argv, i, '--cdp-url');
       cdpUrl = value;
+      cdpUrlExplicit = true;
       i += consumed;
     } else if (arg === '--pilot-dir' || arg.startsWith('--pilot-dir=')) {
       const { value, consumed } = readFlagValue(argv, i, '--pilot-dir');
@@ -244,6 +255,14 @@ export function parseApplyArgs(
   if (executeFlag && dryRunFlag) {
     throw new Error('Choose either --dry-run or --execute, not both.');
   }
+  if (newBrowserFlag && (attachFlag === 'strict' || cdpUrlExplicit)) {
+    throw new Error('Choose either --attach/--cdp-url or --new-browser/--managed-profile, not both.');
+  }
+
+  const attachMode = newBrowserFlag
+    ? 'none'
+    : (attachFlag ?? (cdpUrlExplicit ? 'strict' : 'auto'));
+  const attach = attachMode === 'strict' ? true : attachMode === 'auto' ? 'auto' : false;
 
   const effectiveResumeRaw = (resumePath || env?.AUTOAPPLY_RESUME_PATH || '').trim();
   if (!help && !effectiveResumeRaw) {
@@ -319,6 +338,7 @@ export function parseApplyArgs(
     query: query.trim() || null,
     location: location.trim() || null,
     lowMemory,
+    attachMode,
     attach,
     cdpUrl: (cdpUrl || env?.AUTOAPPLY_CDP_URL || DEFAULT_CDP_URL).trim(),
     pilotDir: resolvedPilotDir,
@@ -329,6 +349,7 @@ export function parseApplyArgs(
     email: email.trim() || null,
     port: parsedPort,
     openBrowser,
+    skipOnboarding,
     fastReconcile,
     rootDir: resolve(rootDir),
   };
@@ -619,7 +640,9 @@ export function stageResumeAndEnsureLedger({
   }
 
   const finalLedger = JSON.parse(readFileSync(resolvedLedgerPath, 'utf8'));
+  const readiness = computePortalReadiness(finalLedger, sites);
   const needsProfileSetup = !String(finalLedger.candidate ?? '').trim() || !String(finalLedger.email ?? '').trim();
+  const needsOnboarding = !readiness.onboarding_completed && !readiness.is_ready_for_run;
 
   return {
     ledgerPath: resolvedLedgerPath,
@@ -627,6 +650,8 @@ export function stageResumeAndEnsureLedger({
     resumeSha256: sha256,
     created,
     needsProfileSetup,
+    needsOnboarding,
+    readiness,
     existingLedgerHint,
     activeBatch: batchResult.batch ?? finalLedger.playwright_batch ?? null,
     batchAdvanced: batchResult.advanced,
@@ -694,6 +719,20 @@ export async function probeLoopbackCdpUrl(
     }
   }
   return null;
+}
+
+function formatReadinessSummary(readiness, sites = DEFAULT_APPLY_SITES) {
+  const labels = {
+    naukri: 'Naukri',
+    cutshort: 'Cutshort',
+    hirist: 'Hirist',
+    instahyre: 'Instahyre',
+    ats: 'ATS',
+  };
+  const portals = readiness?.portals ?? {};
+  const ordered = [...new Set([...sites.filter((s) => portals[s]), ...Object.keys(portals)])];
+  const parts = ordered.map((site) => `${labels[site] || site} ${portals[site]?.score_pct ?? 0}%`);
+  return `Readiness: ${parts.join(' | ')}`;
 }
 
 function summarizeRunForTerminal(result) {
@@ -839,16 +878,28 @@ export async function runOneCommandApply(options, deps = {}) {
       }
     }
 
-    // If first run lacks verified candidate name or email, wait cleanly for Dashboard Preferences save.
-    if (staged.needsProfileSetup) {
+    // Readiness-gated first-run onboarding wait:
+    // Wait when onboarding has not been completed AND the ledger is not ready for the target portals
+    // (unless --skip-onboarding was explicitly passed).
+    let currentReadiness = staged.readiness;
+    if (
+      !currentReadiness.onboarding_completed &&
+      !currentReadiness.is_ready_for_run &&
+      !options.skipOnboarding
+    ) {
       dashboard.setRunStatus?.({
         active: false,
-        phase: 'awaiting_profile_setup',
+        phase: 'awaiting_onboarding',
         mode: options.execute ? 'execute' : 'dry_run',
-        low_memory_mode: lowMemoryMode,
+        low_memory_mode: lowMemoryMode.enabled,
+        readiness: currentReadiness,
       });
+      const missingList = currentReadiness.missing_critical_all?.length
+        ? currentReadiness.missing_critical_all.join(', ')
+        : 'candidate, email';
       log(
-        `First-run setup required: open ${dashboard.url}, confirm your Name, Email, and facts in Candidate Preferences, and click Save.`,
+        `First-run onboarding required — missing critical fields: ${missingList}. `
+        + `Complete the 4-Step Onboarding Wizard at ${dashboard.url} and click "Confirm & Start" (or pass --skip-onboarding).`,
       );
       const pollMs = deps.profileWaitPollMs ?? 400;
       const maxWaitMs = deps.profileWaitTimeoutMs ?? 0;
@@ -856,15 +907,20 @@ export async function runOneCommandApply(options, deps = {}) {
       while (!shutdownController.signal.aborted) {
         try {
           const current = JSON.parse(readFileSync(staged.ledgerPath, 'utf8'));
-          if (String(current.candidate ?? '').trim() && String(current.email ?? '').trim()) {
-            log('Candidate profile confirmed in ledger. Continuing...');
+          const latestReadiness = computePortalReadiness(current, options.sites);
+          const hasIdentity = Boolean(
+            String(current.candidate ?? '').trim() && String(current.email ?? '').trim(),
+          );
+          if (hasIdentity && latestReadiness.onboarding_completed) {
+            currentReadiness = latestReadiness;
+            log('Onboarding confirmed in ledger. Continuing...');
             break;
           }
         } catch {
           // Retry on transient write.
         }
         if (maxWaitMs > 0 && Date.now() - startedWait >= maxWaitMs) {
-          throw new Error('Timed out waiting for candidate profile setup in Dashboard Preferences.');
+          throw new Error('Timed out waiting for Onboarding Wizard confirmation in Dashboard.');
         }
         await new Promise((r) => setTimeout(r, pollMs));
       }
@@ -872,25 +928,37 @@ export async function runOneCommandApply(options, deps = {}) {
         return { aborted: true, dashboardUrl: dashboard.url, ledgerPath: staged.ledgerPath };
       }
     }
+    log(formatReadinessSummary(currentReadiness, options.sites));
 
     // Dynamic imports of Playwright-backed modules happen ONLY after preflight succeeds.
+    const effectiveAttachMode = options.attachMode
+      ?? (options.attach === true ? 'strict' : options.attach === false ? 'none' : 'auto');
     const openSessionFn = deps.openSessionFn ?? (async () => {
-      if (options.attach) {
-        const { chromium } = await import('./browser_runtime.mjs');
-        const { openApprovedCdpBridge } = await import('./cdp_bridge.mjs');
-        const discoveredWs = await probeLoopbackCdpUrl(options.cdpUrl);
-        if (discoveredWs || options.attach === true) {
-          const bridge = await openApprovedCdpBridge(discoveredWs || options.cdpUrl, {
-            timeoutMs: 180000,
-          });
+      if (effectiveAttachMode !== 'none') {
+        const probeCdpFn = deps.probeLoopbackCdpUrlFn ?? probeLoopbackCdpUrl;
+        const discoveredWs = await probeCdpFn(options.cdpUrl);
+        if (discoveredWs || effectiveAttachMode === 'strict') {
+          const targetWs = discoveredWs || options.cdpUrl;
+          const openBridgeFn = deps.openApprovedCdpBridgeFn
+            ?? (await import('./cdp_bridge.mjs')).openApprovedCdpBridge;
+          const connectOverCdpFn = deps.connectOverCdpFn
+            ?? (async (wsEndpoint, connectOpts) => {
+              const { chromium } = await import('./browser_runtime.mjs');
+              return chromium.connectOverCDP(wsEndpoint, connectOpts);
+            });
+          let bridge = null;
           try {
-            const browser = await chromium.connectOverCDP(bridge.wsEndpoint, {
+            bridge = await openBridgeFn(targetWs, {
+              timeoutMs: 180000,
+            });
+            const browser = await connectOverCdpFn(bridge.wsEndpoint, {
               timeout: 60000,
               noDefaults: true,
             });
-            bridge.markHandshakeComplete();
+            bridge.markHandshakeComplete?.();
             const context = browser.contexts()[0];
             if (!context) throw new Error('Existing Chrome context unavailable');
+            log(`Attached to existing Chrome window (${targetWs})`);
             return {
               context,
               mode: 'user_approved_existing_chrome',
@@ -901,13 +969,21 @@ export async function runOneCommandApply(options, deps = {}) {
               },
             };
           } catch (err) {
-            await bridge.close();
-            if (options.attach !== 'auto') throw err;
+            if (bridge) await bridge.close().catch(() => null);
+            if (effectiveAttachMode === 'strict') throw err;
+            log(
+              'No existing Chrome CDP detected on 9222/9228 — enable chrome://inspect/#remote-debugging to reuse your logged-in Chrome window; falling back to managed persistent profile.',
+            );
           }
+        } else {
+          log(
+            'No existing Chrome CDP detected on 9222/9228 — enable chrome://inspect/#remote-debugging to reuse your logged-in Chrome window; falling back to managed persistent profile.',
+          );
         }
       }
-      const { openSession } = await import('./session_browser.mjs');
-      return openSession({
+      const openManagedFn = deps.openManagedSessionFn
+        ?? (await import('./session_browser.mjs')).openSession;
+      return openManagedFn({
         profileDir: options.profileDir,
         rootDir: options.rootDir ?? AUTOAPPLY_ROOT,
         headless: false,
@@ -979,7 +1055,7 @@ export async function runOneCommandApply(options, deps = {}) {
         phase: 'awaiting_login',
         mode: options.execute ? 'execute' : 'dry_run',
         site,
-        low_memory_mode: lowMemoryMode,
+        low_memory_mode: lowMemoryMode.enabled,
       });
       const reply = await requestHandover({
         kind: 'login',
@@ -1018,7 +1094,7 @@ export async function runOneCommandApply(options, deps = {}) {
           phase: 'running',
           mode: runExecute ? 'execute' : 'dry_run',
           sites: runSites,
-          low_memory_mode: lowMemoryMode,
+          low_memory_mode: lowMemoryMode.enabled,
         });
         const activeLedger = JSON.parse(readFileSync(staged.ledgerPath, 'utf8'));
         const result = await runBatchFn({
@@ -1059,7 +1135,7 @@ export async function runOneCommandApply(options, deps = {}) {
           phase: 'idle',
           mode: runExecute ? 'execute' : 'dry_run',
           sites: runSites,
-          low_memory_mode: lowMemoryMode,
+          low_memory_mode: lowMemoryMode.enabled,
           portals: summary.portals,
           last_summary: summary,
         });
@@ -1072,7 +1148,7 @@ export async function runOneCommandApply(options, deps = {}) {
           active: false,
           phase: 'error',
           mode: runExecute ? 'execute' : 'dry_run',
-          low_memory_mode: lowMemoryMode,
+          low_memory_mode: lowMemoryMode.enabled,
           error: safeErr,
         });
         logErr(`Batch error: ${safeErr}`);
