@@ -434,4 +434,110 @@ test('checkCdpReachable detects Chrome 136+ WS-only loopback listener (404 on /j
   const remoteBlocked = await checkCdpReachable('ws://example.invalid:9222/devtools/browser');
   assert.equal(remoteBlocked.reachable, false);
 });
+
+test('go --discover opens Chrome CDP once, discovers sites into queue, and executes targets in same session', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'autoapply-go-discover-'));
+  const pilotDir = join(dir, 'pilot');
+  const initRes = initPilotWorkspace({ pilotDir });
+
+  let openCalls = 0;
+  let closeCalls = 0;
+  const discoveredSites = [];
+  const executedUrls = [];
+  const fakeSession = {
+    context: { newPage: async () => ({ goto: async () => {}, locator: () => ({ first: () => ({ innerText: async () => 'Role' }) }), close: async () => {} }) },
+    bridge: null,
+    close: async () => { closeCalls += 1; },
+  };
+
+  const exit = await runCli(
+    ['go', '--pilot-dir', pilotDir, '--discover', 'naukri,hirist', '--query', 'ml engineer', '--limit', '2'],
+    {},
+    {
+      openBrowserContext: async () => {
+        openCalls += 1;
+        return fakeSession;
+      },
+      discoverPortalJobs: async ({ site }) => {
+        discoveredSites.push(site);
+        if (site === 'naukri') {
+          return { jobs: [{ jobUrl: 'https://www.naukri.com/job-listings-ml-111', site: 'naukri', title: 'ML Engineer', company: 'SynthCorp' }] };
+        }
+        return { jobs: [{ jobUrl: 'https://www.hirist.tech/j/ml-222', site: 'hirist', title: 'AI Engineer', company: 'SynthLab' }] };
+      },
+      executeUnifiedTarget: async ({ command }) => {
+        executedUrls.push(command.jobUrl);
+        return { status: 'preflight_ready', simplify_filled: 0, autoapply_filled: 1 };
+      },
+    },
+  );
+  assert.equal(exit, 0);
+  assert.equal(openCalls, 1);
+  assert.equal(closeCalls, 1);
+  assert.deepEqual(discoveredSites, ['naukri', 'hirist']);
+  assert.equal(executedUrls.length, 2);
+});
+
+test('reconcile advance-batch accepts both site:n and site=n in --limits', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'autoapply-limits-'));
+  const pilotDir = join(dir, 'pilot');
+  const initRes = initPilotWorkspace({ pilotDir });
+
+  const exit = await runCli([
+    'reconcile', 'advance-batch',
+    '--pilot-dir', pilotDir,
+    '--id', 'batch-synth-2',
+    '--limits', 'naukri:10,hirist=5',
+    '--authorization', 'synthetic-test-auth',
+  ]);
+  assert.equal(exit, 0);
+  const ledger = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
+  assert.equal(ledger.playwright_batch.id, 'batch-synth-2');
+  assert.equal(ledger.playwright_batch.limits.naukri, 10);
+  assert.equal(ledger.playwright_batch.limits.hirist, 5);
+
+  await assert.rejects(
+    () => runCli([
+      'reconcile', 'advance-batch',
+      '--pilot-dir', pilotDir,
+      '--id', 'batch-synth-3',
+      '--limits', 'naukri:abc',
+      '--authorization', 'synthetic-test-auth',
+    ]),
+    /Invalid --limits entry/,
+  );
+});
+
+test('reconcile mark-unconfirmed auto-creates recovery evidence when --evidence-path is omitted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'autoapply-mark-unconfirmed-'));
+  const pilotDir = join(dir, 'pilot');
+  const initRes = initPilotWorkspace({ pilotDir });
+
+  const ledger = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
+  const attemptId = '11111111-2222-3333-4444-555555555555';
+  ledger.attempts.push({
+    attempt_id: attemptId,
+    key: 'naukri:12345',
+    site: 'naukri',
+    status: 'submitted_unconfirmed',
+    started_at: new Date().toISOString(),
+  });
+  writeFileSync(initRes.ledger_path, `${JSON.stringify(ledger, null, 2)}\n`);
+
+  const exit = await runCli([
+    'reconcile', 'mark-unconfirmed',
+    '--pilot-dir', pilotDir,
+    '--attempt-id', attemptId,
+    '--note', 'synthetic recovery check',
+  ]);
+  assert.equal(exit, 0);
+
+  const recoveryPath = join(pilotDir, 'captures', 'recover-111111112222.json');
+  const recovery = JSON.parse(readFileSync(recoveryPath, 'utf8'));
+  assert.equal(recovery.attempt_id, attemptId);
+  assert.equal(recovery.source, 'cli_mark_unconfirmed');
+  const updatedLedger = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
+  const updatedAttempt = updatedLedger.attempts.find(a => a.attempt_id === attemptId);
+  assert.equal(updatedAttempt.status, 'unconfirmed');
+});
 });

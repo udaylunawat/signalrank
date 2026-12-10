@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -469,9 +469,10 @@ function parseLimitsArg(raw) {
   for (const part of String(raw ?? '').split(',')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
-    const [site, count] = trimmed.split('=').map(s => s.trim());
+    const sep = trimmed.includes('=') ? '=' : ':';
+    const [site, count] = trimmed.split(sep).map(s => s.trim());
     if (!site || !/^\d+$/.test(count ?? '')) {
-      throw new Error(`Invalid --limits entry "${trimmed}"; expected site=n`);
+      throw new Error(`Invalid --limits entry "${trimmed}"; expected site=n or site:n`);
     }
     limits[site] = Number.parseInt(count, 10);
   }
@@ -617,9 +618,12 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     if (execute && !flags.batch) {
       throw new Error('Live execution (--execute) requires explicit --batch <batchId> matching pilot-ledger.json');
     }
+    const discoverSites = isGo && typeof flags.discover === 'string'
+      ? flags.discover.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+      : [];
     const { resumePath, resumeSha256 } = resolveResumeSpec(pilotDir, flags, ledger);
 
-    let targets;
+    let targets = [];
     const extraHosts = [];
     if (typeof flags.url === 'string') {
       const rawUrl = flags.url.trim();
@@ -645,7 +649,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
         title: String(flags.title ?? '').trim(),
         fromQueue: false,
       }];
-    } else {
+    } else if (discoverSites.length === 0) {
       const limit = Number.parseInt(String(flags.limit ?? '3'), 10);
       targets = pickNextJobs(queuePath, {
         site: typeof flags.site === 'string' ? flags.site : null,
@@ -657,7 +661,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       });
     }
 
-    if (targets.length === 0) {
+    if (discoverSites.length === 0 && targets.length === 0) {
       process.stdout.write(`${JSON.stringify({
         status: 'idle',
         reason: 'no_eligible_jobs',
@@ -670,14 +674,17 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     const enableAtsForDirectTargets = Boolean(flags['enable-ats'] || isGo);
     const enableAtsForContext = Boolean(enableAtsForDirectTargets || allowExternalRedirect);
 
-    for (const target of targets) {
-      if (ATS_SITES.has(target.site) && !enableAtsForDirectTargets) {
-        throw new Error(`Target site "${target.site}" requires --enable-ats`);
+    const validateTargets = (list) => {
+      for (const target of list) {
+        if (ATS_SITES.has(target.site) && !enableAtsForDirectTargets) {
+          throw new Error(`Target site "${target.site}" requires --enable-ats`);
+        }
+        if (!target.title && (execute || !isGo)) {
+          throw new Error(`Target ${target.url} requires an exact title (--title or queue title) before running.`);
+        }
       }
-      if (!target.title && (execute || !isGo)) {
-        throw new Error(`Target ${target.url} requires an exact title (--title or queue title) before running.`);
-      }
-    }
+    };
+    validateTargets(targets);
 
     const session = await openContextFn(flags, {
       enableAts: enableAtsForContext,
@@ -696,6 +703,54 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       : undefined;
 
     try {
+      if (discoverSites.length > 0) {
+        const discoverLimit = Number.parseInt(String(flags['discover-limit'] ?? flags.limit ?? '5'), 10);
+        const includeExternalRedirects = flags['native-only']
+          ? false
+          : (flags['include-external-redirects'] === undefined && flags['allow-external-redirect'] === undefined
+            ? true
+            : Boolean(flags['include-external-redirects'] || flags['allow-external-redirect']));
+        for (const dSite of discoverSites) {
+          const report = await discoverFn({
+            context: session.context,
+            site: dSite,
+            query: typeof flags.query === 'string' ? flags.query : undefined,
+            location: typeof flags.location === 'string' ? flags.location : undefined,
+            searchUrl: typeof flags['search-url'] === 'string' ? flags['search-url'] : undefined,
+            ledgerPath,
+            limit: discoverLimit,
+            nativeOnly: !includeExternalRedirects,
+          });
+          const jobs = Array.isArray(report?.jobs) ? report.jobs : (Array.isArray(report) ? report : []);
+          appendQueueItems(queuePath, jobs.map(j => ({
+            url: j.jobUrl || j.url,
+            site: j.site || dSite,
+            title: j.title || j.expectedTitle || '',
+            company: j.company || '',
+            score: j.score ?? 0,
+            source: `discover:${dSite}`,
+            external_redirect: Boolean(j.external_redirect),
+          })), { ledger });
+        }
+        if (targets.length === 0) {
+          const limit = Number.parseInt(String(flags.limit ?? '3'), 10);
+          targets = pickNextJobs(queuePath, {
+            site: typeof flags.site === 'string' ? flags.site : null,
+            limit,
+            ledger,
+          }).map(item => ({ ...item, fromQueue: true }));
+        }
+        if (targets.length === 0) {
+          process.stdout.write(`${JSON.stringify({
+            status: 'idle',
+            reason: 'no_eligible_jobs',
+            discovered_sites: discoverSites,
+            results: [],
+          }, null, 2)}\n`);
+          return 0;
+        }
+        validateTargets(targets);
+      }
       for (const target of targets) {
         const benchmark = new PilotBenchmark();
         let expectedTitle = target.title;
@@ -926,7 +981,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
   }
 
   if (cmd === 'reconcile') {
-    const { ledgerPath } = resolvePilotPaths(flags, env);
+    const { pilotDir, ledgerPath } = resolvePilotPaths(flags, env);
     if (sub === 'status') {
       process.stdout.write(`${JSON.stringify(readLedgerStatus(ledgerPath), null, 2)}\n`);
       return 0;
@@ -963,9 +1018,22 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     }
     if (sub === 'mark-unconfirmed') {
       const attemptId = String(flags['attempt-id'] ?? '').trim();
-      const evidencePath = String(flags['evidence-path'] ?? '').trim();
-      if (!attemptId || !evidencePath) {
-        throw new Error('reconcile mark-unconfirmed requires --attempt-id and --evidence-path');
+      if (!attemptId) {
+        throw new Error('reconcile mark-unconfirmed requires --attempt-id');
+      }
+      let evidencePath = String(flags['evidence-path'] ?? '').trim();
+      if (!evidencePath) {
+        const capturesDir = join(pilotDir, 'captures');
+        mkdirSync(capturesDir, { recursive: true });
+        const prefix = attemptId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'attempt';
+        evidencePath = join(capturesDir, `recover-${prefix}.json`);
+        writeFileSync(evidencePath, `${JSON.stringify({
+          attempt_id: attemptId,
+          recorded_at: new Date().toISOString(),
+          source: 'cli_mark_unconfirmed',
+          note: typeof flags.note === 'string' ? flags.note : null,
+        }, null, 2)}\n`, { mode: 0o600 });
+        try { chmodSync(evidencePath, 0o600); } catch {}
       }
       const attempt = markAttemptUnconfirmed(ledgerPath, attemptId, {
         evidencePath: resolve(evidencePath),
