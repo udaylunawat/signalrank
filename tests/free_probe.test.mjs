@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {eligible,payload,validate,probe,retryDelay} from '../scripts/career_ops_free_probe.mjs';
+import {eligible,payload,validate,probe,retryDelay} from '../autoapply/openrouter_free_probe.mjs';
 const model={id:'fixture/test:free',architecture:{output_modalities:['text']},supported_parameters:['response_format'],pricing:{prompt:'0',completion:'0'}};
 const mapping={q1:'f1',q2:'f2',q3:'f3',q4:'f4',q5:null};
 test('reject paid/unknown/nonzero ancillary pricing',()=>{

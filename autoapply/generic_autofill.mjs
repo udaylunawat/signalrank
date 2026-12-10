@@ -8,7 +8,7 @@ import {pickComboboxOption} from '../vendor/career_ops/web/src/lib/apply/option-
 import {isSensitiveQuestion} from '../vendor/career_ops/web/src/lib/apply/sensitive-questions.mjs';
 import {isAiDirectedField} from '../vendor/career_ops/web/src/lib/apply/ai-directed-field.mjs';
 import {toAnswers} from '../vendor/career_ops/web/src/lib/apply/planner-answers.mjs';
-import {eligible,payload,retryDelay} from '../scripts/career_ops_free_probe.mjs';
+import {eligible,payload,retryDelay} from './openrouter_free_probe.mjs';
 import {normalizeFormStructure,fillStructuredControl} from './field_structure.mjs';
 import {
  computeFactKeysHash,
