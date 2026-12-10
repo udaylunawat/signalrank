@@ -273,11 +273,18 @@ async function completeHiristScreeningForm({
         ? page.locator(selector).filter({ visible: true }).first()
         : page.getByLabel(ctrl.questionText, { exact: false }).filter({ visible: true }).first();
       await loc.fill(String(answer));
+      await loc.evaluate(el => {
+        for (const type of ['input', 'change', 'blur']) el.dispatchEvent(new Event(type, { bubbles: true }));
+      }).catch(() => {});
       filledCount += 1;
     } else if (ctrl.kind === 'select') {
       const targetLabel = Array.isArray(answer) ? answer[0] : String(answer);
       const selector = ctrl.id ? `#${ctrl.id}` : ctrl.name ? `select[name="${ctrl.name}"]` : 'select';
-      await page.locator(selector).filter({ visible: true }).first().selectOption({ label: targetLabel });
+      const loc = page.locator(selector).filter({ visible: true }).first();
+      await loc.selectOption({ label: targetLabel });
+      await loc.evaluate(el => {
+        for (const type of ['input', 'change', 'blur']) el.dispatchEvent(new Event(type, { bubbles: true }));
+      }).catch(() => {});
       filledCount += 1;
     } else if (ctrl.kind === 'radio') {
       const targetLabel = Array.isArray(answer) ? answer[0] : String(answer);
@@ -294,26 +301,80 @@ async function completeHiristScreeningForm({
         });
         if (rText.toLowerCase() === targetLabel.toLowerCase()) {
           await r.check();
+          await r.evaluate(el => {
+            for (const type of ['input', 'change', 'blur']) el.dispatchEvent(new Event(type, { bubbles: true }));
+          }).catch(() => {});
           clicked = true;
           break;
         }
       }
       if (!clicked) {
-        await page.getByLabel(targetLabel, { exact: false }).filter({ visible: true }).first().check();
+        const fallbackRadio = page.getByLabel(targetLabel, { exact: false }).filter({ visible: true }).first();
+        await fallbackRadio.check();
+        await fallbackRadio.evaluate(el => {
+          for (const type of ['input', 'change', 'blur']) el.dispatchEvent(new Event(type, { bubbles: true }));
+        }).catch(() => {});
       }
       filledCount += 1;
     } else if (ctrl.kind === 'checkbox') {
       const selector = ctrl.id ? `#${ctrl.id}` : ctrl.name ? `input[type="checkbox"][name="${ctrl.name}"]` : 'input[type="checkbox"]';
-      await page.locator(selector).filter({ visible: true }).first().check();
+      const loc = page.locator(selector).filter({ visible: true }).first();
+      await loc.check();
+      await loc.evaluate(el => {
+        for (const type of ['input', 'change', 'blur']) el.dispatchEvent(new Event(type, { bubbles: true }));
+      }).catch(() => {});
       filledCount += 1;
     }
   }
 
-  const submitBtn = page.locator('button[type="submit"], input[type="submit"], button, [role="button"]')
-    .filter({ hasText: /^(?:Submit|Apply|Continue|Send)$/i })
-    .filter({ visible: true })
-    .first();
-  await submitBtn.click();
+  const alreadyApplied = await page.evaluate(() => {
+    const url = new URL(window.location.href);
+    if (url.pathname === '/job/applied') return true;
+    const text = document.body?.innerText || '';
+    if (/successfully applied|application(?: has been)? submitted|you have applied/i.test(text)) return true;
+    return [...document.querySelectorAll('button, [role="button"]')].some(b => {
+      const label = (b.innerText ?? '').trim();
+      if (!/^(?:already )?applied$/i.test(label)) return false;
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+  }).catch(() => false);
+  if (alreadyApplied) return filledCount;
+
+  const submitIndex = await page.evaluate(() => {
+    const includeRe = /submit|apply|save\s*(?:&|and)\s*(?:apply|submit|continue)|confirm|proceed|continue|send|finish/i;
+    const excludeRe = /\b(?:cancel|back|close|login|sign\s*in)\b/i;
+    const candidates = [...document.querySelectorAll('button[type="submit"], input[type="submit"], button, [role="button"]')];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const el = candidates[i];
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      const label = (el.tagName === 'INPUT' ? (el.value || el.getAttribute('value') || '') : (el.innerText || el.textContent || '')).replace(/\s+/g, ' ').trim();
+      if (!label || excludeRe.test(label)) continue;
+      if (includeRe.test(label)) return i;
+    }
+    return -1;
+  });
+
+  if (submitIndex >= 0) {
+    const submitBtn = page.locator('button[type="submit"], input[type="submit"], button, [role="button"]').nth(submitIndex);
+    await submitBtn.scrollIntoViewIfNeeded().catch(() => {});
+    try {
+      await submitBtn.click({ timeout: 2500, noWaitAfter: true });
+    } catch {
+      await submitBtn.evaluate(el => el.click());
+    }
+    return filledCount;
+  }
+
+  const fallbackBtn = page.locator('button[type="submit"], input[type="submit"]').filter({ visible: true }).first();
+  await fallbackBtn.scrollIntoViewIfNeeded().catch(() => {});
+  try {
+    await fallbackBtn.click({ timeout: 2500, noWaitAfter: true });
+  } catch {
+    await fallbackBtn.evaluate(el => el.click());
+  }
   return filledCount;
 }
 

@@ -672,6 +672,29 @@ test('Hirist, Cutshort, and Instahyre support external company portal handoffs a
     if (url.hostname === 'www.hirist.com' && url.pathname === '/job/1689002/screening') {
       return { body: '<h1>Recruiter Screening Questions</h1><form><input name="q1" /></form>' };
     }
+    if (url.hostname === 'www.hirist.com' && url.pathname === '/j/screening-role-1689003') {
+      return {
+        body: `
+          <h1>Hirist AutoFill Screening Role</h1>
+          <button type="button" id="hirist-apply-btn-2">Apply</button>
+          <script>
+            document.getElementById('hirist-apply-btn-2').addEventListener('click', () => {
+              window.location.href = '/job/1689003/screening';
+            });
+          </script>`,
+      };
+    }
+    if (url.hostname === 'www.hirist.com' && url.pathname === '/job/1689003/screening') {
+      return {
+        body: `
+          <h1>Recruiter Screening Questions</h1>
+          <form onsubmit="event.preventDefault(); window.location.href='/job/applied?jobId=1689003';">
+            <label for="exp_years">Years of experience</label>
+            <input id="exp_years" name="exp_years" type="text" required />
+            <input type="submit" value="Save & Apply" />
+          </form>`,
+      };
+    }
     if (url.hostname === 'www.hirist.com' && url.pathname === '/job/applied') {
       return { body: '<p>Your application has been submitted successfully!</p>' };
     }
@@ -751,6 +774,18 @@ test('Hirist, Cutshort, and Instahyre support external company portal handoffs a
   });
   assert.equal(screeningCompleted, true);
   assert.equal(hiristScreenRes.status, 'submitted');
+
+  // Hirist /screening auto-fill with <input type="submit" value="Save & Apply">
+  const hiristAutoFillRes = await runHirist({
+    context: ctx, ledgerPath: env.ledgerPath, capture: noopCapture, benchmark: new PilotBenchmark(),
+    command: {
+      site: 'hirist', execute: true, batchId: env.batchId, allowScreeningAutoFill: true,
+      jobUrl: 'https://www.hirist.com/j/screening-role-1689003',
+      expectedTitle: 'Hirist AutoFill Screening Role',
+      resumePath: env.resumePath, resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(hiristAutoFillRes.status, 'submitted');
 
   // Cutshort external redirect
   const csExt = await runCutshort({

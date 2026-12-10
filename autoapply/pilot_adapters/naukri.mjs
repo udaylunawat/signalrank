@@ -1225,9 +1225,38 @@ export async function run({
       if (!uploadConfirmation) {
         throw Error('Naukri resume upload was not confirmed');
       }
-      const cardVisible = await page.getByText(fileName, { exact: false }).first().isVisible().catch(() => false);
       const inputMatches = selected.length === 1 && selected[0].size === resume.buffer.length && selected[0].name === fileName;
-      if (!inputMatches && !cardVisible) {
+      let readbackMatched = inputMatches;
+      if (!readbackMatched) {
+        const stem = fileName.replace(/\.pdf$/i, '');
+        const normalizedStem = stem.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const hasHttp2xx = uploadConfirmation === 'http_2xx_response';
+        const readbackState = await page.waitForFunction(
+          ({ rawName, rawStem, normStem, http2xx }) => {
+            const bodyText = document.body?.innerText || '';
+            if (/upload failed|invalid file|could not upload|error uploading|file size.*exceed/i.test(bodyText)) {
+              return 'error';
+            }
+            const lowerBody = bodyText.toLowerCase();
+            const normBody = lowerBody.replace(/[^a-z0-9]/g, '');
+            const hasFilename = lowerBody.includes(rawName.toLowerCase()) ||
+              (rawStem.length >= 4 && lowerBody.includes(rawStem.toLowerCase())) ||
+              (normStem.length >= 4 && normBody.includes(normStem));
+            const hasToast = /resume has been successfully uploaded|uploaded successfully|resume uploaded/i.test(bodyText);
+            const attachEl = document.querySelector('#attachCV, [class*="resume"], [id*="resume"]');
+            const attachText = attachEl?.textContent || bodyText;
+            const hasVisiblePdf = /[a-z0-9_.-]+\.pdf\b/i.test(attachText);
+            if (hasFilename || hasToast || (http2xx && hasVisiblePdf)) {
+              return 'matched';
+            }
+            return false;
+          },
+          { rawName: fileName, rawStem: stem, normStem: normalizedStem, http2xx: hasHttp2xx },
+          { timeout: 4000 },
+        ).then(h => h.jsonValue()).catch(() => false);
+        readbackMatched = readbackState === 'matched';
+      }
+      if (!readbackMatched) {
         throw Error('Naukri resume upload readback mismatch');
       }
       recordSharedProfileResumeUpload(ledgerPath, 'naukri', {
