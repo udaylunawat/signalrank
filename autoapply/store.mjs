@@ -802,7 +802,7 @@ export function migratePilotDirToSqlite(pilotDir, { dbPath } = {}) {
   const absDir = resolve(pilotDir);
   const ledgerPath = join(absDir, 'pilot-ledger.json');
   const jobsPath = join(absDir, 'jobs.jsonl');
-  const targetDb = dbPath ? resolve(dbPath) : join(absDir, 'autoapply.sqlite');
+  const targetDb = dbPath ? resolve(dbPath) : join(absDir, 'autoapply.db');
   const backupPath = join(absDir, 'pilot-ledger.json.pre-sqlite.bak');
 
   let backupCreated = false;
@@ -830,7 +830,9 @@ export function migratePilotDirToSqlite(pilotDir, { dbPath } = {}) {
     if (existsSync(ledgerPath)) {
       const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
       const batchList = [];
+      if (Array.isArray(ledger.playwright_batch_history)) batchList.push(...ledger.playwright_batch_history);
       if (Array.isArray(ledger.batch_history)) batchList.push(...ledger.batch_history);
+      if (ledger.playwright_batch) batchList.push(ledger.playwright_batch);
       if (ledger.active_batch) batchList.push(ledger.active_batch);
 
       const batchStmt = store.db.prepare(
@@ -839,35 +841,40 @@ export function migratePilotDirToSqlite(pilotDir, { dbPath } = {}) {
       );
       for (const b of batchList) {
         if (!b?.id) continue;
-        batchStmt.run(
+        const info = batchStmt.run(
           b.id,
           JSON.stringify(b.limits ?? {}),
           JSON.stringify(b.deferred ?? []),
           b.authorization ?? 'migrated',
-          b.created_at ?? ts
+          b.updated_at ?? b.created_at ?? ts
         );
-        counts.batches++;
+        if (info.changes > 0) counts.batches++;
       }
 
       const attStmt = store.db.prepare(
         `INSERT OR IGNORE INTO attempts (id, key, source_key, site, batch_id, status, evidence_path, note, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
-      for (const a of ledger.attempts ?? []) {
+      const attemptRows = [
+        ...(Array.isArray(ledger.playwright_attempts) ? ledger.playwright_attempts : []),
+        ...(Array.isArray(ledger.attempts) ? ledger.attempts : []),
+      ];
+      for (const a of attemptRows) {
         if (!a?.id || !a?.key) continue;
-        attStmt.run(
+        const created = a.created_at ?? a.started_at ?? a.updated_at ?? ts;
+        const info = attStmt.run(
           a.id,
           a.key,
           a.source_key ?? null,
           a.site ?? 'unknown',
           a.batch_id ?? null,
           a.status ?? 'unconfirmed',
-          a.evidence_path ?? null,
+          a.evidence_path ?? a.evidencePath ?? null,
           a.note ?? null,
-          a.created_at ?? ts,
-          a.updated_at ?? a.created_at ?? ts
+          created,
+          a.updated_at ?? created
         );
-        counts.attempts++;
+        if (info.changes > 0) counts.attempts++;
       }
 
       const reconStmt = store.db.prepare(
@@ -875,17 +882,24 @@ export function migratePilotDirToSqlite(pilotDir, { dbPath } = {}) {
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       );
       for (const r of ledger.reconciliations ?? []) {
-        if (!r?.id || !r?.attempt_id || !r?.key) continue;
-        reconStmt.run(
-          r.id,
-          r.attempt_id,
+        const attemptId = r?.attempt_id ?? r?.attemptId;
+        if (!attemptId || !r?.key) continue;
+        const created = r.created_at ?? r.recorded_at ?? r.at ?? ts;
+        const stableTs = r.created_at ?? r.recorded_at ?? r.at ?? '';
+        const reconId = r.id ?? createHash('sha256')
+          .update(`${attemptId}:${r.key}:${r.status_observed ?? r.statusObserved ?? ''}:${r.evidence_path ?? r.evidencePath ?? ''}:${stableTs}`)
+          .digest('hex')
+          .slice(0, 24);
+        const info = reconStmt.run(
+          reconId,
+          attemptId,
           r.key,
-          r.status_observed ?? 'unknown',
-          r.evidence_path ?? '',
+          r.status_observed ?? r.statusObserved ?? 'unknown',
+          r.evidence_path ?? r.evidencePath ?? '',
           r.note ?? null,
-          r.created_at ?? ts
+          created
         );
-        counts.reconciliations++;
+        if (info.changes > 0) counts.reconciliations++;
       }
 
       const ansStmt = store.db.prepare(
@@ -897,19 +911,19 @@ export function migratePilotDirToSqlite(pilotDir, { dbPath } = {}) {
       for (const sa of ledger.saved_form_answers ?? []) {
         if (!sa?.question) continue;
         const id = sa.id ?? createHash('sha256').update(`${sa.site || '*'}:${sa.question}`).digest('hex').slice(0, 16);
-        ansStmt.run(
+        const info = ansStmt.run(
           id,
           sa.site ?? '*',
           normalizeQuestion(sa.question),
           sa.question,
           sa.control_type ?? 'text',
-          JSON.stringify(sa.values ?? []),
+          JSON.stringify(sa.values ?? (sa.answer != null ? [sa.answer] : [])),
           sa.grounded_fact_hash ?? null,
           sa.use_count ?? 1,
           sa.source ?? 'migrated',
           sa.updated_at ?? ts
         );
-        counts.savedAnswers++;
+        if (info.changes > 0) counts.savedAnswers++;
       }
 
       const scStmt = store.db.prepare(
@@ -918,9 +932,13 @@ export function migratePilotDirToSqlite(pilotDir, { dbPath } = {}) {
           fact_id, fact_keys_hash, success_count, override_count, tier, pinned, expires_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
-      for (const sc of ledger.openrouter_cache ?? []) {
+      const rawCache = ledger.openrouter_cache;
+      const cacheEntries = Array.isArray(rawCache)
+        ? rawCache
+        : (rawCache && typeof rawCache === 'object' ? Object.entries(rawCache).map(([k, v]) => ({ id: v?.id ?? k, ...v })) : []);
+      for (const sc of cacheEntries) {
         if (!sc?.id) continue;
-        scStmt.run(
+        const info = scStmt.run(
           sc.id,
           sc.purpose ?? 'form_field',
           sc.site ?? '*',
@@ -936,16 +954,28 @@ export function migratePilotDirToSqlite(pilotDir, { dbPath } = {}) {
           sc.expires_at ?? null,
           sc.updated_at ?? ts
         );
-        counts.semanticCache++;
+        if (info.changes > 0) counts.semanticCache++;
       }
 
+      const metaStmt = store.db.prepare(
+        `INSERT OR IGNORE INTO metadata (k, v_json, updated_at) VALUES (?, ?, ?)`
+      );
+      const topLevelMetaKeys = [
+        'candidate', 'email', 'default_resume_path', 'default_resume_sha256',
+        'candidate_facts', 'job_filters', 'sites', 'assisted_ats_queue',
+        'redirect_lineage', 'shared_profile_resumes', 'pending_unknown_questions',
+        'selector_drift', 'simplify_metrics', 'portal_rate_state', 'discovery',
+      ];
+      for (const k of topLevelMetaKeys) {
+        if (ledger[k] !== undefined) {
+          const info = metaStmt.run(k, JSON.stringify(ledger[k]), ts);
+          if (info.changes > 0) counts.metadata++;
+        }
+      }
       if (ledger.metadata && typeof ledger.metadata === 'object') {
-        const metaStmt = store.db.prepare(
-          `INSERT OR IGNORE INTO metadata (k, v_json, updated_at) VALUES (?, ?, ?)`
-        );
         for (const [k, v] of Object.entries(ledger.metadata)) {
-          metaStmt.run(k, JSON.stringify(v), ts);
-          counts.metadata++;
+          const info = metaStmt.run(k, JSON.stringify(v), ts);
+          if (info.changes > 0) counts.metadata++;
         }
       }
     }
@@ -964,7 +994,7 @@ export function migratePilotDirToSqlite(pilotDir, { dbPath } = {}) {
       for (const line of lines) {
         const job = JSON.parse(line);
         if (!job?.key || !job?.site || !job?.url) continue;
-        qStmt.run(
+        const info = qStmt.run(
           job.key,
           job.site,
           job.url,
@@ -979,7 +1009,7 @@ export function migratePilotDirToSqlite(pilotDir, { dbPath } = {}) {
           job.extra ? JSON.stringify(job.extra) : null,
           job.updated_at ?? ts
         );
-        counts.queue++;
+        if (info.changes > 0) counts.queue++;
       }
     }
 
