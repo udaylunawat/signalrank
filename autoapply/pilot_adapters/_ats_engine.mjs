@@ -1680,6 +1680,24 @@ export async function runExternalPortalAutofill({
       rateGovernor,
     });
 
+    // If landing on a JD page with 0 visible form fields, click "Apply Now" / "Apply" once before Simplify-first
+    const initialFieldCount = await page.locator('input:not([type="hidden"]), textarea, select').count().catch(() => 0);
+    if (initialFieldCount === 0) {
+      const applyTrigger = page.locator(
+        'button, a, [role="button"]',
+      ).filter({ hasText: /^\s*(?:apply(?:\s+now|\s+for\s+this\s+job|\s+online)?)\s*$/i }).first();
+      const triggerVisible = await applyTrigger.isVisible({ timeout: 800 }).catch(() => false);
+      if (triggerVisible) {
+        await applyTrigger.click({ noWaitAfter: true, timeout: 3000 }).catch(() => null);
+        await page.waitForFunction(
+          () => document.querySelectorAll('input:not([type="hidden"]), textarea, select').length > 0 ||
+            /sign\s*in|log\s*in|create\s*account/i.test(document.body?.innerText || ''),
+          null,
+          { timeout: 2500 },
+        ).catch(() => null);
+      }
+    }
+
     await prepareGenericPortalForm(page);
 
     await pauseForHumanGate(page, {
@@ -1816,8 +1834,11 @@ export async function runExternalPortalAutofill({
       status: 'manual_apply_recommended',
     }]);
 
+    const totalFieldsCount = Number(simplifyReport?.totalFields ?? 0);
+    const skipHandoverWait = command.nonBlockingAssisted === true || totalFieldsCount === 0;
+
     // Pause for human review in Chrome — NEVER click Submit autonomously on Tier-2 / generic portals!
-    if (typeof requestHandover === 'function') {
+    if (!skipHandoverWait && typeof requestHandover === 'function') {
       const review = await requestHandover({
         kind: 'review_before_submit',
         site,

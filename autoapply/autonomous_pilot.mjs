@@ -25,7 +25,7 @@ export const discoveryConfigs = {
   },
   cutshort: {
     feedUrl: 'https://cutshort.io/profile/all-jobs',
-    linkSelector: 'a[href*="/job/"]',
+    linkSelector: 'a[href*="/job/"], a[href*="/jobs/"]',
   },
   naukri: {
     feedUrl: 'https://www.naukri.com/jobs-in-india',
@@ -206,7 +206,7 @@ export async function executeUnifiedTarget({
     if (ledgerPath && rawUrl) {
       try {
         upsertAssistedAtsQueueItems(ledgerPath, [{
-          key: inferred?.canonicalKey || `${site}:${sanitizeUrlForTelemetry(rawUrl)}`,
+          key: command.sourceKey || inferred?.canonicalKey || `${site}:${sanitizeUrlForTelemetry(rawUrl)}`,
           source: command.source || 'direct',
           source_site: command.sourceSite || null,
           source_key: command.sourceKey || null,
@@ -273,6 +273,15 @@ export async function executeUnifiedTarget({
     ...(TIER1_ATS_SITES.has(site) && command.atsMode === undefined ? { atsMode: 'draft' } : {}),
   };
 
+  const effectiveRequestHandover = (site === 'workday' && command.nonBlockingAssisted === true && typeof requestHandover === 'function')
+    ? async req => {
+      if (/auth|login|sign|account|review/i.test(String(req?.kind || req?.stage || ''))) {
+        return { abort: true, action: 'abort', reason: 'non_blocking_assisted_workday' };
+      }
+      return requestHandover(req);
+    }
+    : requestHandover;
+
   const initialOutcome = await adapter.run({
     context,
     page,
@@ -280,9 +289,41 @@ export async function executeUnifiedTarget({
     capture,
     benchmark,
     command: adapterCommand,
-    requestHandover,
+    requestHandover: effectiveRequestHandover,
     rateGovernor,
   });
+
+  if (site === 'workday' && command.nonBlockingAssisted === true &&
+      ['blocked', 'draft_aborted', 'paused', 'auth_required'].includes(initialOutcome?.status)) {
+    const queueKey = command.sourceKey || inferred?.canonicalKey || `workday:${sanitizeUrlForTelemetry(rawUrl)}`;
+    if (ledgerPath && rawUrl) {
+      try {
+        upsertAssistedAtsQueueItems(ledgerPath, [{
+          key: queueKey,
+          source: command.source || 'direct',
+          source_site: command.sourceSite || null,
+          source_key: command.sourceKey || null,
+          source_url: command.sourceUrl || null,
+          portal_type: 'tier1_ats',
+          ats: 'workday',
+          title: command.expectedTitle || '',
+          company: command.company || '',
+          location: command.location || '',
+          apply_url: rawUrl,
+          reason: initialOutcome?.reason || 'workday_signin_wall_non_blocking',
+          status: 'manual_apply_recommended',
+        }]);
+      } catch {}
+    }
+    return stripNonSerializableHandles({
+      ...initialOutcome,
+      status: 'assisted_queue',
+      site: 'workday',
+      autonomous_submit_allowed: false,
+      submitted: false,
+      reason: initialOutcome?.reason || 'workday_signin_wall_non_blocking',
+    });
+  }
 
   // Handle seamless portal -> external company portal chaining!
   if (initialOutcome?.status === 'external_company_portal' && initialOutcome.targetUrl) {
@@ -567,6 +608,35 @@ export function buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger
     });
   }
 
+  if (site === 'cutshort') {
+    const q = String(query ?? '').trim();
+    const loc = String(location ?? '').trim();
+    const qSlug = slugify(q);
+    const locSlug = slugify(loc);
+    if (q && loc && qSlug && locSlug) {
+      return `https://cutshort.io/jobs/${qSlug}-jobs-in-${locSlug}`;
+    }
+    if (q && qSlug) {
+      return `https://cutshort.io/jobs/${qSlug}-jobs`;
+    }
+    if (loc && locSlug) {
+      return `https://cutshort.io/jobs/jobs-in-${locSlug}`;
+    }
+    return ledger?.discovery?.cutshort?.feed_url || config.feedUrl;
+  }
+
+  if (site === 'hirist') {
+    const q = String(query ?? '').trim();
+    const loc = String(location ?? '').trim();
+    if (q || loc) {
+      const params = new URLSearchParams();
+      if (q) params.set('q', q);
+      if (loc) params.set('loc', loc);
+      return `https://www.hirist.com/search?${params.toString()}`;
+    }
+    return ledger?.discovery?.hirist?.feed_url || config.feedUrl;
+  }
+
   return ledger?.discovery?.[site]?.feed_url || config.feedUrl;
 }
 
@@ -588,6 +658,7 @@ export async function discoverPortalJobs({
   searchUrl,
   searchState,
   query,
+  queries,
   location,
   locations,
   workplaceTypes,
@@ -628,13 +699,65 @@ export async function discoverPortalJobs({
   const page = existingPage ?? await context.newPage();
   page.setDefaultTimeout(15000);
   try {
-    const feed = buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger });
-    await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    const waitSel = site === 'instahyre'
-      ? `${config.linkSelector}, .employer-block ul[id^="job-skills-"]`
-      : config.linkSelector;
-    await page.locator(waitSel).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
-    const extractedCards = await page.evaluate(({ linkSelector, siteName }) => {
+    const queryList = Array.isArray(queries) && queries.length > 0
+      ? queries.map(q => String(q ?? '').trim()).filter(Boolean)
+      : [query ?? null];
+    const locationList = Array.isArray(locations) && locations.length > 0
+      ? locations.map(l => String(l ?? '').trim()).filter(Boolean)
+      : [location ?? null];
+    const searchCombos = [];
+    for (const q of queryList) {
+      for (const loc of locationList) {
+        searchCombos.push({ query: q, location: loc });
+      }
+    }
+
+    const resolved = [];
+    let totalLinksFound = 0;
+    let skippedSeen = 0;
+    let skippedApplied = 0;
+    let skippedFiltered = 0;
+    let zeroReloadCount = 0;
+    let lastFeedUrl = null;
+    const companyCounts = new Map();
+    const maxPerCompany = Number.isInteger(jobFilters.max_per_company_per_batch) && jobFilters.max_per_company_per_batch > 0
+      ? jobFilters.max_per_company_per_batch
+      : null;
+
+    const feedUrlsToScan = [];
+    for (const combo of searchCombos) {
+      const baseFeed = buildDiscoveryFeedUrl(site, {
+        searchUrl,
+        query: combo.query,
+        location: combo.location,
+        ledger,
+      });
+      feedUrlsToScan.push(baseFeed);
+      if ((site === 'naukri' || site === 'hirist') && !searchUrl) {
+        try {
+          const p2 = new URL(baseFeed);
+          p2.searchParams.set('page', '2');
+          feedUrlsToScan.push(p2.toString());
+        } catch {}
+      }
+    }
+
+    for (const feed of feedUrlsToScan) {
+      if (resolved.length >= limit) break;
+      lastFeedUrl = feed;
+      await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      const waitSel = site === 'instahyre'
+        ? `${config.linkSelector}, .employer-block ul[id^="job-skills-"]`
+        : config.linkSelector;
+      await page.locator(waitSel).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
+      if (site === 'cutshort') {
+        const countNow = await page.locator(waitSel).count().catch(() => 0);
+        if (countNow === 0) {
+          await page.evaluate(() => window.scrollBy(0, 600)).catch(() => null);
+          await page.locator(waitSel).first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => null);
+        }
+      }
+      const extractedCards = await page.evaluate(({ linkSelector, siteName }) => {
       const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
       const cardSelector = 'article, [data-job-id], [class*="job-card" i], [class*="jobCard" i], [class*="job-tuple" i], [class*="jobTuple" i], [class*="tuple" i], [class*="card" i], [class*="listing" i], li';
       const titleSelector = 'h1, h2, h3, h4, [class*="title" i], [data-testid*="title" i], [data-qa*="title" i]';
@@ -781,15 +904,9 @@ export async function discoverPortalJobs({
       }).filter(item => item.rawHref);
     }, { linkSelector: config.linkSelector, siteName: site });
 
+    totalLinksFound += extractedCards.length;
     const candidates = [];
-    let skippedSeen = 0;
-    let skippedApplied = 0;
-    let skippedFiltered = 0;
     const scanCap = Math.max(limit * 4, 20);
-    const companyCounts = new Map();
-    const maxPerCompany = Number.isInteger(jobFilters.max_per_company_per_batch) && jobFilters.max_per_company_per_batch > 0
-      ? jobFilters.max_per_company_per_batch
-      : null;
     for (const card of extractedCards) {
       let job;
       try {
@@ -845,8 +962,6 @@ export async function discoverPortalJobs({
       if (candidates.length >= scanCap) break;
     }
 
-    const resolved = [];
-    let zeroReloadCount = 0;
     for (const candidate of candidates) {
       if (resolved.length >= limit) break;
       const usableTitle = Boolean(candidate.title && candidate.title.length >= 2);
@@ -911,11 +1026,12 @@ export async function discoverPortalJobs({
         // Individual posting failure does not halt discovery.
       }
     }
+    }
 
     return {
       site,
-      feed_url: feed,
-      links_found: extractedCards.length,
+      feed_url: lastFeedUrl,
+      links_found: totalLinksFound,
       skipped_seen: skippedSeen,
       skipped_applied: skippedApplied,
       skipped_filtered: skippedFiltered,
