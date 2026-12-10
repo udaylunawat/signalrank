@@ -746,7 +746,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
             process.stderr.write(`[go] discover ${dSite} skipped: ${String(err?.message ?? err).slice(0, 140)}\n`);
           }
         }));
-        if (targets.length === 0) {
+        if (typeof flags.url !== 'string') {
           const limit = Number.parseInt(String(flags.limit ?? '3'), 10);
           targets = pickNextJobs(queuePath, {
             site: typeof flags.site === 'string' ? flags.site : null,
@@ -877,19 +877,23 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               }).catch(() => { capturedFixtureDir = null; });
             }
           }
+          const errMsg = String(err?.message ?? err);
+          const isBatchLimit = /batch limit was consumed|rate cap.*exceeded/i.test(errMsg);
           results.push(redactForStdout({
             key: target.key,
             site: target.site,
             ok: false,
-            error: String(err?.message ?? err),
+            error: errMsg,
             captured_fixture: capturedFixtureDir,
           }));
-          if (target.fromQueue) {
-            updateQueueItemStatus(queuePath, target.key, 'failed', { note: String(err?.message ?? err).slice(0, 180) });
+          if (target.fromQueue && !isBatchLimit) {
+            updateQueueItemStatus(queuePath, target.key, 'failed', { note: errMsg.slice(0, 180) });
           }
           completedTargets += 1;
-          process.stderr.write(`[go] (${completedTargets}/${totalTargets}) ${target.site} ${target.key} -> error (simplify=0, autoapply=0)\n`);
+          process.stderr.write(`[go] (${completedTargets}/${totalTargets}) ${target.site} ${target.key} -> ${isBatchLimit ? 'batch_limit_reached' : 'error'} (simplify=0, autoapply=0)\n`);
+          if (isBatchLimit) return 'stop_lane';
         }
+        return 'continue';
       };
 
       const siteGroups = new Map();
@@ -903,13 +907,13 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
         await Promise.all(
           Array.from(siteGroups.values()).map(async (laneTargets) => {
             for (const target of laneTargets) {
-              await runOneTarget(target);
+              if (await runOneTarget(target) === 'stop_lane') break;
             }
           })
         );
       } else {
         for (const target of targets) {
-          await runOneTarget(target);
+          if (await runOneTarget(target) === 'stop_lane') break;
         }
       }
     } finally {
