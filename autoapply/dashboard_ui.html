@@ -764,6 +764,54 @@
           </div>
         </div>
 
+        <div class="card" id="crystallizationEconomicsCard" style="margin-bottom:18px;">
+          <div class="card-title" style="flex-wrap:wrap; gap:8px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span>Crystallization Economics</span>
+              <span class="pill pill-muted" id="econStatusPill">SQLite: Checking...</span>
+            </div>
+            <span style="font-size:12px; color:var(--text-muted);" id="econEventsCount">0 events</span>
+          </div>
+          <div id="econEmptyHint" style="display:none; font-size:12px; color:var(--text-muted); padding:8px 0;">
+            Run <code>apply.mjs migrate --pilot-dir &lt;dir&gt;</code> to enable SQLite economics.
+          </div>
+          <div id="econMetricsGrid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:12px; margin-top:8px;">
+            <div style="padding:10px; border:1px solid var(--border); border-radius:8px;">
+              <div style="font-size:11px; color:var(--text-muted); text-transform:uppercase;">Tier Share</div>
+              <div id="econTierShare" style="font-size:13px; font-weight:600; margin-top:4px;">T1 0% · T2 0% · T3 0%</div>
+            </div>
+            <div style="padding:10px; border:1px solid var(--border); border-radius:8px;">
+              <div style="font-size:11px; color:var(--text-muted); text-transform:uppercase;">Simplify-First Efficiency</div>
+              <div id="econSimplifyShare" style="font-size:13px; font-weight:600; margin-top:4px;">Simplify 0% · AutoApply 0%</div>
+            </div>
+            <div style="padding:10px; border:1px solid var(--border); border-radius:8px;">
+              <div style="font-size:11px; color:var(--text-muted); text-transform:uppercase;">Cost &amp; Speed</div>
+              <div id="econCostSpeed" style="font-size:13px; font-weight:600; margin-top:4px;">0.00 calls/job · $0.0000/job · 0ms / 0ms</div>
+            </div>
+            <div style="padding:10px; border:1px solid var(--border); border-radius:8px;">
+              <div style="font-size:11px; color:var(--text-muted); text-transform:uppercase;">Reliability &amp; Drift</div>
+              <div id="econReliability" style="font-size:13px; font-weight:600; margin-top:4px;">Readback 100% · Demotions 0</div>
+            </div>
+          </div>
+          <div id="econPlaybooksWrap" style="margin-top:12px; display:none;">
+            <div style="font-size:12px; font-weight:600; margin-bottom:6px;">Playbook Health &amp; Drift</div>
+            <div style="overflow-x:auto;">
+              <table style="width:100%; border-collapse:collapse; font-size:12px;">
+                <thead>
+                  <tr style="text-align:left; border-bottom:1px solid var(--border); color:var(--text-muted);">
+                    <th style="padding:4px 6px;">Site</th>
+                    <th style="padding:4px 6px;">Tier</th>
+                    <th style="padding:4px 6px;">Streak</th>
+                    <th style="padding:4px 6px;">Failures</th>
+                    <th style="padding:4px 6px;">Demotion Reason</th>
+                  </tr>
+                </thead>
+                <tbody id="econPlaybooksBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
         <div class="card" id="quickAddCard" style="margin-bottom:18px;">
           <div class="card-title" style="flex-wrap:wrap; gap:8px;">
             <span>Quick Queue Any Job URL (All Sites &amp; Job Types)</span>
@@ -1550,6 +1598,81 @@
         return row;
       }
 
+      function renderCrystallizationEconomics(ce) {
+        const pill = el('econStatusPill');
+        const emptyHint = el('econEmptyHint');
+        const grid = el('econMetricsGrid');
+        const pbWrap = el('econPlaybooksWrap');
+        const pbBody = el('econPlaybooksBody');
+        const eventsEl = el('econEventsCount');
+        if (!pill || !emptyHint || !grid || !pbWrap || !pbBody || !eventsEl) return;
+
+        if (!ce || !ce.available || !ce.economics) {
+          pill.className = 'pill pill-muted';
+          pill.textContent = 'SQLite: Not Migrated';
+          eventsEl.textContent = '0 events';
+          emptyHint.style.display = 'block';
+          grid.style.display = 'none';
+          pbWrap.style.display = 'none';
+          pbBody.replaceChildren();
+          return;
+        }
+
+        const ec = ce.economics;
+        const total = Number(ec.totalEvents) || 0;
+        pill.className = 'pill pill-success';
+        pill.textContent = 'SQLite: Active';
+        eventsEl.textContent = `${total} event${total === 1 ? '' : 's'}`;
+        emptyHint.style.display = 'none';
+        grid.style.display = 'grid';
+
+        const ts = ec.tierShares || {};
+        const t1 = Math.round((Number(ts.tier1) || 0) * 100);
+        const t2 = Math.round((Number(ts.tier2) || 0) * 100);
+        const t3 = Math.round((Number(ts.tier3) || 0) * 100);
+        el('econTierShare').textContent = `T1 (0-token) ${t1}% · T2 (LLM) ${t2}% · T3 (explore) ${t3}%`;
+
+        const sPct = Math.round((Number(ec.simplifyShare) || 0) * 100);
+        const aPct = Math.round((Number(ec.autoapplyShare) || 0) * 100);
+        el('econSimplifyShare').textContent = `Simplify ${sPct}% · AutoApply ${aPct}%`;
+
+        const meanCalls = total > 0 ? ((Number(ec.llmCallsTotal) || 0) / total).toFixed(2) : '0.00';
+        const meanCost = total > 0 ? ((Number(ec.llmCostUsdTotal) || 0) / total).toFixed(4) : '0.0000';
+        const medMs = Math.round(Number(ec.medianElapsedMs) || 0);
+        const p95Ms = Math.round(Number(ec.p95ElapsedMs) || 0);
+        el('econCostSpeed').textContent = `${meanCalls} calls/job · $${meanCost}/job · ${medMs}ms med / ${p95Ms}ms p95`;
+
+        const rbPct = Math.round(Number(ec.readbackIntegrityPct ?? 100));
+        const demotions = Number(ec.demotionCount) || 0;
+        el('econReliability').textContent = `Readback ${rbPct}% · Demotions ${demotions}`;
+
+        const playbooks = Array.isArray(ce.playbooks) ? ce.playbooks : [];
+        pbBody.replaceChildren();
+        if (playbooks.length === 0) {
+          pbWrap.style.display = 'none';
+          return;
+        }
+        pbWrap.style.display = 'block';
+        for (const pb of playbooks) {
+          const tr = document.createElement('tr');
+          tr.style.borderBottom = '1px solid var(--border)';
+          const cells = [
+            String(pb.site || ''),
+            `T${Number(pb.tier) || 3}`,
+            String(Number(pb.success_streak) || 0),
+            String(Number(pb.failure_count) || 0),
+            pb.demotion_reason ? String(pb.demotion_reason) : '—',
+          ];
+          for (const val of cells) {
+            const td = document.createElement('td');
+            td.style.padding = '4px 6px';
+            td.textContent = val;
+            tr.appendChild(td);
+          }
+          pbBody.appendChild(tr);
+        }
+      }
+
       function renderOverview() {
         const d = state.data || {};
         el('overviewPathSub').textContent = d.ledger_path || 'Loopback control plane';
@@ -1609,6 +1732,9 @@
           statusPillEl.textContent = 'Simplify-First Enabled (AutoApply Fallback Ready)';
         }
         el('externalHopsPill').textContent = `${lineage.length} external hop${lineage.length === 1 ? '' : 's'}`;
+
+        // Crystallization Economics
+        renderCrystallizationEconomics(d.crystallization_economics);
 
         // Pending Unknown Questions (Inline Answer & Crystallize)
         const unknownQs = Array.isArray(d.pending_unknown_questions) ? d.pending_unknown_questions : [];
