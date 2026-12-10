@@ -251,8 +251,19 @@ export function normalizeHiringCafeItem(raw) {
 function extractJobsArrayFromApiPayload(payload) {
   if (!payload || typeof payload !== 'object') return [];
   if (Array.isArray(payload)) return payload;
-  for (const key of ['results', 'jobs', 'hits', 'data', 'items']) {
+  for (const key of ['results', 'jobs', 'hits', 'data', 'items', 'listings']) {
     if (Array.isArray(payload[key])) return payload[key];
+  }
+  if (payload.data && typeof payload.data === 'object') {
+    for (const key of ['results', 'jobs', 'hits']) {
+      if (Array.isArray(payload.data[key])) return payload.data[key];
+    }
+  }
+  const pageProps = payload?.props?.pageProps;
+  if (pageProps && typeof pageProps === 'object') {
+    for (const key of ['jobs', 'initialJobs', 'results']) {
+      if (Array.isArray(pageProps[key])) return pageProps[key];
+    }
   }
   return [];
 }
@@ -348,7 +359,10 @@ export async function discoverHiringCafeJobs({
           });
         }
         const items = extractJobsArrayFromApiPayload(body);
-        if (items.length > 0 && items.some(it => it && typeof it === 'object' && (it.apply_url || it.applyUrl || it.job_information || it.v5_processed_job_data))) {
+        if (items.length > 0 && items.some(it => it && typeof it === 'object' && (
+          it.apply_url || it.applyUrl || it.job_information || it.v5_processed_job_data ||
+          it.requisition_id || it.job_title || it.url
+        ))) {
           capturedApiItems.push(...items);
           apiCapturedResolve?.(true);
         }
@@ -366,14 +380,14 @@ export async function discoverHiringCafeJobs({
     await Promise.race([
       apiCapturedPromise,
       page.locator('[data-job-id], a[data-apply-url], a[href*="/job/"], a[href*="/viewjob/"], a:has-text("Apply Directly"), button:has-text("Apply Directly")').first()
-        .waitFor({ state: 'visible', timeout: 12000 })
+        .waitFor({ state: 'visible', timeout: 15000 })
         .catch(() => null),
     ]);
     // Drain any in-flight JSON parse callbacks deterministically (0ms on SSR pages with no XHR).
     if (capturedApiItems.length === 0 && pendingResponseTasks.size > 0) {
       await Promise.race([
         Promise.all([...pendingResponseTasks]),
-        new Promise(r => setTimeout(r, 120)),
+        new Promise(r => setTimeout(r, 1500)),
       ]);
     }
 
@@ -383,6 +397,18 @@ export async function discoverHiringCafeJobs({
     if (rawItems.length === 0) {
       discoverySource = 'dom_fallback';
       rawItems = await page.evaluate(() => {
+        const nextDataEl = document.querySelector('#__NEXT_DATA__');
+        if (nextDataEl?.textContent) {
+          try {
+            const nextPayload = JSON.parse(nextDataEl.textContent);
+            const pp = nextPayload?.props?.pageProps;
+            for (const key of ['jobs', 'initialJobs', 'results']) {
+              if (Array.isArray(pp?.[key]) && pp[key].length > 0) {
+                return pp[key];
+              }
+            }
+          } catch {}
+        }
         const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
         const cards = [...document.querySelectorAll(
           '[data-job-id], [data-testid="job-card"], article[class*="job" i], [class*="job-card" i], [class*="jobCard" i]',
@@ -424,7 +450,8 @@ export async function discoverHiringCafeJobs({
             const txt = norm(a.textContent || a.innerText);
             const href = a.href || '';
             return /\bapply\s+directly\b/i.test(txt) ||
-              /greenhouse\.io\/[^/]+\/jobs\/|jobs\.lever\.co\/|jobs\.ashbyhq\.com\/|myworkdayjobs\.com\//i.test(href);
+              /\/viewjob\//i.test(href) ||
+              /greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com/i.test(href);
           });
         const seenHref = new Set();
         return directAnchors.map(anchor => {
@@ -597,9 +624,26 @@ export async function discoverHiringCafeJobs({
           })),
         ].slice(0, limit);
 
+    const finalUrl = page.url() || feedUrl;
+    let diagnostic = null;
+    if (rawItems.length === 0) {
+      const pageTitle = await page.title().catch(() => '');
+      const bodySample = await page.evaluate(() => String(document.body?.innerText || '').slice(0, 600)).catch(() => '');
+      const combinedText = `${pageTitle} ${bodySample}`;
+      if (/cloudflare|turnstile|just a moment/i.test(combinedText)) {
+        diagnostic = 'cloudflare_or_bot_gate';
+      } else if (/login|sign[-_]?in|otp/i.test(finalUrl)) {
+        diagnostic = 'auth_gate_redirect';
+      } else {
+        diagnostic = 'no_api_or_dom_jobs';
+      }
+    }
+
     return {
       site: 'hiringcafe',
       feed_url: feedUrl,
+      final_url: finalUrl,
+      ...(diagnostic ? { diagnostic } : {}),
       discovery_source: discoverySource,
       total_observed: rawItems.length,
       links_found: rawItems.length,

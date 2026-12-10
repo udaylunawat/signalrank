@@ -681,6 +681,13 @@ export async function discoverPortalJobs({
     const mergedJobs = [];
     const seenKeys = new Set();
     let lastReport = null;
+    let totalLinksFound = 0;
+    let totalObserved = 0;
+    let totalSkippedSeen = 0;
+    let totalSkippedFiltered = 0;
+    let lastFinalUrl = '';
+    let lastDiagnostic = null;
+    const allObservedJson = [];
     for (const qItem of hcQueries) {
       if (mergedJobs.length >= limit) break;
       const rep = await discoverHiringCafeJobs({
@@ -698,6 +705,15 @@ export async function discoverPortalJobs({
         persistAssistedQueue,
       });
       lastReport = rep;
+      totalLinksFound += Number(rep?.links_found ?? 0);
+      totalObserved += Number(rep?.total_observed ?? 0);
+      totalSkippedSeen += Number(rep?.skipped_seen ?? 0);
+      totalSkippedFiltered += Number(rep?.skipped_filtered ?? 0);
+      if (rep?.final_url) lastFinalUrl = rep.final_url;
+      if (rep?.diagnostic) lastDiagnostic = rep.diagnostic;
+      if (Array.isArray(rep?.observed_json) && allObservedJson.length < 10) {
+        allObservedJson.push(...rep.observed_json.slice(0, 10 - allObservedJson.length));
+      }
       for (const job of (rep?.jobs ?? [])) {
         const k = job.key || job.jobUrl || job.url;
         if (k && !seenKeys.has(k)) {
@@ -709,6 +725,13 @@ export async function discoverPortalJobs({
     }
     return {
       ...(lastReport || { site: 'hiringcafe' }),
+      links_found: totalLinksFound,
+      total_observed: totalObserved,
+      skipped_seen: totalSkippedSeen,
+      skipped_filtered: totalSkippedFiltered,
+      ...(lastFinalUrl ? { final_url: lastFinalUrl } : {}),
+      ...(lastDiagnostic ? { diagnostic: lastDiagnostic } : {}),
+      ...(allObservedJson.length > 0 ? { observed_json: allObservedJson } : {}),
       jobs: mergedJobs.slice(0, limit),
     };
   }
@@ -742,6 +765,7 @@ export async function discoverPortalJobs({
     let skippedFiltered = 0;
     let zeroReloadCount = 0;
     let lastFeedUrl = null;
+    let lastFinalUrl = null;
     let lastPageSignature = null;
     const companyCounts = new Map();
     const maxPerCompany = Number.isInteger(jobFilters.max_per_company_per_batch) && jobFilters.max_per_company_per_batch > 0
@@ -765,20 +789,25 @@ export async function discoverPortalJobs({
       if (Array.isArray(queries) && queries.length > 0) {
         const extraHiristFeeds = [
           'https://www.hirist.tech/c/qa-testing-jobs.html',
-          'https://www.hirist.tech/c/qa-testing-jobs.html?page=2',
-          'https://www.hirist.tech/c/qa-testing-jobs.html?page=3',
-          'https://www.hirist.tech/c/qa-testing-jobs.html?page=4',
-          'https://www.hirist.tech/c/qa-testing-jobs.html?page=5',
-          'https://www.hirist.tech/c/qa-testing-jobs.html?page=6',
+          ...Array.from({ length: 9 }, (_, i) => `https://www.hirist.tech/c/qa-testing-jobs.html?page=${i + 2}`),
           'https://www.hirist.tech/c/automation-testing-jobs.html',
-          'https://www.hirist.tech/c/automation-testing-jobs.html?page=2',
-          'https://www.hirist.tech/c/automation-testing-jobs.html?page=3',
+          ...Array.from({ length: 4 }, (_, i) => `https://www.hirist.tech/c/automation-testing-jobs.html?page=${i + 2}`),
           'https://www.hirist.tech/c/selenium-jobs.html',
+          'https://www.hirist.tech/c/selenium-jobs.html?page=2',
+          'https://www.hirist.tech/c/selenium-jobs.html?page=3',
+          'https://www.hirist.tech/c/software-testing-jobs.html',
+          'https://www.hirist.tech/c/api-testing-jobs.html',
+          'https://www.hirist.tech/c/performance-testing-jobs.html',
         ];
         for (const extra of extraHiristFeeds) {
           if (!feedUrlsToScan.includes(extra)) feedUrlsToScan.push(extra);
         }
       }
+    } else if (site === 'instahyre' && !searchUrl) {
+      feedUrlsToScan.push(
+        'https://www.instahyre.com/candidate/opportunities/?matching=true',
+        'https://www.instahyre.com/candidate/opportunities/',
+      );
     } else {
       const effectiveCombos = site === 'cutshort' ? searchCombos.slice(0, 3) : searchCombos;
       for (const combo of effectiveCombos) {
@@ -806,12 +835,26 @@ export async function discoverPortalJobs({
       lastFeedUrl = feed;
       try {
         await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 15000 });
+        lastFinalUrl = page.url();
         consecutiveGotoFailures = 0;
       } catch {
+        lastFinalUrl = page.url() || lastFinalUrl;
         consecutiveGotoFailures += 1;
         if (consecutiveGotoFailures >= 2) break;
         continue;
       }
+      const maxPagesForFeed = site === 'instahyre' ? 3 : 1;
+      for (let pageIdx = 0; pageIdx < maxPagesForFeed; pageIdx += 1) {
+        if (resolved.length >= limit) break;
+        if (pageIdx > 0) {
+          if (!page.url().includes('/candidate/opportunities/')) break;
+          const nextBtn = page.locator('button:has-text("Next"), a:has-text("Next"), .pagination button:has-text("Next"), .pagination a:has-text("Next")').first();
+          const canNext = await nextBtn.isVisible().catch(() => false) && await nextBtn.isEnabled().catch(() => false);
+          if (!canNext) break;
+          await nextBtn.click().catch(() => null);
+          await page.waitForTimeout(1200);
+          lastFinalUrl = page.url();
+        }
       const waitSel = site === 'instahyre'
         ? `${config.linkSelector}, .employer-block ul[id^="job-skills-"]`
         : config.linkSelector;
@@ -1101,11 +1144,22 @@ export async function discoverPortalJobs({
         // Individual posting failure does not halt discovery.
       }
     }
+      }
+    }
+
+    const finalUrl = lastFinalUrl || page.url() || lastFeedUrl || '';
+    let diagnostic = null;
+    if (/login|sign[-_]?in|otp/i.test(finalUrl)) {
+      diagnostic = 'auth_gate_redirect';
+    } else if (totalLinksFound === 0) {
+      diagnostic = 'zero_cards_on_page';
     }
 
     return {
       site,
       feed_url: lastFeedUrl,
+      final_url: finalUrl,
+      ...(diagnostic ? { diagnostic } : {}),
       links_found: totalLinksFound,
       skipped_seen: skippedSeen,
       skipped_applied: skippedApplied,
