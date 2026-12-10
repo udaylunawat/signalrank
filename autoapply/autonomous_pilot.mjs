@@ -789,15 +789,24 @@ export async function discoverPortalJobs({
       if (Array.isArray(queries) && queries.length > 0) {
         const extraHiristFeeds = [
           'https://www.hirist.tech/c/qa-testing-jobs.html',
-          ...Array.from({ length: 9 }, (_, i) => `https://www.hirist.tech/c/qa-testing-jobs.html?page=${i + 2}`),
           'https://www.hirist.tech/c/automation-testing-jobs.html',
-          ...Array.from({ length: 4 }, (_, i) => `https://www.hirist.tech/c/automation-testing-jobs.html?page=${i + 2}`),
           'https://www.hirist.tech/c/selenium-jobs.html',
-          'https://www.hirist.tech/c/selenium-jobs.html?page=2',
-          'https://www.hirist.tech/c/selenium-jobs.html?page=3',
           'https://www.hirist.tech/c/software-testing-jobs.html',
           'https://www.hirist.tech/c/api-testing-jobs.html',
           'https://www.hirist.tech/c/performance-testing-jobs.html',
+          'https://www.hirist.tech/c/mobile-testing-jobs.html',
+          'https://www.hirist.tech/k/sdet-jobs.html',
+          'https://www.hirist.tech/k/playwright-jobs.html',
+          'https://www.hirist.tech/k/qa-lead-jobs.html',
+          'https://www.hirist.tech/k/qa-manager-jobs.html',
+          'https://www.hirist.tech/k/test-architect-jobs.html',
+          'https://www.hirist.tech/k/qa-automation-jobs.html',
+          'https://www.hirist.tech/k/cypress-jobs.html',
+          'https://www.hirist.tech/k/appium-jobs.html',
+          'https://www.hirist.tech/k/rest-assured-jobs.html',
+          'https://www.hirist.tech/k/quality-engineering-jobs.html',
+          'https://www.hirist.tech/k/test-lead-jobs.html',
+          'https://www.hirist.tech/k/qa-architect-jobs.html',
         ];
         for (const extra of extraHiristFeeds) {
           if (!feedUrlsToScan.includes(extra)) feedUrlsToScan.push(extra);
@@ -825,6 +834,18 @@ export async function discoverPortalJobs({
             const p2Str = p2.toString();
             if (!feedUrlsToScan.includes(p2Str)) feedUrlsToScan.push(p2Str);
           } catch {}
+        }
+      }
+      if (site === 'cutshort' && !searchUrl && Array.isArray(queries) && queries.length > 0) {
+        const seniorCutshortFeeds = [
+          'https://cutshort.io/jobs/lead-qa-jobs',
+          'https://cutshort.io/jobs/qa-manager-jobs',
+          'https://cutshort.io/jobs/senior-sdet-jobs',
+          'https://cutshort.io/jobs/qa-architect-jobs',
+        ];
+        for (const extra of seniorCutshortFeeds) {
+          if (feedUrlsToScan.length >= 6) break;
+          if (!feedUrlsToScan.includes(extra)) feedUrlsToScan.push(extra);
         }
       }
     }
@@ -859,10 +880,10 @@ export async function discoverPortalJobs({
         ? `${config.linkSelector}, .employer-block ul[id^="job-skills-"]`
         : config.linkSelector;
       await page.locator(waitSel).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
-      if (site === 'cutshort' || site === 'instahyre') {
+      if (site === 'cutshort' || site === 'instahyre' || site === 'hirist') {
         for (let scrollStep = 0; scrollStep < 3; scrollStep += 1) {
           const prevCount = await page.locator(waitSel).count().catch(() => 0);
-          await page.evaluate(() => window.scrollBy(0, 1200)).catch(() => null);
+          await page.evaluate(() => window.scrollBy(0, 1600)).catch(() => null);
           await page.waitForFunction(
             ({ sel, prev }) => document.querySelectorAll(sel).length > prev,
             { sel: waitSel, prev: prevCount },
@@ -881,7 +902,7 @@ export async function discoverPortalJobs({
       const parseSalary = text => {
         const raw = String(text ?? '');
         const m = /(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:l\b|lpa|lacs?|lakhs?)?\s*(?:[-–to]+\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*)?(?:l(?:\s*\/\s*yr)?\b|lpa\b|lacs?(?:\s*p\.?a\.?)?|lakhs?(?:\s*p\.?a\.?)?)/i.exec(raw);
-        if (!m || !/(?:l\s*\/\s*yr|lpa|lacs?|lakhs?|₹\s*\d+(?:\.\d+)?\s*l\b)/i.test(m[0])) {
+        if (!m || !/(?:l\s*\/\s*yr|lpa|lacs?|lakhs?|\d\s*l\b)/i.test(m[0])) {
           return { salary_lpa: null, max_salary_lpa: null };
         }
         const low = Number(m[1]);
@@ -1151,6 +1172,8 @@ export async function discoverPortalJobs({
     let diagnostic = null;
     if (/login|sign[-_]?in|otp/i.test(finalUrl)) {
       diagnostic = 'auth_gate_redirect';
+    } else if (/verify_mobile_number|change_mobile_number/i.test(finalUrl)) {
+      diagnostic = 'mobile_otp_gate';
     } else if (totalLinksFound === 0) {
       diagnostic = 'zero_cards_on_page';
     }
