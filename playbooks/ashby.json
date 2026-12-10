@@ -1,0 +1,24 @@
+{
+  "site": "ashby",
+  "version": 1,
+  "tier": 1,
+  "hosts": ["jobs.ashbyhq.com", "*.ashbyhq.com"],
+  "portal_type": "tier1_ats",
+  "autonomous_submit_allowed": true,
+  "identity": {
+    "auth_required": false,
+    "logged_in_selectors": []
+  },
+  "discovery": {
+    "strategy": "direct_ats_url",
+    "card_selector": "[data-testid='job-posting']"
+  },
+  "apply": {
+    "simplify_first": true,
+    "mode": "single_page_form",
+    "apply_button_selectors": ["button:has-text('Apply for this Job')", "a[href*='/application']"],
+    "submit_button_selectors": ["button[type='submit']", "button:has-text('Submit Application')"],
+    "confirmation_text_patterns": ["application received", "thank you for applying"],
+    "human_gate_patterns": ["turnstile", "recaptcha", "verify you are human"]
+  }
+}

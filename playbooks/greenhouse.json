@@ -1,0 +1,24 @@
+{
+  "site": "greenhouse",
+  "version": 1,
+  "tier": 1,
+  "hosts": ["boards.greenhouse.io", "job-boards.greenhouse.io", "*.greenhouse.io"],
+  "portal_type": "tier1_ats",
+  "autonomous_submit_allowed": true,
+  "identity": {
+    "auth_required": false,
+    "logged_in_selectors": []
+  },
+  "discovery": {
+    "strategy": "direct_ats_url",
+    "card_selector": ".opening"
+  },
+  "apply": {
+    "simplify_first": true,
+    "mode": "single_page_form",
+    "apply_button_selectors": ["#apply_button", "a[href*='#app']", "button:has-text('Apply')"],
+    "submit_button_selectors": ["#submit_app", "button[type='submit']"],
+    "confirmation_text_patterns": ["thank you for applying", "application has been submitted"],
+    "human_gate_patterns": ["recaptcha", "hcaptcha", "verify you are human"]
+  }
+}

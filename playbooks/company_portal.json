@@ -1,0 +1,22 @@
+{
+  "site": "company_portal",
+  "version": 1,
+  "tier": 3,
+  "hosts": ["*"],
+  "portal_type": "company_portal",
+  "autonomous_submit_allowed": false,
+  "identity": {
+    "auth_required": false,
+    "logged_in_selectors": []
+  },
+  "discovery": {
+    "strategy": "exploratory_ax_tree",
+    "card_selector": "a[href*='job'], a[href*='career']"
+  },
+  "apply": {
+    "simplify_first": true,
+    "mode": "draft_only",
+    "submit_button_selectors": ["button[type='submit']", "button:has-text('Submit')"],
+    "human_gate_patterns": ["captcha", "otp", "create account", "sign in"]
+  }
+}

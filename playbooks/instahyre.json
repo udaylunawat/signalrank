@@ -1,0 +1,28 @@
+{
+  "site": "instahyre",
+  "version": 1,
+  "tier": 1,
+  "hosts": ["www.instahyre.com", "instahyre.com"],
+  "portal_type": "indian_portal",
+  "autonomous_submit_allowed": true,
+  "identity": {
+    "auth_required": true,
+    "login_url": "https://www.instahyre.com/login/",
+    "session_check_url": "https://www.instahyre.com/candidate/opportunities/?matching=true",
+    "logged_in_selectors": ["#profile-menu", "a[href*='/candidate/profile']"]
+  },
+  "discovery": {
+    "strategy": "matching_feed",
+    "search_url_template": "https://www.instahyre.com/candidate/opportunities/?matching=true",
+    "card_selector": ".employer-block, [data-testid='opportunity-card']"
+  },
+  "apply": {
+    "simplify_first": false,
+    "mode": "spa_modal",
+    "apply_button_selectors": ["button:has-text('Apply')", ".apply-btn"],
+    "submit_button_selectors": ["button:has-text('Apply')", "button[type='submit']"],
+    "confirmation_text_patterns": ["applied", "interest shown"],
+    "human_gate_urls": ["/verify_mobile_number", "/candidate/conflicting_accounts"],
+    "human_gate_patterns": ["verify mobile", "conflicting accounts", "captcha", "otp"]
+  }
+}
