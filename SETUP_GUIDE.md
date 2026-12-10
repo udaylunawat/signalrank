@@ -35,7 +35,7 @@ npm test
 python3 -m unittest discover -s tests -v
 ```
 
-Expected baseline: `161/161` Node tests passing and `24/24` Python tests passing.
+Expected baseline: `291/291` Node tests passing (~20s via parallel loopback Chromium server pool in `scripts/run_tests.mjs`) and `24/24` Python tests passing (~0.091s). You can also verify hot-path performance with `node scripts/perf_benchmark.mjs`.
 
 ---
 
@@ -47,7 +47,7 @@ AutoApply resolves known candidate questions **deterministically first** (`resol
 2. Export it in your shell only when launching the runner (never write keys into tracked files or logs):
 
 ```bash
-export OPENROUTER_API_KEY="sk-or-v1-replace-with-your-key"
+export OPENROUTER_API_KEY="<your-openrouter-api-key>"
 ```
 
 3. Optionally verify zero-cost `:free` model availability (uses no paid models):
@@ -64,7 +64,7 @@ node scripts/career_ops_free_probe.mjs
 
 Create/verify accounts and complete **all profile/email/phone/OTP checks manually** in Chrome before running automation:
 
-1. **Hirist** (`https://www.hirist.com/`)
+1. **Hirist** (`https://www.hirist.com/` / `https://www.hirist.tech/`)
    - Sign up or log in with your email/password in Chrome.
    - Verify profile details (name, email, total experience, skills) are populated on your Hirist profile.
    - Note: Jobs that redirect to `/screening` multi-question forms fail closed intentionally.
@@ -109,10 +109,10 @@ Use only **truthful, user-confirmed facts** (unknown facts intentionally block s
 ```json
 {
   "candidate": "Alex Example",
-  "email": "alex.example@example.com",
+  "email": "alex.example@example.invalid",
   "candidate_facts": {
     "name": "Alex Example",
-    "email": "alex.example@example.com",
+    "email": "alex.example@example.invalid",
     "city": "Pune",
     "experience_years": "8",
     "notice_days": 60,
@@ -211,7 +211,7 @@ From inside `autoapply/`:
 
 ### Option A: Attach to Your Logged-In Chrome (`--attach-existing`, Recommended)
 
-This reuses the live Chrome session where you manually signed into Hirist, Naukri, and Cutshort — no cookies are copied on disk, and `autoapply/cdp_bridge.mjs` enforces **loopback WebSocket only (`127.0.0.1:9222`)** and filters targets to allowed portal domains (`hirist.com`, `naukri.com`, `cutshort.io`, `instahyre.com`).
+This reuses the live Chrome session where you manually signed into Hirist, Naukri, and Cutshort — no cookies are copied on disk, and `autoapply/cdp_bridge.mjs` enforces **loopback WebSocket only (`127.0.0.1:9222`)** and filters targets to allowed portal domains (`hirist.com`, `hirist.tech`, `naukri.com`, `cutshort.io`, `instahyre.com`, plus ATS / external company-portal hosts when enabled).
 
 1. Open Chrome and navigate to:
    ```text
@@ -243,15 +243,17 @@ This creates `private/my-playwright-profile/`, opens `cutshort.io`, `hirist.com`
 
 ### Option C: Launch the Local Control & Live Assistance Dashboard (Recommended for Interactive Runs)
 
-Start the **loopback-only** (`127.0.0.1`) Control & Live Assistance Dashboard in a separate terminal:
+Start the **loopback-only** (`127.0.0.1`) Control & Live Assistance Dashboard in a separate terminal (pass `--cdp-url http://127.0.0.1:9222` to enable live Simplify Copilot CDP status probing):
 
 ```bash
-node scripts/dashboard_server.mjs --pilot-dir "$AUTOAPPLY_PILOT_DIR"
+node scripts/dashboard_server.mjs \
+  --pilot-dir "$AUTOAPPLY_PILOT_DIR" \
+  --cdp-url http://127.0.0.1:9222
 ```
 
 *(By default this binds to `http://127.0.0.1:4317` and prints a `dashboard_ready` JSON line.)*
 
-Then pass `--dashboard-url http://127.0.0.1:4317` (or export `AUTOAPPLY_DASHBOARD_URL=http://127.0.0.1:4317`) when launching the pilot daemon:
+Then pass `--dashboard-url http://127.0.0.1:4317` (or export `AUTOAPPLY_DASHBOARD_URL=http://127.0.0.1:4317`) when launching `apply.mjs go` or the pilot daemon:
 
 ```bash
 node scripts/playwright_pilot.mjs \
@@ -260,11 +262,102 @@ node scripts/playwright_pilot.mjs \
   --dashboard-url http://127.0.0.1:4317
 ```
 
-The dashboard provides:
+The Control Center Dashboard provides:
 - **Overview, Portal Health & Batch Control**: Live KPIs, per-portal Health/AIMD Pace/Hourly Budget strip (with one-click **Pause / Resume**), **Selector Drift Alerts** (when self-healing fallback tiers fire), **One-Click Auto-Reconcile** on `unconfirmed` attempts, batch rotation (`advance-batch`), and manual reconciliation (`reconcile`) backed by locked atomic `pilot_guard.mjs` mutations.
+- **Simplify Copilot First → AutoApply Residual Telemetry & Quick Queue**: Live Simplify Copilot status pill + fill-ratio bar (`Simplify filled` vs `AutoApply filled`), **Quick Queue Any Job URL** across all 17 supported sites with live URL classification, **Redirect Lineage**, and the **Assisted ATS Queue** for Tier-2 / external company-portal drafts (with `Open Next 5 Tabs` and `Copy Simplify Sync`).
 - **Assistance Inbox (Pause & Resume + Sound/Desktop Alerts)**: When an adapter encounters a **CAPTCHA / Cloudflare Turnstile**, **login/session expiry**, **mobile OTP**, or an **unknown form question**, AutoApply **never bypasses** the gate — it pauses the run, surfaces a card in the Assistance Inbox, and optionally plays a synthesized Web Audio chime + Desktop `Notification` when **Sound & Desktop Alerts** is enabled. Complete the challenge or login manually in Chrome and click **Resume** (or click **Abort** to fail closed).
 - **Candidate Preferences, Job Skip Filters & Rate Pacing**: Edit `candidate`, `email`, `fixed_ctc_lpa`, `variable_ctc_lpa`, `current_ctc_lpa`, `expected_ctc_lpa`, `notice_days`, `notice_period_label`, `serving_notice`, `work_mode`, `preferred_locations`, `relocation_cities`, `skill_experience_years`, Cutshort onboarding preferences, **Job Skip Filters** (`excluded_companies`, `excluded_title_keywords`, `min_salary_lpa`), and **Rate Pacing Profile** (`balanced` vs `conservative`) directly in the UI.
-- **Saved Q&A Bank (`saved_form_answers`) & Profile JSON Export/Import**: View, add, edit, or delete reusable form answers (`all` or per-portal, matched with exact, containment, and fuzzy synonym Jaccard matching), and **Export / Import** a sanitized profile JSON snapshot (excluding attempts, reconciliations, resume paths/hashes, and secrets).
+- **Saved Q&A Bank (`saved_form_answers`, Batch Save) & Profile JSON Export/Import**: View, add, batch-save, edit, or delete reusable form answers (`all` or per-portal, matched with exact, containment, and fuzzy synonym Jaccard matching), and **Export / Import** a sanitized profile JSON snapshot (excluding attempts, reconciliations, resume paths/hashes, and secrets).
+
+---
+
+## 5b. Simplify Copilot Extension + Chrome CDP Setup & Verification
+
+AutoApply runs **Simplify Copilot First → AutoApply Residual** by default (`--simplify-first`) on Tier-1 ATS (`greenhouse`, `lever`, `ashby`, `workday`), Tier-2 assisted ATS (`icims`, `taleo`, `successfactors`, `smartrecruiters`, `bamboohr`, `workable`), and generic `company_portal` forms.
+
+### 1. Install Simplify Copilot & Launch Chrome with CDP (`127.0.0.1:9222`)
+1. Install and sign into the **Simplify Copilot** Chrome extension in your normal Chrome profile.
+2. Enable remote debugging on loopback port `9222` via `chrome://inspect/#remote-debugging`, **or** launch Chrome with `--remote-debugging-port=9222`:
+   ```bash
+   # macOS
+   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+     --remote-debugging-port=9222
+
+   # Linux (Chromium / Chrome)
+   google-chrome --remote-debugging-port=9222
+   ```
+   *(AutoApply never copies your personal Chrome profile or reads cookies/credentials from disk; `cdp_bridge.mjs` connects strictly over loopback `127.0.0.1:9222`.)*
+
+### 2. Verify Readiness with `apply.mjs doctor`
+```bash
+node .agents/skills/autoapply/bin/apply.mjs doctor \
+  --pilot-dir "$AUTOAPPLY_PILOT_DIR"
+```
+Check the `cdp` and `simplify_copilot` blocks in the JSON output:
+- `cdp.reachable: true` confirms Chrome is listening on `127.0.0.1:9222`.
+- `simplify_copilot.installed: true` and `simplify_copilot.activeInCdp: true` confirm Simplify Copilot is loaded in the attached Chrome session (along with its `extensionId`).
+- `ready_for_go: true` confirms your ledger is unlocked and your reviewed resume PDF is present.
+
+### 3. How Simplify-First + AutoApply Residual Works
+1. On ATS and external company portals, `autoapply/simplify_copilot.mjs` detects Simplify's overlay (light DOM, open Shadow DOM, or iframe), clicks Simplify's Autofill trigger first, and waits for DOM/input mutations to settle.
+2. It compares PII-free pre/post field value hashes and marks every valid field filled by Simplify so AutoApply **never overwrites** it.
+3. AutoApply's deterministic Tier-0 facts, saved Q&A bank, and optional Tier-1 schema-only mapper fill **only the residual unfilled or invalid fields** (and attach your reviewed resume PDF if Simplify did not already upload one).
+4. **Opt-out & fallback:** Pass `--no-simplify` to run 100% AutoApply without Simplify. If Simplify is not installed or not detected on a page, AutoApply automatically handles 100% of fields cleanly as fallback.
+
+---
+
+## 5c. Naukri External Company Portals & `apply.mjs go`
+
+`apply.mjs go` is the effortless single-command entry point covering all **17 supported sites** (`naukri`, `cutshort`, `hirist`, `instahyre`, `hiringcafe`, `openingsfirst`, `greenhouse`, `lever`, `ashby`, `workday`, `icims`, `taleo`, `successfactors`, `smartrecruiters`, `bamboohr`, `workable`, `company_portal`). It auto-attaches to Chrome CDP when reachable, enables `--simplify-first` and `--allow-external-redirect` by default, and always defaults to **dry-run** (`execute: false`).
+
+### 1. Discover Naukri Roles Including External Company Portals
+```bash
+node .agents/skills/autoapply/bin/apply.mjs discover \
+  --pilot-dir "$AUTOAPPLY_PILOT_DIR" \
+  --site naukri \
+  --query "staff sdet" \
+  --location "bengaluru" \
+  --limit 10 \
+  --include-external-redirects
+```
+
+### 2. Dry-Run Preflight (Default — Never Submits)
+```bash
+# Process queued jobs from jobs.jsonl
+node .agents/skills/autoapply/bin/apply.mjs go \
+  --pilot-dir "$AUTOAPPLY_PILOT_DIR" \
+  --limit 5
+
+# Or target a single Naukri / ATS / company-portal URL directly
+node .agents/skills/autoapply/bin/apply.mjs go \
+  --pilot-dir "$AUTOAPPLY_PILOT_DIR" \
+  --url "https://www.naukri.com/job-listings-example-000000000000"
+```
+- When a Naukri listing redirects to an external employer site ("Apply on company site"), AutoApply follows and classifies the destination (Tier-1 ATS vs Tier-2 ATS vs generic `company_portal`), runs **Simplify First → AutoApply Residual**, and records full `source_key` lineage in `pilot-ledger.json` (`redirect_lineage`, `assisted_ats_queue`, `simplify_metrics`) and `jobs.jsonl`.
+- Pass `--native-only` to skip external redirects, or `--no-simplify` to bypass Simplify.
+
+### 3. Live Execution (Explicit Authorization Only)
+```bash
+node .agents/skills/autoapply/bin/apply.mjs go \
+  --pilot-dir "$AUTOAPPLY_PILOT_DIR" \
+  --execute \
+  --batch pilot-batch-001 \
+  --limit 3
+```
+- **Hard Guardrails:** Live submission requires explicit `--execute --batch <id>` matching `pilot-ledger.json`. **Tier-2 ATS** (`icims`, `taleo`, `successfactors`, `smartrecruiters`, `bamboohr`, `workable`) and generic **`company_portal`** destinations remain **strictly draft-only** (prefilled and queued in `assisted_ats_queue` for human review, never autonomously submitted). **Workday** account creation is strictly opt-in via `--allow-account-creation`.
+
+### 4. Batch Q&A Learning Loop
+When a run encounters unfamiliar screening questions, AutoApply fails closed and records them in `pending_unknown_questions`. Answer them once so every future run resolves deterministically at Tier 0:
+
+```bash
+# 1. Inspect pending questions (outputs a ready-to-fill JSON template)
+node .agents/skills/autoapply/bin/apply.mjs learn pending --pilot-dir "$AUTOAPPLY_PILOT_DIR"
+
+# 2. Save multiple answers atomically in one command (or use the Control Center Dashboard)
+node .agents/skills/autoapply/bin/apply.mjs learn batch \
+  --pilot-dir "$AUTOAPPLY_PILOT_DIR" \
+  --file answers.json
+```
 
 ---
 
@@ -340,19 +433,19 @@ You can also inspect or control pacing and reconciliation at runtime via stdin o
 When a Naukri chatbot asks an unfamiliar question that neither deterministic facts nor schema mapping can answer, the daemon pauses and prints:
 
 ```json
-{"status":"handover_required","token":"550e8400-e29b-41d4-a716-446655440000","site":"naukri","attemptId":"<uuid>","posting_id":"000000000000","jobUrl":"...","round":6,"questionText":"Resigned ?, Last working Day","controlType":"text","options":[]}
+{"status":"handover_required","token":"<handover-token-uuid>","site":"naukri","attemptId":"<uuid>","posting_id":"000000000000","jobUrl":"...","round":6,"questionText":"Resigned ?, Last working Day","controlType":"text","options":[]}
 ```
 
 Reply on `stdin` before `handoverTimeoutMs` expires:
 
 ```json
-{"op":"answer","token":"550e8400-e29b-41d4-a716-446655440000","values":["Yes, on notice period (60 days)"],"source":"antigravity_handover"}
+{"op":"answer","token":"<handover-token-uuid>","values":["Yes, on notice period (60 days)"],"source":"antigravity_handover"}
 ```
 
 To cancel safely instead of guessing:
 
 ```json
-{"op":"answer","token":"550e8400-e29b-41d4-a716-446655440000","abort":true,"reason":"requires_manual_user_input"}
+{"op":"answer","token":"<handover-token-uuid>","abort":true,"reason":"requires_manual_user_input"}
 ```
 
 ### 6.6 Rotating Batches & Closing Cleanly

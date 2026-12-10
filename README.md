@@ -71,13 +71,38 @@ Because running multi-candidate agent exploration against real employer portals 
 
 ---
 
+## Supported Sites (17 Total) & Simplify-First Hybrid Execution
+
+AutoApply covers **17 supported sites** (`ALL_SUPPORTED_SITES` in [`autoapply/pilot_guard.mjs`](autoapply/pilot_guard.mjs)) behind one unified CLI (`apply.mjs go`) and Control Center Dashboard:
+
+| Category | Sites & Domains | Execution Policy |
+| :--- | :--- | :--- |
+| **Indian Job Portals (4)** | `naukri` (`naukri.com`), `cutshort` (`cutshort.io`), `hirist` (`hirist.com`, `hirist.tech`), `instahyre` (`instahyre.com`) | Direct apply + **Naukri → external company-portal** chaining (`--allow-external-redirect` ON by default; pass `--native-only` to skip external redirects). `instahyre` is deferred by default until manual OTP verification. |
+| **Discovery Aggregators (2)** | `hiringcafe` (`hiring.cafe`, `hiringcafe.com`), `openingsfirst` (`openingsfirst.com`) | Discovery → ATS URL classification and routing into `jobs.jsonl` (`--enable-ats` auto-enabled by `apply.mjs go`). |
+| **Tier-1 Automated ATS (4)** | `greenhouse` (`boards.greenhouse.io`, `job-boards.greenhouse.io`, `*.greenhouse.io`), `lever` (`jobs.lever.co`, `*.lever.co`), `ashby` (`jobs.ashbyhq.com`, `*.ashbyhq.com`), `workday` (`*.myworkdayjobs.com`, `*.myworkdaysite.com`, `*.workday.com`) | Default `draft` mode; live submit requires explicit `--execute --batch <id>`. Workday account creation is strictly opt-in (`--allow-account-creation`). |
+| **Tier-2 Assisted-Queue ATS (6)** | `icims` (`*.icims.com`), `taleo` (`*.taleo.net`), `successfactors` (`*.successfactors.com`, `*.successfactors.eu`), `smartrecruiters` (`*.smartrecruiters.com`), `bamboohr` (`*.bamboohr.com`), `workable` (`*.workable.com`) | **Strictly draft-only** — prefilled and queued in `assisted_ats_queue` for human review, never autonomously submitted. |
+| **Generic External Portals (1)** | `company_portal` (external employer career sites reached directly or via Naukri redirect) | **Strictly draft-only** — prefilled with Simplify-first + AutoApply residual and queued for human review, never autonomously submitted. |
+
+### Simplify Copilot First → AutoApply Residual
+
+- **Default ON (`--simplify-first`):** On ATS and external company portals, [`autoapply/simplify_copilot.mjs`](autoapply/simplify_copilot.mjs) detects the Simplify Copilot Chrome extension (light DOM, open Shadow DOM, or iframe), triggers Simplify autofill first, waits for DOM/input settle, and captures PII-free field value hashes.
+- **Residual-Only Completion:** AutoApply never overwrites valid fields already filled by Simplify—it fills only residual empty/invalid fields using Tier-0 deterministic facts, saved Q&A memory, and optional Tier-1 schema-only mapping.
+- **Opt-out & Readiness:** Pass `--no-simplify` to run 100% AutoApply without Simplify. Run `apply.mjs doctor --pilot-dir private/my-pilot` to verify Chrome CDP (`127.0.0.1:9222`) and Simplify extension readiness (`installed`, `activeInCdp`, `extensionId`). When Simplify is unavailable, AutoApply falls back cleanly with zero errors.
+
+### Seamless Naukri → External Company-Portal Chaining
+
+- Discover external-redirect roles with `apply.mjs discover --site naukri --include-external-redirects`, or target any Naukri URL directly with `apply.mjs go`.
+- When a Naukri listing routes to an external employer site ("Apply on company site"), AutoApply follows and classifies the destination (Tier-1 ATS vs Tier-2 ATS vs `company_portal`), runs **Simplify First → AutoApply Residual**, and records full `source_key` lineage across `pilot-ledger.json` (`redirect_lineage`, `assisted_ats_queue`, `simplify_metrics`) and `jobs.jsonl` without double-applying.
+
+---
+
 ## Repository Layout
 
 ```text
 .agents/skills/autoapply/
 ├── SKILL.md                        # Portable Agent Skill runbook (Antigravity / Claude Code / Codex / OpenCode)
 ├── EXPERIENCE.md                   # Harness² continual-learning experience library
-├── bin/apply.mjs                   # Single CLI: init | doctor | queue | discover | run | learn | snapshot | reconcile | evolve | pr
+├── bin/apply.mjs                   # Single CLI: init | doctor | go | queue | discover | run | learn | snapshot | reconcile | evolve | pr
 ├── playbooks/                      # On-demand portal SOPs (naukri, hirist, cutshort, ats) + selector_overrides.json
 └── scripts/                        # queue.mjs (jobs.jsonl), sanitizer.mjs, snapshot_dom.mjs, selector_runtime.mjs
 evolve/
@@ -87,9 +112,21 @@ evolve/
 ├── harness2_bridge.py              # Bridge for official google-research/harness2 (Python)
 ├── create_pr.mjs                   # Regression + PII-gated Draft PR generator
 └── fixtures/                       # Synthetic loopback fixtures only (zero PII / zero live URLs)
-autoapply/                          # Battle-tested ledger guards, form Q&A matcher, CDP bridge, portal & ATS adapters
-scripts/                            # Pilot daemon, ledger CLI, benchmark summary, read-only probes
-tests/                              # 256 Node tests + 24 Python stdlib tests (all loopback/synthetic)
+autoapply/
+├── simplify_copilot.mjs            # Simplify Copilot detection, autofill trigger, settle observer & PII-free residual diffing
+├── dashboard_server.mjs            # Loopback Control Center Dashboard server + SSE telemetry & Simplify/Queue APIs
+├── dashboard_ui.html               # Control Center UI (Simplify ratio, Quick Queue, Redirect Lineage, Assisted ATS, Q&A bank)
+├── autonomous_pilot.mjs            # Unified execution engine, Naukri -> external portal chaining & cross-portal lanes
+├── pilot_guard.mjs                 # Atomic locked ledger, 17-site classifier, batch/retry guards & redirect lineage
+├── pilot_adapters/                 # Portal & ATS adapters (naukri, hirist, cutshort, instahyre, hiringcafe, greenhouse, lever, ashby, workday)
+└── ...                             # Form Q&A matcher, OpenRouter schema cache, CDP bridge, rate governor, Python SQLite ledger
+scripts/
+├── dashboard_server.mjs            # CLI entry point for loopback Control Center Dashboard (--cdp-url support)
+├── run_tests.mjs                   # Parallel Node test runner with loopback Chromium server pool + LPT scheduling
+├── perf_benchmark.mjs              # Zero-PII reproducible hot-path benchmark suite
+├── playwright_pilot.mjs            # Persistent JSON-lines pilot daemon
+└── ...                             # Ledger CLI, benchmark summary, read-only probes
+tests/                              # 291 Node tests + 24 Python stdlib tests (all loopback/synthetic)
 ```
 
 ---
@@ -109,21 +146,34 @@ node .agents/skills/autoapply/bin/apply.mjs init \
   --pilot-dir private/my-pilot \
   --resume /abs/path/to/reviewed-resume.pdf
 
-# 3. Check environment, Chrome CDP (127.0.0.1:9222), ledger lock, drift & pending fixtures
+# 3. Check environment, Chrome CDP (127.0.0.1:9222), Simplify Copilot readiness, ledger, drift & pending Q&A
 node .agents/skills/autoapply/bin/apply.mjs doctor --pilot-dir private/my-pilot
 
-# 4. Feed jobs from SignalRank (or any ranker) via decoupled jobs.jsonl
+# 4. Feed jobs from SignalRank (or any ranker / URL) via decoupled jobs.jsonl
 node .agents/skills/autoapply/bin/apply.mjs queue import \
   --pilot-dir private/my-pilot \
   --file /path/to/signalrank-jobs.jsonl
 
-# 5. Dry-run preflight first (default — never submits)
-node .agents/skills/autoapply/bin/apply.mjs run \
+# 5. Effortless one-command preflight (dry-run default — auto-attaches Chrome CDP, Simplify-first ON, Naukri -> External chaining ON)
+node .agents/skills/autoapply/bin/apply.mjs go \
   --pilot-dir private/my-pilot \
-  --attach-existing \
   --limit 3
 
-# 6. Online learning: persist a verified Q&A answer for Tier-0 deterministic reuse
+# 5b. Or target any single job URL directly (auto-detects all 17 sites; add --no-simplify or --native-only to opt out)
+node .agents/skills/autoapply/bin/apply.mjs go \
+  --pilot-dir private/my-pilot \
+  --url "https://www.naukri.com/job-listings-example-000000000000"
+
+# 5c. Live execution requires explicit --execute --batch <id> (Tier-2 ATS & company_portal always remain draft-only)
+node .agents/skills/autoapply/bin/apply.mjs go \
+  --pilot-dir private/my-pilot \
+  --execute \
+  --batch pilot-batch-001 \
+  --limit 3
+
+# 6. Online Q&A crystallization: inspect pending unknown questions & learn single or batch answers for Tier-0 reuse
+node .agents/skills/autoapply/bin/apply.mjs learn pending --pilot-dir private/my-pilot
+node .agents/skills/autoapply/bin/apply.mjs learn batch --pilot-dir private/my-pilot --file answers.json
 node .agents/skills/autoapply/bin/apply.mjs learn answer \
   --pilot-dir private/my-pilot \
   --site naukri \
@@ -131,28 +181,35 @@ node .agents/skills/autoapply/bin/apply.mjs learn answer \
   --answer "Yes" \
   --control radio
 
-# 7. Offline Harness² evolution on synthetic loopback fixtures + Draft PR preview
+# 7. Launch the upgraded loopback Control Center Dashboard (with live Simplify Copilot CDP probing)
+node scripts/dashboard_server.mjs \
+  --pilot-dir private/my-pilot \
+  --cdp-url http://127.0.0.1:9222
+
+# 8. Offline Harness² evolution on synthetic loopback fixtures + Draft PR preview
 node .agents/skills/autoapply/bin/apply.mjs evolve --k 3
 node .agents/skills/autoapply/bin/apply.mjs pr --base skill/autoapply-harness2 --slug selector-evolution --dry-run
 ```
 
 > [!IMPORTANT]
 > **Hard Safety Invariants ([AGENTS.md](AGENTS.md))**
-> - `apply.mjs run` defaults to `--dry-run`. Live submissions require explicit `--execute --batch <id>` matching an authorized batch in `pilot-ledger.json`.
+> - `apply.mjs go` and `apply.mjs run` default to dry-run (`execute: false`). Live submissions require explicit `--execute --batch <id>` matching an authorized batch in `pilot-ledger.json`.
+> - Tier-2 ATS platforms (`icims`, `taleo`, `successfactors`, `smartrecruiters`, `bamboohr`, `workable`) and generic `company_portal` destinations are **strictly draft-only** and never autonomously submitted; Workday account creation is strictly opt-in (`--allow-account-creation`).
 > - Human gates (login, passwords, mobile OTP, CAPTCHA, Cloudflare Turnstile) are **never bypassed**—runs pause for manual completion.
 > - Unknown facts fail closed; `unconfirmed` attempts block retries until reconciled (`apply.mjs reconcile record`).
 > - One locked ledger and one executor per attempt. `private/`, resumes, cookies, and auth states stay out of Git and logs.
 > - Harness² evolution runs **only** on sanitized loopback fixtures with synthetic identities.
 
-See [SETUP_GUIDE.md](SETUP_GUIDE.md) for full Chrome CDP attach instructions, portal login checklists, and ledger configuration, and [evolve/README.md](evolve/README.md) for plugging in official [`google-research/harness2`](https://github.com/google-research/harness2).
+See [SETUP_GUIDE.md](SETUP_GUIDE.md) for Chrome CDP + Simplify Copilot setup, Naukri external-portal chaining, portal login checklists, and Control Center Dashboard usage, and [evolve/README.md](evolve/README.md) for plugging in official [`google-research/harness2`](https://github.com/google-research/harness2).
 
 ---
 
-## Validation Status
+## Validation Status & Performance
 
-- **Node test suite (`npm test`):** `256/256` passing (includes [autoapply_skill_harness2.test.mjs](tests/autoapply_skill_harness2.test.mjs) verifying CLI `init`/`queue`/`learn`/`doctor`, PII sanitizer & `private/` gate, headless Chromium loopback ARIA capture, end-to-end Harness² Propose–Probe–Compose evolution + `EXPERIENCE.md` update, Draft PR dry-run gates, and Python `harness2_bridge.py`).
-- **Python test suite (`python3 -m unittest discover -s tests -v`):** `24/24` passing.
-- **Boundary:** All automated submission and evolution tests run exclusively against synthetic `127.0.0.1` loopback fixtures; live employer applications remain explicitly user-authorized only.
+- **Node test suite (`npm test`):** **291/291 passing** in **~20s** (down from `82.3s`) via [`scripts/run_tests.mjs`](scripts/run_tests.mjs), which schedules suites LPT-first across a parallel loopback Chromium server pool. Covers all 17 site classifiers, Simplify-first + residual ATS adapters, Naukri → external company-portal chaining, Control Center Dashboard APIs, CLI `init`/`doctor`/`go`/`queue`/`learn`, PII sanitizer gates, Harness² evolution, and Draft PR dry-run checks.
+- **Python test suite (`python3 -m unittest discover -s tests -v`):** **24/24 passing** in **`~0.091s`** (`34.9x` faster via SQLite WAL + connection reuse).
+- **Runtime hot-path benchmarks (`node scripts/perf_benchmark.mjs`):** Zero-PII synthetic 420 KB ledger benchmark verifying **`37x–121x+`** speedups on Q&A bank lookups (`findSavedFormAnswer`), OpenRouter schema cache lookups (`lookupCachedFactMapping`), and batched atomic usage writes (`recordSavedFormAnswerUsesBatch`), plus lazy-import CLI cold startup (`~3.7x` faster) and Python SQLite WAL throughput (`~5.5x` faster).
+- **Boundary:** All automated submission, browser, and evolution tests run exclusively against synthetic `127.0.0.1` loopback fixtures; live employer applications remain explicitly user-authorized only.
 
 ---
 
