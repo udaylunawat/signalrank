@@ -243,46 +243,125 @@ export async function runPlaybook({
   currentStep = 'apply_and_readback';
   let unknownQuestions = [];
   try {
-    if (playbook.apply?.simplify_first && typeof axPrimitives.runSimplifyFirst === 'function') {
-      const simp = await axPrimitives.runSimplifyFirst({ page, job, playbook, context });
-      simplifyFilled = Number(simp?.filledCount ?? 0);
-    }
-
-    if (typeof axPrimitives.resolveResidual === 'function') {
-      const res = await axPrimitives.resolveResidual({ page, job, playbook, context });
-      autoapplyFilled = Number(res?.filledCount ?? res?.autoapplyFilled ?? 0);
-      llmCalls = Number(res?.llmCalls ?? 0);
-      llmCostUsd = Number(res?.llmCostUsd ?? 0);
-      if (Array.isArray(res?.unknownQuestions)) {
-        unknownQuestions = res.unknownQuestions;
-      }
-    }
-
-    if (typeof axPrimitives.applyAndReadback === 'function') {
-      const rb = await axPrimitives.applyAndReadback({ page, job, playbook, context });
-      if (rb && rb.readbackOk === false) {
-        readbackOk = false;
-        if (circuitBreaker && typeof circuitBreaker.evaluateStepFailure === 'function') {
-          await circuitBreaker.evaluateStepFailure({
-            site: playbook.site,
-            step: currentStep,
-            reason: rb.failureReason || 'readback_failed',
-            selector: rb.selector || null,
-            store,
-          });
-          demoted = true;
+    if (typeof axPrimitives.observeSurface === 'function') {
+      const surface = await axPrimitives.observeSurface(page);
+      const prefilledCount = (surface?.controls || []).filter((c) => c.primitive !== 'gate' && c.filled).length;
+      let residualControls = (surface?.controls || []).filter((c) => c.primitive !== 'gate' && !c.filled);
+      if (playbook.apply?.simplify_first && command?.simplifyFirst !== false && typeof axPrimitives.runSimplifyFirst === 'function') {
+        const simp = await axPrimitives.runSimplifyFirst(page, surface, { simplifyFirst: true });
+        simplifyFilled = Number(simp?.simplify?.filledCount ?? simp?.filledCount ?? 0) || prefilledCount;
+        if (Array.isArray(simp?.residualControls)) {
+          residualControls = simp.residualControls;
         }
-        recordRun(currentStep, { readbackOk: 0, demoted: demoted ? 1 : 0 });
-        return {
-          ok: false,
-          status: 'failed_readback',
-          reason: rb.failureReason || 'readback_failed',
+      } else {
+        simplifyFilled = prefilledCount;
+      }
+
+      const candObj = ledger?.candidate && typeof ledger.candidate === 'object' ? ledger.candidate : {};
+      const facts = {
+        ...candObj,
+        ...(ledger?.candidate_facts || {}),
+        ...(typeof ledger?.candidate === 'string' && ledger.candidate ? { name: ledger.candidate, full_name: ledger.candidate } : {}),
+        ...(candObj.name ? { name: candObj.name, full_name: candObj.name } : {}),
+        ...(ledger?.email ? { email: ledger.email } : {}),
+      };
+      if (typeof axPrimitives.resolveResidual === 'function') {
+        const res = await axPrimitives.resolveResidual(residualControls, {
+          facts,
+          store,
           site: playbook.site,
-          key: jobKey,
-          readbackOk: false,
-          demoted,
-          claimed: false,
-        };
+        });
+        llmCalls = Number(res?.stats?.llmCalls ?? res?.llmCalls ?? 0);
+        llmCostUsd = Number(res?.stats?.llmCostUsd ?? res?.llmCostUsd ?? 0);
+        if (Array.isArray(res?.unknownQuestions)) {
+          unknownQuestions = res.unknownQuestions;
+        }
+        const plan = (res?.resolved || []).map((item) => ({ control: item.control, value: item.value }));
+        if (plan.length > 0 && typeof axPrimitives.applyAndReadback === 'function') {
+          const rb = await axPrimitives.applyAndReadback(page, plan, {
+            resumePath: command?.resumePath || ledger?.default_resume_path || null,
+          });
+          autoapplyFilled = Number(rb?.filledCount ?? 0);
+          if (rb && rb.readbackOk === false) {
+            readbackOk = false;
+            if (circuitBreaker && typeof circuitBreaker.evaluateStepFailure === 'function') {
+              await circuitBreaker.evaluateStepFailure({
+                site: playbook.site,
+                key: jobKey,
+                step: currentStep,
+                reason: rb.failureReason || 'readback_mismatch',
+                currentTier: playbook.tier,
+                selector: rb.selector || null,
+                store,
+                page,
+              });
+              demoted = true;
+            }
+            recordRun(currentStep, { readbackOk: 0, demoted: demoted ? 1 : 0 });
+            return {
+              ok: false,
+              status: 'failed_readback',
+              reason: rb.failureReason || 'readback_mismatch',
+              site: playbook.site,
+              key: jobKey,
+              tier: playbook.tier,
+              simplify_filled: simplifyFilled,
+              autoapply_filled: autoapplyFilled,
+              readbackOk: false,
+              demoted,
+              claimed: false,
+            };
+          }
+        }
+      }
+    } else {
+      if (playbook.apply?.simplify_first && typeof axPrimitives.runSimplifyFirst === 'function') {
+        const simp = await axPrimitives.runSimplifyFirst({ page, job, playbook, context });
+        simplifyFilled = Number(simp?.filledCount ?? 0);
+      }
+
+      if (typeof axPrimitives.resolveResidual === 'function') {
+        const res = await axPrimitives.resolveResidual({ page, job, playbook, context });
+        autoapplyFilled = Number(res?.filledCount ?? res?.autoapplyFilled ?? 0);
+        llmCalls = Number(res?.llmCalls ?? 0);
+        llmCostUsd = Number(res?.llmCostUsd ?? 0);
+        if (Array.isArray(res?.unknownQuestions)) {
+          unknownQuestions = res.unknownQuestions;
+        }
+      }
+
+      if (typeof axPrimitives.applyAndReadback === 'function') {
+        const rb = await axPrimitives.applyAndReadback({ page, job, playbook, context });
+        if (rb && rb.readbackOk === false) {
+          readbackOk = false;
+          if (circuitBreaker && typeof circuitBreaker.evaluateStepFailure === 'function') {
+            await circuitBreaker.evaluateStepFailure({
+              site: playbook.site,
+              key: jobKey,
+              step: currentStep,
+              reason: rb.failureReason || 'readback_failed',
+              currentTier: playbook.tier,
+              selector: rb.selector || null,
+              store,
+              page,
+            });
+            demoted = true;
+          }
+          recordRun(currentStep, { readbackOk: 0, demoted: demoted ? 1 : 0 });
+          return {
+            ok: false,
+            status: 'failed_readback',
+            reason: rb.failureReason || 'readback_failed',
+            site: playbook.site,
+            key: jobKey,
+            tier: playbook.tier,
+            simplify_filled: simplifyFilled,
+            autoapply_filled: autoapplyFilled,
+            readbackOk: false,
+            demoted,
+            claimed: false,
+          };
+        }
       }
     }
   } catch (err) {
@@ -328,6 +407,10 @@ export async function runPlaybook({
       status: `blocked_${writeBlockedReason}`,
       site: playbook.site,
       key: jobKey,
+      tier: playbook.tier,
+      autonomous_submit_allowed: Boolean(playbook.autonomous_submit_allowed),
+      simplify_filled: simplifyFilled,
+      autoapply_filled: autoapplyFilled,
       unknownQuestions,
       readbackOk,
       claimed: false,
@@ -350,8 +433,10 @@ export async function runPlaybook({
 
   // 7. submit
   currentStep = 'submit';
+  let submitClicked = false;
   if (typeof axPrimitives.submitApplication === 'function') {
     await axPrimitives.submitApplication({ page, job, playbook, context });
+    submitClicked = true;
   } else if (page && typeof page.locator === 'function') {
     const selectors = playbook.apply?.submit_button_selectors || [];
     for (const sel of selectors) {
@@ -359,11 +444,43 @@ export async function runPlaybook({
         const loc = page.locator(sel);
         if ((await loc.count()) > 0) {
           await loc.first().click();
+          submitClicked = true;
           break;
         }
       } catch {
         // try next selector
       }
+    }
+    if (!submitClicked && selectors.length > 0) {
+      if (circuitBreaker && typeof circuitBreaker.evaluateStepFailure === 'function') {
+        await circuitBreaker.evaluateStepFailure({
+          site: playbook.site,
+          key: jobKey,
+          step: 'submit',
+          reason: 'locator_miss',
+          currentTier: playbook.tier,
+          store,
+          page,
+        });
+        demoted = true;
+      }
+      if (attempt?.id && store && typeof store.updateAttempt === 'function') {
+        store.updateAttempt(attempt.id, { status: 'unconfirmed', note: 'submit_locator_miss' });
+      }
+      return {
+        ok: false,
+        status: 'unconfirmed',
+        reason: 'locator_miss',
+        site: playbook.site,
+        key: jobKey,
+        tier: playbook.tier,
+        simplify_filled: simplifyFilled,
+        autoapply_filled: autoapplyFilled,
+        attemptId: attempt?.id || null,
+        claimed: Boolean(attempt),
+        readbackOk,
+        demoted,
+      };
     }
   }
 
@@ -394,6 +511,10 @@ export async function runPlaybook({
     status: finalStatus,
     site: playbook.site,
     key: jobKey,
+    tier: playbook.tier,
+    autonomous_submit_allowed: Boolean(playbook.autonomous_submit_allowed),
+    simplify_filled: simplifyFilled,
+    autoapply_filled: autoapplyFilled,
     attemptId: attempt?.id || null,
     claimed: Boolean(attempt),
     readbackOk,

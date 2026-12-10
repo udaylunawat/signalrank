@@ -325,6 +325,14 @@ export function openAutoApplyStore(dbPath, { readonly = false } = {}) {
     });
   }
 
+  function getAttempt(keyOrId) {
+    if (!keyOrId) return null;
+    const row = db
+      .prepare('SELECT * FROM attempts WHERE id = ? OR key = ? ORDER BY created_at DESC LIMIT 1')
+      .get(keyOrId, keyOrId);
+    return row || null;
+  }
+
   function updateAttempt(attemptId, { status, evidencePath = null, note = null }) {
     if (!attemptId || !status) throw new Error('updateAttempt requires attemptId and status');
     const ts = nowIso();
@@ -635,8 +643,14 @@ export function openAutoApplyStore(dbPath, { readonly = false } = {}) {
 
   function recordPlaybookOutcome(site, { ok, reason = null }) {
     const pb = getPlaybook(site);
-    if (!pb) throw new Error(`Playbook not found for site: ${site}`);
     const ts = nowIso();
+    if (!pb) {
+      db.prepare(
+        `INSERT INTO playbooks (site, version, tier, spec_json, success_streak, failure_count, demotion_reason, updated_at)
+         VALUES (?, 1, ?, '{}', ?, ?, ?, ?)`
+      ).run(site, ok ? 1 : 2, ok ? 1 : 0, ok ? 0 : 1, ok ? null : reason, ts);
+      return getPlaybook(site);
+    }
     if (ok) {
       db.prepare(
         `UPDATE playbooks
@@ -778,6 +792,7 @@ export function openAutoApplyStore(dbPath, { readonly = false } = {}) {
     getActiveBatch,
     isKeyBlocked,
     claimAttempt,
+    getAttempt,
     updateAttempt,
     recordReconciliation,
     getSummary,

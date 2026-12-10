@@ -64,6 +64,12 @@ test('v2 strangler loopback parity: greenhouse draft & execute, company_portal d
 
   const { dir, ledgerPath } = createTempLedger();
   const store = openAutoApplyStore(':memory:');
+  store.advanceBatch({
+    id: 'batch-v2-parity',
+    limits: { greenhouse: 5, hirist: 5, company_portal: 5 },
+    deferred: [],
+    authorization: 'Loopback v2 parity test',
+  });
   const { baseUrl, close } = await startLoopbackServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -109,7 +115,7 @@ test('v2 strangler loopback parity: greenhouse draft & execute, company_portal d
         <!doctype html>
         <html>
           <body>
-            <div data-logged-in="true">Logged in</div>
+            <nav><a href="/applied-jobs">Applied Jobs</a></nav>
             <h1>Backend Engineer</h1>
             <form id="hirist-form">
               <label for="h-email">Email</label>
@@ -210,9 +216,9 @@ test('v2 strangler loopback parity: greenhouse draft & execute, company_portal d
     assert.equal(hiristExec.engine, 'v2');
     assert.equal(hiristExec.demoted, true);
     const hiristPlaybook = store.getPlaybook('hirist');
-    assert.equal(hiristPlaybook?.tier, 'type2');
+    assert.equal(hiristPlaybook?.tier, 2);
     const economics = store.getCrystallizationEconomics();
-    assert.ok(economics.demotions >= 1, 'Expected at least 1 demotion event in SQLite');
+    assert.ok((economics.demotionCount ?? 0) >= 1, 'Expected at least 1 demotion event in SQLite');
   } finally {
     await context.close().catch(() => null);
     await browser.close().catch(() => null);

@@ -598,6 +598,42 @@ export async function resolveResidual(
           answer = det;
           tier = 1;
           source = 'deterministic_fact';
+        } else {
+          const hint = `${ctrl.label || ''} ${ctrl.name || ''} ${ctrl.id || ''} ${ctrl.type || ''}`.toLowerCase();
+          if ((ctrl.type === 'email' || /\bemail\b/.test(hint)) && facts?.email) {
+            answer = String(facts.email);
+            tier = 1;
+            source = 'deterministic_contact';
+          } else if (/\bfull\s*name\b|\byour\s*name\b|^\s*name\b/.test(hint) && (facts?.full_name || facts?.name)) {
+            answer = String(facts.full_name || facts.name);
+            tier = 1;
+            source = 'deterministic_contact';
+          } else if (/\bfirst\s*name\b/.test(hint) && (facts?.first_name || facts?.name)) {
+            answer = String(facts.first_name || String(facts.name).split(/\s+/)[0] || '');
+            tier = 1;
+            source = 'deterministic_contact';
+          } else if (/\blast\s*name\b/.test(hint) && (facts?.last_name || facts?.name)) {
+            const parts = String(facts.name || '').trim().split(/\s+/);
+            answer = String(facts.last_name || (parts.length > 1 ? parts.slice(1).join(' ') : ''));
+            if (answer) {
+              tier = 1;
+              source = 'deterministic_contact';
+            } else {
+              answer = null;
+            }
+          } else if ((ctrl.type === 'tel' || /\b(?:phone|mobile)\b/.test(hint)) && facts?.phone) {
+            answer = String(facts.phone);
+            tier = 1;
+            source = 'deterministic_contact';
+          } else if (/\blinkedin\b/.test(hint) && (facts?.linkedin_url || facts?.linkedin)) {
+            answer = String(facts.linkedin_url || facts.linkedin);
+            tier = 1;
+            source = 'deterministic_contact';
+          } else if (/\bgithub\b/.test(hint) && (facts?.github_url || facts?.github)) {
+            answer = String(facts.github_url || facts.github);
+            tier = 1;
+            source = 'deterministic_contact';
+          }
         }
       }
     }
