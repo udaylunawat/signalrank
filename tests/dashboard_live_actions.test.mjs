@@ -75,7 +75,7 @@ test('managed runner: allowlisted spawn, SSE runner_log, 409 conflict guard, and
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'dry_run' }),
         });
-        assert.equal(spawnRes.status, 200);
+        assert.equal(spawnRes.status, 201);
         const spawnBody = await spawnRes.json();
         assert.equal(spawnBody.ok, true);
         assert.equal(spawnBody.mode, 'spawned');

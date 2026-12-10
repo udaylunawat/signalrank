@@ -1013,7 +1013,15 @@ export async function startDashboardServer({
             return;
           }
           const snapshot = startManagedRunner(action, runnerArgs);
-          sendJson(res, 200, { ok: true, mode: 'spawned', active_runner: snapshot });
+          const controlItem = {
+            id: randomUUID(),
+            action,
+            payload: body?.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+              ? body.payload
+              : {},
+            created_at: snapshot.started_at || new Date().toISOString(),
+          };
+          sendJson(res, 201, { ok: true, mode: 'spawned', control: controlItem, active_runner: snapshot });
           return;
         }
         const item = {

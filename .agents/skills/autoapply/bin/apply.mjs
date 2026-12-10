@@ -840,9 +840,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
     const execute = Boolean(flags.execute);
     const rawBatchFlag = typeof flags.batch === 'string' ? flags.batch.trim() : '';
-    const batchId = (!rawBatchFlag || rawBatchFlag === 'auto')
+    const batchId = rawBatchFlag === 'auto'
       ? (ledger?.playwright_batch?.id ?? null)
-      : rawBatchFlag;
+      : (rawBatchFlag || null);
     const simplifyFirst = flags['no-simplify'] ? false : true;
     const allowExternalRedirect = flags['native-only'] ? false : true;
     const allowAccountCreation = Boolean(flags['allow-account-creation']);
