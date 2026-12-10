@@ -178,16 +178,22 @@ function percentile(sorted, p) {
  * Uses Node 26 built-in `node:sqlite` (`DatabaseSync`).
  */
 export function openAutoApplyStore(dbPath, { readonly = false } = {}) {
-  const absPath = resolve(dbPath);
-  if (!readonly) {
+  const isMemory = dbPath === ':memory:';
+  const absPath = isMemory ? ':memory:' : resolve(dbPath);
+  if (!isMemory && !readonly) {
     mkdirSync(dirname(absPath), { recursive: true, mode: 0o700 });
   }
 
   const db = new DatabaseSync(absPath, { readOnly: readonly });
   if (!readonly) {
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+    if (!isMemory) {
+      db.exec('PRAGMA journal_mode = WAL;');
+    }
+    db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
     db.exec(SCHEMA_SQL);
-    chmodSync(absPath, 0o600);
+    if (!isMemory) {
+      chmodSync(absPath, 0o600);
+    }
   }
 
   function withImmediateTx(fn) {

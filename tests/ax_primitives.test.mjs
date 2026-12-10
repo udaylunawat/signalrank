@@ -138,8 +138,8 @@ test('runSimplifyFirst handles simplifyFirst=false and excludes Simplify-filled 
 });
 
 test('127.0.0.1 loopback Playwright observeSurface + applyAndReadback across all 5 primitives', async (t) => {
-  const pw = await import('playwright').catch(() => null);
-  if (!pw || !pw.chromium) {
+  const sharedMod = await import('./_shared_browser.mjs').catch(() => null);
+  if (!sharedMod?.acquireTestBrowser) {
     t.skip('playwright not installed in this worktree');
     return;
   }
@@ -181,8 +181,9 @@ test('127.0.0.1 loopback Playwright observeSurface + applyAndReadback across all
   const tmpFile = path.join(os.tmpdir(), `ax_test_resume_${Date.now()}.pdf`);
   await fs.writeFile(tmpFile, '%PDF-1.4 synthetic');
 
-  const browser = await pw.chromium.launch({ headless: true });
+  let browser = null;
   try {
+    browser = await sharedMod.acquireTestBrowser();
     const page = await browser.newPage();
     await page.goto(`http://127.0.0.1:${port}/`);
     const surface = await observeSurface(page);
@@ -204,7 +205,7 @@ test('127.0.0.1 loopback Playwright observeSurface + applyAndReadback across all
     assert.equal(applyRes.readbackOk, true);
     assert.equal(applyRes.filledCount, 5);
   } finally {
-    await browser.close();
+    await browser?.close().catch(() => {});
     server.close();
     await fs.unlink(tmpFile).catch(() => {});
   }
