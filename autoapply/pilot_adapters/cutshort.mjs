@@ -306,7 +306,7 @@ async function attachPdfViaTrigger(page, trigger, resume, { hasFallback = false 
     }
     file = page.locator('input[type="file"][accept*=".pdf"], input[type="file"]').first();
   }
-  await file.waitFor({ state: 'attached', timeout: hasFallback ? 300 : 15000 });
+  await file.waitFor({ state: 'attached', timeout: hasFallback ? 300 : 1500 });
   const watcher = createUploadWatcher(15000, { idleNoReqMs: 180, matchCutshortOnly: true });
   await file.setInputFiles({ name: basename(resume.path), mimeType: 'application/pdf', buffer: resume.buffer });
   const uploadResult = await watcher.waitResult();
