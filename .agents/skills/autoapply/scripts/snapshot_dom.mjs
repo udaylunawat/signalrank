@@ -3,7 +3,7 @@ import { basename, join, resolve } from 'node:path';
 import { acquireHeadlessBrowser } from '../../../../autoapply/browser_runtime.mjs';
 import { browserOptions } from '../../../../autoapply/browser_config.mjs';
 import { openApprovedCdpBridge } from '../../../../autoapply/cdp_bridge.mjs';
-import { DEFAULT_ALLOWED_HOSTS, ATS_ALLOWED_HOSTS, DEFAULT_CDP_URL } from '../../../../scripts/playwright_pilot.mjs';
+import { DEFAULT_ALLOWED_HOSTS, ATS_ALLOWED_HOSTS, DEFAULT_CDP_URL } from '../../../../autoapply/pilot_runtime.mjs';
 import { sanitizeHtmlForFixture, scrubText } from './sanitizer.mjs';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);

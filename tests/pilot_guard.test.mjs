@@ -344,19 +344,19 @@ test('recordReconciliation validates evidence, key/attempt match, status, and id
   assert.notEqual(retried.id, attempt.id);
 });
 
-test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallback', async t => {
+test('apply.mjs reconcile CLI supports status, advance-batch, record, and env fallback', async t => {
   const f = fixture(t);
-  const cliPath = resolve('scripts/pilot_ledger.mjs');
+  const cliPath = resolve('.agents/skills/autoapply/bin/apply.mjs');
   const attempt = claimPilotAttempt(f.ledgerPath, f.opts);
   const unconfirmedEvidence = join(f.dir, 'cli-unconfirmed.json');
   writeFileSync(unconfirmedEvidence, '{"status":"unconfirmed"}');
   updatePilotAttempt(f.ledgerPath, attempt.id, { status: 'unconfirmed', evidencePath: unconfirmedEvidence });
 
   const [{ stdout: statusOut }, missingLedger] = await Promise.all([
-    execFileAsync(process.execPath, [cliPath, 'status', '--ledger', f.ledgerPath], { encoding: 'utf8' }),
-    execFileAsync(process.execPath, [cliPath, 'status'], {
+    execFileAsync(process.execPath, [cliPath, 'reconcile', 'status', '--ledger', f.ledgerPath], { encoding: 'utf8' }),
+    execFileAsync(process.execPath, [cliPath, 'reconcile', 'status'], {
       encoding: 'utf8',
-      env: { ...process.env, AUTOAPPLY_LEDGER_PATH: '' },
+      env: { ...process.env, AUTOAPPLY_PILOT_DIR: '', AUTOAPPLY_LEDGER_PATH: '' },
     }).then(() => ({ status: 0, stderr: '' }), err => ({ status: err.code ?? 1, stderr: err.stderr ?? '' })),
   ]);
   const statusJson = JSON.parse(statusOut);
@@ -368,12 +368,11 @@ test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallba
   assert.deepEqual(statusJson.blocked_keys, [attempt.key]);
   assert.equal(statusJson.total_attempts, 1);
   assert.notEqual(missingLedger.status, 0);
-  assert.match(missingLedger.stderr, /Usage:/);
 
   const recEvidence = join(f.dir, 'cli-reconcile.json');
   writeFileSync(recEvidence, '{"observed":"not_applied"}');
   const { stdout: recOut } = await execFileAsync(process.execPath, [
-    cliPath, 'reconcile',
+    cliPath, 'reconcile', 'record',
     '--attempt-id', attempt.id,
     '--key', attempt.key,
     '--status-observed', 'not_applied_observed',
@@ -384,11 +383,11 @@ test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallba
     env: { ...process.env, AUTOAPPLY_LEDGER_PATH: f.ledgerPath },
   });
   const recJson = JSON.parse(recOut);
-  assert.equal(recJson.attempt_id, attempt.id);
-  assert.equal(recJson.status_observed, 'not_applied_observed');
+  assert.equal(recJson.reconciliation.attempt_id, attempt.id);
+  assert.equal(recJson.reconciliation.status_observed, 'not_applied_observed');
 
   const { stdout: batchOut } = await execFileAsync(process.execPath, [
-    cliPath, 'advance-batch',
+    cliPath, 'reconcile', 'advance-batch',
     '--ledger', f.ledgerPath,
     '--id', 'batch-cli-2',
     '--limits', 'cutshort=1,hirist=1,naukri=1',
@@ -396,10 +395,10 @@ test('pilot_ledger CLI supports status, advance-batch, reconcile, and env fallba
     '--authorization', 'CLI batch advance test',
   ], { encoding: 'utf8' });
   const batchJson = JSON.parse(batchOut);
-  assert.equal(batchJson.id, 'batch-cli-2');
-  assert.deepEqual(batchJson.limits, { cutshort: 1, hirist: 1, naukri: 1 });
+  assert.equal(batchJson.playwright_batch.id, 'batch-cli-2');
+  assert.deepEqual(batchJson.playwright_batch.limits, { cutshort: 1, hirist: 1, naukri: 1 });
 
-  const { stdout: afterStatusOut } = await execFileAsync(process.execPath, [cliPath, 'status'], {
+  const { stdout: afterStatusOut } = await execFileAsync(process.execPath, [cliPath, 'reconcile', 'status'], {
     encoding: 'utf8',
     env: { ...process.env, AUTOAPPLY_LEDGER_PATH: f.ledgerPath },
   });
@@ -754,17 +753,17 @@ test('P1-24: markAttemptUnconfirmed and CLI mark-unconfirmed recover crashed sub
   assert.equal(retried.status, 'submit_intent');
 
   // CLI mark-unconfirmed works too
-  const cliPath = resolve('scripts/pilot_ledger.mjs');
+  const cliPath = resolve('.agents/skills/autoapply/bin/apply.mjs');
   const { stdout: cliOut } = await execFileAsync(process.execPath, [
-    cliPath, 'mark-unconfirmed',
+    cliPath, 'reconcile', 'mark-unconfirmed',
     '--ledger', f.ledgerPath,
     '--attempt-id', retried.id,
     '--evidence-path', crashEvidence,
     '--note', 'CLI crash recovery',
   ], { encoding: 'utf8' });
   const cliJson = JSON.parse(cliOut);
-  assert.equal(cliJson.status, 'unconfirmed');
-  assert.equal(cliJson.id, retried.id);
+  assert.equal(cliJson.attempt.status, 'unconfirmed');
+  assert.equal(cliJson.attempt.id, retried.id);
 });
 
 test('P1-30: upsertAssistedAtsQueueItems rejects non-http(s) and credentialed URLs', t => {

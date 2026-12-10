@@ -12,6 +12,7 @@ import {
   canonicalJob,
   classifySiteAndUrl,
   markAttemptUnconfirmed,
+  readLedgerStatus,
   recordReconciliation,
   upsertSavedFormAnswer,
   upsertSavedFormAnswersBatch,
@@ -22,7 +23,6 @@ import {
   launchDedicatedChrome,
   stopDedicatedChrome,
 } from '../../../../autoapply/browser_config.mjs';
-import { readLedgerStatus } from '../../../../scripts/pilot_ledger.mjs';
 import {
   appendQueueItems,
   inferSiteFromUrl,
@@ -43,7 +43,7 @@ const ATS_SITES = new Set([
 
 let _pilotModPromise = null;
 function loadPilotMod() {
-  return _pilotModPromise ??= import('../../../../scripts/playwright_pilot.mjs');
+  return _pilotModPromise ??= import('../../../../autoapply/pilot_runtime.mjs');
 }
 let _autoPilotModPromise = null;
 function loadAutonomousPilotMod() {

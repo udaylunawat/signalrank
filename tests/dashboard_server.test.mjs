@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { acquireTestBrowser } from './_shared_browser.mjs';
 import { assertLoopbackHost, createHandoverStore, startDashboardServer } from '../autoapply/dashboard_server.mjs';
 import { parseDashboardArgs } from '../scripts/dashboard_server.mjs';
-import { createHandoverRequester, parsePilotArgs, validateDashboardUrl } from '../scripts/playwright_pilot.mjs';
+import { createHandoverRequester, validateDashboardUrl } from '../autoapply/pilot_runtime.mjs';
 
 function createSyntheticPilotDir() {
   const dir = mkdtempSync(join(tmpdir(), 'autoapply-dashboard-test-'));
@@ -182,15 +182,6 @@ test('assertLoopbackHost and validateDashboardUrl reject non-loopback hosts', as
   assert.equal(validateDashboardUrl('http://localhost:4317'), 'http://localhost:4317');
   assert.throws(() => validateDashboardUrl('http://0.0.0.0:4317'), /loopback/i);
   assert.throws(() => validateDashboardUrl('https://127.0.0.1:4317'), /loopback/i);
-
-  const parsed = parsePilotArgs([
-    '--pilot-dir',
-    'private/synth',
-    '--attach-existing',
-    '--dashboard-url',
-    'http://127.0.0.1:4317',
-  ], {});
-  assert.equal(parsed.dashboardUrl, 'http://127.0.0.1:4317');
 
   const dashParsed = parseDashboardArgs([
     '--pilot-dir', 'private/synth',

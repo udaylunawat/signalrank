@@ -2177,3 +2177,39 @@ export function upsertSavedFormAnswersBatch(ledgerPath, entries = [], { now = ne
     return { saved: upserted, count: upserted.length, cleared_pending: clearedPending };
   });
 }
+
+export function readLedgerStatus(ledgerPath) {
+  const resolvedPath = resolve(ledgerPath);
+  const ledger = JSON.parse(readFileSync(resolvedPath, 'utf8'));
+  if (!ledger || typeof ledger !== 'object' || Array.isArray(ledger)) {
+    throw Error('Invalid pilot ledger');
+  }
+  const attempts = Array.isArray(ledger.playwright_attempts) ? ledger.playwright_attempts : [];
+  const perSiteCounts = {};
+  const seenKeys = new Set();
+  for (const attempt of attempts) {
+    if (!attempt || typeof attempt !== 'object') continue;
+    const site = attempt.site || 'unknown';
+    if (!perSiteCounts[site]) {
+      perSiteCounts[site] = { total: 0, submitted: 0, unconfirmed: 0, submit_intent: 0 };
+    }
+    perSiteCounts[site].total += 1;
+    if (attempt.status === 'submitted' || attempt.status === 'unconfirmed' || attempt.status === 'submit_intent') {
+      perSiteCounts[site][attempt.status] += 1;
+    }
+    if (typeof attempt.key === 'string' && attempt.key) {
+      seenKeys.add(attempt.key);
+    }
+  }
+  const blockedKeys = [...seenKeys]
+    .filter(key => isAttemptKeyBlocked(ledger, key))
+    .sort();
+  return {
+    ledger_path: resolvedPath,
+    playwright_batch: ledger.playwright_batch ?? null,
+    per_site_counts: perSiteCounts,
+    reconciled_count: Array.isArray(ledger.reconciliations) ? ledger.reconciliations.length : 0,
+    blocked_keys: blockedKeys,
+    total_attempts: attempts.length,
+  };
+}
