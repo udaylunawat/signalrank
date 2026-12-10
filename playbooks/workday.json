@@ -1,0 +1,26 @@
+{
+  "site": "workday",
+  "version": 1,
+  "tier": 2,
+  "hosts": ["*.myworkdayjobs.com", "*.myworkdaysite.com", "*.workday.com"],
+  "portal_type": "tier1_ats",
+  "autonomous_submit_allowed": true,
+  "identity": {
+    "auth_required": true,
+    "allow_account_creation": false,
+    "logged_in_selectors": ["[data-automation-id='utilityButtonSignedIn']"]
+  },
+  "discovery": {
+    "strategy": "direct_ats_url",
+    "card_selector": "[data-automation-id='jobTitle']"
+  },
+  "apply": {
+    "simplify_first": true,
+    "mode": "multi_step_wizard",
+    "max_steps": 8,
+    "next_button_selectors": ["[data-automation-id='bottom-navigation-next-button']"],
+    "submit_button_selectors": ["[data-automation-id='bottom-navigation-next-button']:has-text('Submit')"],
+    "confirmation_text_patterns": ["application submitted", "thank you for applying"],
+    "human_gate_patterns": ["create account", "verify your email", "captcha", "otp"]
+  }
+}

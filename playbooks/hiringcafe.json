@@ -1,0 +1,26 @@
+{
+  "site": "hiringcafe",
+  "version": 1,
+  "tier": 2,
+  "hosts": ["hiring.cafe", "www.hiring.cafe", "hiringcafe.com", "www.hiringcafe.com"],
+  "portal_type": "aggregator",
+  "autonomous_submit_allowed": false,
+  "identity": {
+    "auth_required": false,
+    "session_check_url": "https://hiring.cafe/",
+    "logged_in_selectors": []
+  },
+  "discovery": {
+    "strategy": "api_and_dom",
+    "api_endpoint": "https://hiring.cafe/api/search-jobs",
+    "search_url_template": "https://hiring.cafe/?searchState={searchState}",
+    "card_selector": "[data-testid='job-card'], article"
+  },
+  "apply": {
+    "simplify_first": false,
+    "mode": "route_to_ats",
+    "extract_external_apply_url": true,
+    "apply_button_selectors": ["a:has-text('Apply')", "button:has-text('Apply')"],
+    "human_gate_patterns": ["captcha", "cloudflare"]
+  }
+}

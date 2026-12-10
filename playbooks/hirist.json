@@ -1,0 +1,31 @@
+{
+  "site": "hirist",
+  "version": 1,
+  "tier": 1,
+  "hosts": ["www.hirist.tech", "hirist.tech", "www.hirist.com", "hirist.com"],
+  "portal_type": "indian_portal",
+  "autonomous_submit_allowed": true,
+  "identity": {
+    "auth_required": true,
+    "login_url": "https://www.hirist.tech/login",
+    "session_check_url": "https://www.hirist.tech/jobfeed",
+    "logged_in_selectors": ["[data-testid='profile-menu']", "a[href*='/applied-jobs']"]
+  },
+  "discovery": {
+    "strategy": "search_and_feed",
+    "search_url_template": "https://www.hirist.tech/search/{slug}-jobs?loc=&minexp={minexp}&maxexp={maxexp}&posting=&category=&searchType=&method=",
+    "feed_url": "https://www.hirist.tech/jobfeed",
+    "applied_history_url": "https://www.hirist.tech/applied-jobs",
+    "card_selector": "[data-testid='job-card'], .job-card"
+  },
+  "apply": {
+    "simplify_first": false,
+    "mode": "direct_or_screening",
+    "screening_path": "/screening",
+    "apply_button_selectors": ["button:has-text('Apply')", "[data-testid='apply-btn']"],
+    "submit_button_selectors": ["button[type='submit']", "button:has-text('Submit')"],
+    "confirmation_url_patterns": ["/job/applied", "/applied-jobs"],
+    "confirmation_text_patterns": ["successfully applied", "application submitted"],
+    "human_gate_patterns": ["captcha", "verify mobile", "otp"]
+  }
+}

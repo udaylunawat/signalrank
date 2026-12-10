@@ -1,0 +1,24 @@
+{
+  "site": "lever",
+  "version": 1,
+  "tier": 1,
+  "hosts": ["jobs.lever.co", "*.lever.co"],
+  "portal_type": "tier1_ats",
+  "autonomous_submit_allowed": true,
+  "identity": {
+    "auth_required": false,
+    "logged_in_selectors": []
+  },
+  "discovery": {
+    "strategy": "direct_ats_url",
+    "card_selector": ".posting"
+  },
+  "apply": {
+    "simplify_first": true,
+    "mode": "single_page_form",
+    "apply_button_selectors": ["a.postings-btn[href*='/apply']", "button:has-text('Apply for this job')"],
+    "submit_button_selectors": ["button[type='submit']", "#btn-submit"],
+    "confirmation_text_patterns": ["application submitted", "thank you for applying"],
+    "human_gate_patterns": ["hcaptcha", "recaptcha", "verify you are human"]
+  }
+}

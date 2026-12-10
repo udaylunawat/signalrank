@@ -1,0 +1,29 @@
+{
+  "site": "cutshort",
+  "version": 1,
+  "tier": 1,
+  "hosts": ["cutshort.io", "www.cutshort.io"],
+  "portal_type": "indian_portal",
+  "autonomous_submit_allowed": true,
+  "identity": {
+    "auth_required": true,
+    "login_url": "https://cutshort.io/login",
+    "session_check_url": "https://cutshort.io/jobs",
+    "logged_in_selectors": ["[data-testid='user-avatar']", "a[href*='/profile']"]
+  },
+  "discovery": {
+    "strategy": "senior_slug_search",
+    "search_url_template": "https://cutshort.io/jobs/{slug}",
+    "senior_slugs": ["senior-software-engineer", "staff-software-engineer", "lead-backend-engineer", "ml-engineer"],
+    "card_selector": "[data-testid='job-listing'], .job-card"
+  },
+  "apply": {
+    "simplify_first": false,
+    "skip_dashboard_resume_upload": true,
+    "mode": "quick_apply_or_modal",
+    "apply_button_selectors": ["button:has-text('Apply')", "[data-testid='apply-button']"],
+    "submit_button_selectors": ["button:has-text('Submit')", "button[type='submit']"],
+    "confirmation_text_patterns": ["applied", "application sent"],
+    "human_gate_patterns": ["captcha", "verify phone", "otp"]
+  }
+}

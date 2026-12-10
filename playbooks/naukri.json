@@ -1,0 +1,30 @@
+{
+  "site": "naukri",
+  "version": 1,
+  "tier": 1,
+  "hosts": ["www.naukri.com", "naukri.com"],
+  "portal_type": "indian_portal",
+  "autonomous_submit_allowed": true,
+  "identity": {
+    "auth_required": true,
+    "login_url": "https://www.naukri.com/nlogin/login",
+    "session_check_url": "https://www.naukri.com/mnjuser/homepage",
+    "logged_in_selectors": [".nI-gNb-drawer__icon", "[data-ga-track='Main Navigation|My Naukri']"]
+  },
+  "discovery": {
+    "strategy": "search_results",
+    "search_url_template": "https://www.naukri.com/{slug}-jobs?k={query}&experience={experience}",
+    "card_selector": ".srp-jobtuple-wrapper, article.jobTuple"
+  },
+  "apply": {
+    "simplify_first": false,
+    "mode": "internal_apply_or_external_detect",
+    "detect_external_redirect": true,
+    "external_button_patterns": ["apply on company site", "apply on company website"],
+    "apply_button_selectors": ["#apply-button", "button.apply-button"],
+    "submit_button_selectors": ["button.chatbot_submit", "button[type='submit']"],
+    "rate_limit_patterns": ["403009", "daily apply limit", "maximum applications"],
+    "confirmation_text_patterns": ["applied to", "application submitted"],
+    "human_gate_patterns": ["captcha", "otp", "verify"]
+  }
+}
