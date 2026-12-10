@@ -367,6 +367,8 @@ function attachUploadResponseLogger(page) {
   };
 }
 
+const existingProfileResumeCache = new WeakMap();
+
 async function uploadResumeOnCutshort(page, resume, {
   skipIfAttached = false,
   requestHandover,
@@ -393,8 +395,16 @@ async function uploadResumeOnCutshort(page, resume, {
     throw Error('Cutshort talent card Step 2 onboarding must be completed before upload');
   }
   if (skipIfAttached) {
-    const existingBtn = page.locator('[data-intercom-target="tc-resume-button"]').filter({ visible: true }).first();
-    if (await existingBtn.count() > 0) {
+    const existingIndicator = page.locator(
+      '[data-intercom-target="tc-resume-button"], button:has-text("Update resume"), a[href*="/profile/edit-signal/"]',
+    ).filter({ visible: true }).first();
+    const hasExistingIndicator = await existingIndicator.count() > 0;
+    const hasExistingResumeText = hasExistingIndicator || await page.evaluate(() => {
+      const text = document.body?.innerText ?? '';
+      return /\b\S+\.(?:pdf|docx)\b/i.test(text)
+        || /\b(?:View|Download|Change)\s+resume\b/i.test(text);
+    }).catch(() => false);
+    if (hasExistingResumeText) {
       return { confirmed: true, via: 'existing_profile_resume', shared_profile_asset: true, responses: [] };
     }
   }
@@ -1140,12 +1150,27 @@ export async function run({
         notReadyMessage: 'Cutshort login or setup is required',
         rateGovernor,
       }));
-      await page.waitForFunction(({ name, email }) => {
+      await page.waitForFunction(({ name, email, firstName, allowMixed }) => {
         const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
         const inputs = [...document.querySelectorAll('input')].map(el => el.value ?? '').join(' ');
         const combined = `${text} ${inputs}`;
-        return combined.includes(name) && combined.toLowerCase().includes(email.toLowerCase());
-      }, { name: ledger.candidate, email: ledger.email }, { timeout: 30000 });
+        const exactMatch = combined.includes(name) && combined.toLowerCase().includes(email.toLowerCase());
+        if (exactMatch) return true;
+        if (!allowMixed) return false;
+        const onProfilePath = window.location.pathname.startsWith('/profile/');
+        const hasSignedInUi = /\b(?:Logout|Sign out|Dashboard|All jobs|Update resume)\b/i.test(text);
+        const hasPasswordForm = [...document.querySelectorAll('input[type="password"]')]
+          .some(el => el.offsetParent !== null || el.getBoundingClientRect().height > 0);
+        if (!onProfilePath || !hasSignedInUi || hasPasswordForm) return false;
+        const firstNameMatch = Boolean(firstName) && combined.toLowerCase().includes(firstName.toLowerCase());
+        const emailMatch = Boolean(email) && combined.toLowerCase().includes(email.toLowerCase());
+        return firstNameMatch || emailMatch;
+      }, {
+        name: ledger.candidate,
+        email: ledger.email,
+        firstName: String(ledger.candidate ?? '').split(/\s+/)[0],
+        allowMixed: command.allowMixedProfile === true,
+      }, { timeout: 30000 });
       const url = new URL(page.url());
       if (!['cutshort.io', 'www.cutshort.io'].includes(url.hostname) ||
           !url.pathname.startsWith('/profile/')) {
@@ -1279,6 +1304,17 @@ export async function run({
         };
         return;
       }
+      if (command.skipDashboardResumeUpload === true && command.forceResumeUpload !== true && context && existingProfileResumeCache.get(context)) {
+        evidence.resume_upload = {
+          confirmed: true,
+          skipped: true,
+          via: 'existing_profile_resume',
+          shared_profile_asset: true,
+          responses: [],
+          resume_sha256: resume.sha256,
+        };
+        return;
+      }
       evidence.resume_upload = await uploadResumeOnCutshort(page, resume, {
         skipIfAttached: command.skipDashboardResumeUpload === true,
         requestHandover,
@@ -1291,12 +1327,18 @@ export async function run({
       if (hasSaveResumeError && evidence.resume_upload) {
         evidence.resume_upload.confirmed = false;
       }
-      if (evidence.resume_upload?.confirmed && !hasSaveResumeError && evidence.resume_upload.via !== 'existing_profile_resume') {
-        recordSharedProfileResumeUpload(ledgerPath, 'cutshort', {
-          resumeSha256: resume.sha256,
-          fileName: basename(resume.path),
-          accountHash,
-        });
+      if (evidence.resume_upload?.confirmed && !hasSaveResumeError) {
+        if (evidence.resume_upload.via === 'existing_profile_resume') {
+          if (command.skipDashboardResumeUpload === true && command.forceResumeUpload !== true && context) {
+            existingProfileResumeCache.set(context, true);
+          }
+        } else {
+          recordSharedProfileResumeUpload(ledgerPath, 'cutshort', {
+            resumeSha256: resume.sha256,
+            fileName: basename(resume.path),
+            accountHash,
+          });
+        }
       }
       if (evidence.resume_upload) {
         evidence.resume_upload.skipped = false;
