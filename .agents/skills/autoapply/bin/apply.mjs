@@ -790,7 +790,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
   }
 
   if (cmd === 'discover') {
-    const { ledgerPath, queuePath } = resolvePilotPaths(flags, env);
+    const { pilotDir, ledgerPath, queuePath } = resolvePilotPaths(flags, env);
     const site = String(flags.site ?? '').trim().toLowerCase();
     if (!site) throw new Error('discover requires --site <hirist|naukri|cutshort|instahyre|hiringcafe>');
     const enableAts = Boolean(flags['enable-ats'] || site === 'hiringcafe');
