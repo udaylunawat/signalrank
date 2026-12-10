@@ -13,7 +13,7 @@ const execFileAsync = promisify(execFile);
 import { findSavedFormAnswer } from '../autoapply/form_answers.mjs';
 import { canonicalJob, recordSelectorDrift, updatePortalRateState } from '../autoapply/pilot_guard.mjs';
 import { checkCdpReachable, initPilotWorkspace, runCli, runDoctor } from '../.agents/skills/autoapply/bin/apply.mjs';
-import { appendQueueItems, classifyQueueUrl, inferSiteFromUrl, pickNextJobs, readQueue, recordQueueRedirectHop } from '../.agents/skills/autoapply/scripts/queue.mjs';
+import { appendQueueItems, classifyQueueUrl, inferSiteFromUrl, pickNextJobs, readQueue, recordQueueRedirectHop, updateQueueItemStatus } from '../.agents/skills/autoapply/scripts/queue.mjs';
 import { sanitizeHtmlForFixture, scanFilesForPii, scanTextForPii } from '../.agents/skills/autoapply/scripts/sanitizer.mjs';
 import { captureUrlToSanitizedFixture } from '../.agents/skills/autoapply/scripts/snapshot_dom.mjs';
 import { DEFAULT_OVERRIDES_PATH } from '../.agents/skills/autoapply/scripts/selector_runtime.mjs';
@@ -543,33 +543,34 @@ test('reconcile mark-unconfirmed auto-creates recovery evidence when --evidence-
   assert.equal(updatedAttempt.status, 'unconfirmed');
 });
 
-test('pickNextJobs includePreflightReady includes preflight_ready only when enabled and still respects blocked ledger keys', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'aa-queue-preflight-'));
+test('pickNextJobs includePreflightReady includes preflight_ready only when enabled and still respects blocked ledger keys', t => {
+  const dir = makeTempDir(t, 'aa-queue-preflight-');
   const queuePath = join(dir, 'jobs.jsonl');
   appendQueueItems(queuePath, [
-    { url: 'https://www.naukri.com/job-listings-test-111', site: 'naukri', title: 'SDET 1', score: 90 },
-    { url: 'https://www.naukri.com/job-listings-test-222', site: 'naukri', title: 'SDET 2', score: 80 },
-    { url: 'https://www.naukri.com/job-listings-test-333', site: 'naukri', title: 'SDET 3', score: 70 },
+    { url: 'https://www.naukri.com/job-listings-test-111111111111', site: 'naukri', title: 'SDET 1', score: 90 },
+    { url: 'https://www.naukri.com/job-listings-test-222222222222', site: 'naukri', title: 'SDET 2', score: 80 },
+    { url: 'https://www.naukri.com/job-listings-test-333333333333', site: 'naukri', title: 'SDET 3', score: 70 },
   ]);
-  updateQueueItemStatus(queuePath, 'naukri:111', 'preflight_ready');
-  updateQueueItemStatus(queuePath, 'naukri:222', 'preflight_ready');
+  updateQueueItemStatus(queuePath, 'naukri:111111111111', 'preflight_ready');
+  updateQueueItemStatus(queuePath, 'naukri:222222222222', 'preflight_ready');
 
   const ledger = {
     playwright_attempts: [
-      { key: 'naukri:222', status: 'submitted' },
+      { id: 'att-blocked', batch_id: 'b1', site: 'naukri', key: 'naukri:222222222222', status: 'submitted' },
     ],
   };
 
   const defaultPicked = pickNextJobs(queuePath, { limit: 5, ledger });
-  assert.deepEqual(defaultPicked.map(j => j.key), ['naukri:333']);
+  assert.deepEqual(defaultPicked.map(j => j.key), ['naukri:333333333333']);
 
   const executePicked = pickNextJobs(queuePath, { limit: 5, ledger, includePreflightReady: true });
-  assert.deepEqual(executePicked.map(j => j.key), ['naukri:111', 'naukri:333']);
+  assert.deepEqual(executePicked.map(j => j.key), ['naukri:111111111111', 'naukri:333333333333']);
 });
 
-test('apply.mjs go passes --queries and --locations arrays to discoverPortalJobs', async () => {
-  const pilotDir = mkdtempSync(join(tmpdir(), 'aa-go-queries-'));
+test('apply.mjs go passes --queries and --locations arrays to discoverPortalJobs', async t => {
+  const pilotDir = makeTempDir(t, 'aa-go-queries-');
   const initRes = initPilotWorkspace({ pilotDir });
+  writeFileSync(join(pilotDir, 'resumes', 'resume.pdf'), '%PDF-1.4\n%synthetic\n%%EOF\n');
   const ledger = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
   ledger.candidate = 'Synthetic Candidate';
   ledger.email = 'synthetic@example.test';
@@ -583,8 +584,8 @@ test('apply.mjs go passes --queries and --locations arrays to discoverPortalJobs
     '--queries', 'sdet,lead sdet,playwright',
     '--locations', 'bengaluru,pune,remote',
     '--limit', '2',
-  ], {
-    openPilotBrowser: async () => ({ context: { pages: () => [] }, close: async () => {} }),
+  ], {}, {
+    openBrowserContext: async () => ({ context: { pages: () => [] }, close: async () => {} }),
     discoverPortalJobs: async (opts) => {
       discoverCalls.push(opts);
       return { jobs: [] };
@@ -596,9 +597,10 @@ test('apply.mjs go passes --queries and --locations arrays to discoverPortalJobs
   assert.deepEqual(discoverCalls[0].locations, ['bengaluru', 'pune', 'remote']);
 });
 
-test('apply.mjs go executes multi-site targets in parallel per-portal lanes with campaign flags and stderr progress', async () => {
-  const pilotDir = mkdtempSync(join(tmpdir(), 'aa-go-parallel-'));
+test('apply.mjs go executes multi-site targets in parallel per-portal lanes with campaign flags and stderr progress', async t => {
+  const pilotDir = makeTempDir(t, 'aa-go-parallel-');
   const initRes = initPilotWorkspace({ pilotDir });
+  writeFileSync(join(pilotDir, 'resumes', 'resume.pdf'), '%PDF-1.4\n%synthetic\n%%EOF\n');
   const ledger = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
   ledger.candidate = 'Synthetic Candidate';
   ledger.email = 'synthetic@example.test';
@@ -606,8 +608,8 @@ test('apply.mjs go executes multi-site targets in parallel per-portal lanes with
 
   const queuePath = join(pilotDir, 'jobs.jsonl');
   appendQueueItems(queuePath, [
-    { url: 'https://www.naukri.com/job-listings-test-101', site: 'naukri', title: 'SDET A', score: 95 },
-    { url: 'https://www.hirist.tech/j/test-202', site: 'hirist', title: 'SDET B', score: 90 },
+    { url: 'https://www.naukri.com/job-listings-test-101010101010', site: 'naukri', title: 'SDET A', score: 95 },
+    { url: 'https://www.hirist.tech/j/test-202020', site: 'hirist', title: 'SDET B', score: 90 },
   ]);
 
   const events = [];
@@ -624,9 +626,9 @@ test('apply.mjs go executes multi-site targets in parallel per-portal lanes with
       'go',
       '--pilot-dir', pilotDir,
       '--limit', '2',
-    ], {
-      openPilotBrowser: async () => ({ context: { pages: () => [] }, close: async () => {} }),
-      executePilotTarget: async ({ command }) => {
+    ], {}, {
+      openBrowserContext: async () => ({ context: { pages: () => [] }, close: async () => {} }),
+      executeUnifiedTarget: async ({ command }) => {
         commands.push(command);
         events.push(`start:${command.site}`);
         await new Promise(resolve => setTimeout(resolve, command.site === 'naukri' ? 40 : 10));

@@ -719,6 +719,7 @@ export async function discoverPortalJobs({
     let skippedFiltered = 0;
     let zeroReloadCount = 0;
     let lastFeedUrl = null;
+    let lastPageSignature = null;
     const companyCounts = new Map();
     const maxPerCompany = Number.isInteger(jobFilters.max_per_company_per_batch) && jobFilters.max_per_company_per_batch > 0
       ? jobFilters.max_per_company_per_batch
@@ -904,6 +905,11 @@ export async function discoverPortalJobs({
       }).filter(item => item.rawHref);
     }, { linkSelector: config.linkSelector, siteName: site });
 
+    const pageSig = extractedCards.map(c => c.rawHref).sort().join('|');
+    if (lastPageSignature !== null && pageSig === lastPageSignature) {
+      continue;
+    }
+    lastPageSignature = pageSig;
     totalLinksFound += extractedCards.length;
     const candidates = [];
     const scanCap = Math.max(limit * 4, 20);
