@@ -741,7 +741,10 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               source: `discover:${dSite}`,
               external_redirect: Boolean(j.external_redirect),
             })), { ledger });
-            process.stderr.write(`[go] discovered ${jobs.length} eligible job(s) on ${dSite}\n`);
+            const diag = report && typeof report === 'object'
+              ? ` (links=${report.total_links ?? report.total_fetched ?? '?'}, seen=${report.skipped_seen ?? '?'}, filtered=${report.skipped_filtered ?? '?'})`
+              : '';
+            process.stderr.write(`[go] discovered ${jobs.length} eligible job(s) on ${dSite}${diag}\n`);
           } catch (err) {
             process.stderr.write(`[go] discover ${dSite} skipped: ${String(err?.message ?? err).slice(0, 140)}\n`);
           }

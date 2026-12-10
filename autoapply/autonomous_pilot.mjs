@@ -671,20 +671,46 @@ export async function discoverPortalJobs({
   const config = discoveryConfigs[site];
   if (!config) throw Error(`Unsupported discovery site: ${site}`);
   if (site === 'hiringcafe') {
-    return discoverHiringCafeJobs({
-      context,
-      page: existingPage,
-      searchUrl,
-      searchState,
-      query,
-      locations: locations ?? (location ? [location] : null),
-      workplaceTypes,
-      seniorityLevels,
-      ledgerPath,
-      limit,
-      tier1Only,
-      persistAssistedQueue,
-    });
+    const hcQueries = Array.isArray(queries) && queries.length > 0
+      ? queries.map(q => String(q ?? '').trim()).filter(Boolean)
+      : [String(query ?? '').trim()];
+    // HiringCafe searchState.locations expects structured geo objects, not raw city strings.
+    const hcLocations = Array.isArray(locations) && locations.every(l => l && typeof l === 'object')
+      ? locations
+      : (Array.isArray(location) ? location : null);
+    const mergedJobs = [];
+    const seenKeys = new Set();
+    let lastReport = null;
+    for (const qItem of hcQueries) {
+      if (mergedJobs.length >= limit) break;
+      const rep = await discoverHiringCafeJobs({
+        context,
+        page: existingPage,
+        searchUrl,
+        searchState,
+        query: qItem,
+        locations: hcLocations,
+        workplaceTypes,
+        seniorityLevels,
+        ledgerPath,
+        limit: Math.min(25, limit - mergedJobs.length),
+        tier1Only,
+        persistAssistedQueue,
+      });
+      lastReport = rep;
+      for (const job of (rep?.jobs ?? [])) {
+        const k = job.key || job.jobUrl || job.url;
+        if (k && !seenKeys.has(k)) {
+          seenKeys.add(k);
+          mergedJobs.push(job);
+        }
+      }
+      if (searchUrl) break;
+    }
+    return {
+      ...(lastReport || { site: 'hiringcafe' }),
+      jobs: mergedJobs.slice(0, limit),
+    };
   }
   if (!Number.isInteger(limit) || limit < 1 || limit > 25) {
     throw Error('Discovery limit must be between 1 and 25');
@@ -741,6 +767,13 @@ export async function discoverPortalJobs({
           'https://www.hirist.tech/c/qa-testing-jobs.html',
           'https://www.hirist.tech/c/qa-testing-jobs.html?page=2',
           'https://www.hirist.tech/c/qa-testing-jobs.html?page=3',
+          'https://www.hirist.tech/c/qa-testing-jobs.html?page=4',
+          'https://www.hirist.tech/c/qa-testing-jobs.html?page=5',
+          'https://www.hirist.tech/c/qa-testing-jobs.html?page=6',
+          'https://www.hirist.tech/c/automation-testing-jobs.html',
+          'https://www.hirist.tech/c/automation-testing-jobs.html?page=2',
+          'https://www.hirist.tech/c/automation-testing-jobs.html?page=3',
+          'https://www.hirist.tech/c/selenium-jobs.html',
         ];
         for (const extra of extraHiristFeeds) {
           if (!feedUrlsToScan.includes(extra)) feedUrlsToScan.push(extra);
@@ -783,11 +816,15 @@ export async function discoverPortalJobs({
         ? `${config.linkSelector}, .employer-block ul[id^="job-skills-"]`
         : config.linkSelector;
       await page.locator(waitSel).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => null);
-      if (site === 'cutshort') {
-        const countNow = await page.locator(waitSel).count().catch(() => 0);
-        if (countNow === 0) {
-          await page.evaluate(() => window.scrollBy(0, 600)).catch(() => null);
-          await page.locator(waitSel).first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => null);
+      if (site === 'cutshort' || site === 'instahyre') {
+        for (let scrollStep = 0; scrollStep < 3; scrollStep += 1) {
+          const prevCount = await page.locator(waitSel).count().catch(() => 0);
+          await page.evaluate(() => window.scrollBy(0, 1200)).catch(() => null);
+          await page.waitForFunction(
+            ({ sel, prev }) => document.querySelectorAll(sel).length > prev,
+            { sel: waitSel, prev: prevCount },
+            { timeout: 1200 },
+          ).catch(() => null);
         }
       }
       const extractedCards = await page.evaluate(({ linkSelector, siteName }) => {
