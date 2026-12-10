@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -28,6 +29,7 @@ import {
   updateQueueItemStatus,
 } from '../.agents/skills/autoapply/scripts/queue.mjs';
 import { buildSummary } from '../scripts/benchmark_summary.mjs';
+import { promotePlaybookCandidate } from '../evolve/promoter.mjs';
 import { openAutoApplyStore } from './store.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -50,6 +52,7 @@ const ALLOWED_CONTROL_ACTIONS = new Set([
   'auto_reconcile',
   'reconcile_all',
   'discover_hiringcafe',
+  'discover_naukri',
   'discover_naukri_external',
 ]);
 const ALLOWED_QUEUE_STATUSES = new Set([
@@ -501,6 +504,38 @@ export function readCrystallizationEconomics(pilotDir) {
   }
 }
 
+const RUNNER_SITE_RE = /^[a-z0-9_-]{1,32}$/;
+const MAX_RUNNER_LOGS = 100;
+
+function sanitizeRunnerLogLine(rawLine) {
+  let line = String(rawLine ?? '').replace(/[\r\n]+/g, ' ').trim();
+  if (!line) return '';
+  line = line.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[redacted-email]');
+  line = line.replace(/(Bearer\s+|sk-or-v1-|sk-[A-Za-z0-9_-]{8,})[A-Za-z0-9._-]+/gi, '$1[redacted]');
+  return line.slice(0, 500);
+}
+
+function buildRunnerArgs(action, pilotDir) {
+  const safePilotDir = resolve(String(pilotDir || ''));
+  if (!safePilotDir || !isAbsolute(safePilotDir)) {
+    throw new Error('Invalid pilotDir for runner');
+  }
+  switch (action) {
+    case 'dry_run':
+      return ['--pilot-dir', safePilotDir, '--dry-run'];
+    case 'run_batch':
+      return ['--pilot-dir', safePilotDir, '--go'];
+    case 'discover_naukri':
+      return ['--pilot-dir', safePilotDir, '--discover', '--site', 'naukri'];
+    case 'discover_hiringcafe':
+      return ['--pilot-dir', safePilotDir, '--discover', '--site', 'hiringcafe'];
+    case 'reconcile_all':
+      return ['--pilot-dir', safePilotDir, '--reconcile'];
+    default:
+      return null;
+  }
+}
+
 function buildStatePayload({
   pilotDir,
   ledgerPath,
@@ -509,6 +544,7 @@ function buildStatePayload({
   rateTelemetry,
   controlQueue,
   simplifyStatus,
+  activeRunner = null,
 }) {
   const ledger = readLedgerSafe(ledgerPath);
   const openrouterCache = Array.isArray(ledger.openrouter_fact_map_cache)
@@ -565,6 +601,7 @@ function buildStatePayload({
     site_coverage: buildSiteCoverage(ledger, queueSummary),
     summary: safeBuildSummary(pilotDir),
     pending_handovers: handoverStore.listPending(),
+    active_runner: activeRunner,
   };
 }
 
@@ -580,6 +617,9 @@ export async function startDashboardServer({
   port = 4317,
   uiPath = DEFAULT_UI_PATH,
   probeSimplify = null,
+  spawnRunnerFn = null,
+  promoteFn = null,
+  enableManagedRunner = true,
 } = {}) {
   const safeHost = assertLoopbackHost(host);
   if (!pilotDir && !ledgerPath) {
@@ -615,6 +655,106 @@ export async function startDashboardServer({
     }
   }
   const controlQueue = [];
+  let lastControlPollAt = 0;
+  let activeChild = null;
+  const activeRunner = {
+    running: false,
+    action: null,
+    pid: null,
+    started_at: null,
+    last_exit_code: null,
+    recent_logs: [],
+  };
+  const runnerSpawnFn = typeof spawnRunnerFn === 'function' ? spawnRunnerFn : spawn;
+  const runnerPromoteFn = typeof promoteFn === 'function' ? promoteFn : promotePlaybookCandidate;
+  const applyBinPath = resolve(__dirname, 'apply.mjs');
+
+  function getActiveRunnerSnapshot() {
+    return {
+      running: activeRunner.running,
+      action: activeRunner.action,
+      pid: activeRunner.pid,
+      started_at: activeRunner.started_at,
+      last_exit_code: activeRunner.last_exit_code,
+      recent_logs: [...activeRunner.recent_logs],
+    };
+  }
+
+  function appendRunnerLog(stream, rawLine) {
+    const line = sanitizeRunnerLogLine(rawLine);
+    if (!line) return;
+    const entry = {
+      ts: new Date().toISOString(),
+      stream,
+      line,
+    };
+    activeRunner.recent_logs.push(entry);
+    if (activeRunner.recent_logs.length > MAX_RUNNER_LOGS) {
+      activeRunner.recent_logs.splice(0, activeRunner.recent_logs.length - MAX_RUNNER_LOGS);
+    }
+    broadcast('runner_log', entry);
+  }
+
+  function attachStreamLines(readable, streamName) {
+    if (!readable || typeof readable.on !== 'function') return;
+    let buf = '';
+    readable.on('data', (chunk) => {
+      buf += String(chunk);
+      const parts = buf.split(/\r?\n/);
+      buf = parts.pop() ?? '';
+      for (const part of parts) {
+        appendRunnerLog(streamName, part);
+      }
+    });
+    readable.on('end', () => {
+      if (buf) {
+        appendRunnerLog(streamName, buf);
+        buf = '';
+      }
+    });
+  }
+
+  function startManagedRunner(action, args) {
+    const child = runnerSpawnFn(process.execPath, [applyBinPath, ...args], {
+      cwd: resolvedPilotDir,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    activeChild = child;
+    activeRunner.running = true;
+    activeRunner.action = action;
+    activeRunner.pid = child?.pid ?? null;
+    activeRunner.started_at = new Date().toISOString();
+    activeRunner.last_exit_code = null;
+    broadcast('runner_state', { active_runner: getActiveRunnerSnapshot() });
+
+    attachStreamLines(child?.stdout, 'stdout');
+    attachStreamLines(child?.stderr, 'stderr');
+
+    let settled = false;
+    const finalize = (code) => {
+      if (settled) return;
+      settled = true;
+      if (activeChild === child) {
+        activeChild = null;
+      }
+      activeRunner.running = false;
+      activeRunner.pid = null;
+      activeRunner.last_exit_code = typeof code === 'number' ? code : 1;
+      broadcast('runner_state', { active_runner: getActiveRunnerSnapshot() });
+      broadcast('state_changed', { reason: 'runner_exited', action, exit_code: activeRunner.last_exit_code });
+    };
+
+    if (child && typeof child.on === 'function') {
+      child.on('exit', (code) => finalize(code));
+      child.on('close', (code) => finalize(code));
+      child.on('error', (err) => {
+        appendRunnerLog('stderr', `Runner error: ${err?.message || String(err)}`);
+        finalize(1);
+      });
+    }
+    return getActiveRunnerSnapshot();
+  }
 
   function broadcast(event, data = {}) {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -682,6 +822,7 @@ export async function startDashboardServer({
           rateTelemetry,
           controlQueue,
           simplifyStatus: latestSimplifyStatus,
+          activeRunner: getActiveRunnerSnapshot(),
         }));
         return;
       }
@@ -844,6 +985,7 @@ export async function startDashboardServer({
       }
 
       if (method === 'GET' && pathname === '/api/control/poll') {
+        lastControlPollAt = Date.now();
         const peek = reqUrl.searchParams.get('peek') === '1';
         const controls = peek ? [...controlQueue] : controlQueue.splice(0, controlQueue.length);
         if (!peek && controls.length > 0) {
@@ -860,6 +1002,20 @@ export async function startDashboardServer({
           sendJson(res, 400, { error: `Unsupported control action "${action}"` });
           return;
         }
+        const runnerArgs = buildRunnerArgs(action, resolvedPilotDir);
+        const externalPollerActive = (Date.now() - lastControlPollAt) <= 15000 && body?.mode !== 'spawn';
+        if (runnerArgs && enableManagedRunner !== false && body?.mode !== 'queue' && !externalPollerActive) {
+          if (activeRunner.running) {
+            sendJson(res, 409, {
+              error: 'executor_already_running',
+              active_runner: getActiveRunnerSnapshot(),
+            });
+            return;
+          }
+          const snapshot = startManagedRunner(action, runnerArgs);
+          sendJson(res, 200, { ok: true, mode: 'spawned', active_runner: snapshot });
+          return;
+        }
         const item = {
           id: randomUUID(),
           action,
@@ -872,6 +1028,51 @@ export async function startDashboardServer({
         broadcast('control_queued', { control: item });
         broadcast('state_changed', { reason: 'control_queued', action: item.action, id: item.id });
         sendJson(res, 201, { ok: true, control: item });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/runner/stop') {
+        let stopped = false;
+        if (activeChild && activeRunner.running) {
+          stopped = true;
+          try {
+            if (typeof activeChild.kill === 'function') {
+              activeChild.kill('SIGTERM');
+            }
+          } catch {}
+          activeRunner.running = false;
+          activeRunner.pid = null;
+          activeChild = null;
+          broadcast('runner_state', { active_runner: getActiveRunnerSnapshot() });
+          broadcast('state_changed', { reason: 'runner_stopped' });
+        }
+        sendJson(res, 200, { ok: true, stopped, active_runner: getActiveRunnerSnapshot() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/evolve/promote') {
+        const body = await readJsonBody(req);
+        const site = String(body?.site || '').trim();
+        if (!RUNNER_SITE_RE.test(site)) {
+          sendJson(res, 400, { error: 'Invalid site identifier' });
+          return;
+        }
+        const apply = body?.apply === undefined ? true : Boolean(body.apply);
+        const dbPath = join(resolvedPilotDir, 'autoapply.db');
+        let store = null;
+        try {
+          store = openAutoApplyStore(dbPath);
+          const report = await runnerPromoteFn({ site, store, apply });
+          broadcast('state_changed', { reason: 'playbook_promoted', site, status: report?.status ?? null });
+          sendJson(res, 200, {
+            ok: report?.status === 'promoted' || report?.status === 'eligible_dry_run',
+            report,
+          });
+        } finally {
+          try {
+            store?.close?.();
+          } catch {}
+        }
         return;
       }
 
@@ -1214,3 +1415,5 @@ export async function startDashboardServer({
 
   return { server, url, port: actualPort, close, handoverStore };
 }
+
+export const createDashboardServer = startDashboardServer;
