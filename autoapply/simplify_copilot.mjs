@@ -204,16 +204,23 @@ async function inspectSimplifyInDom(pageOrFrame) {
       }
     }
 
+    const overlayPresent = Boolean(
+      detected ||
+      document.querySelector(`[id*="simplify" i], [class*="simplify" i], [data-simplify], iframe[src*="simplify"], iframe[src*="${extensionId}"]`),
+    );
+
     return {
-      detected,
+      detected: detected || overlayPresent,
+      overlayPresent,
       hasAutofillButton,
       hasLauncher,
-      location,
+      location: location || (overlayPresent ? 'light_dom' : null),
       triggerLabel,
       hasSimplifyIframe,
     };
   }, SIMPLIFY_EXTENSION_ID).catch(() => ({
     detected: false,
+    overlayPresent: false,
     hasAutofillButton: false,
     hasLauncher: false,
     location: null,
@@ -323,6 +330,7 @@ export async function detectSimplifyCopilot(page) {
 
   return {
     detected,
+    overlayPresent: Boolean(detected || dom.overlayPresent),
     ready: Boolean(hasAutofillButton || hasLauncher),
     hasAutofillButton,
     hasLauncher,
