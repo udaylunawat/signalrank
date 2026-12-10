@@ -394,7 +394,9 @@ export async function executeUnifiedTarget({
           capture,
           benchmark,
           command: tier1Command,
-          requestHandover,
+          requestHandover: (destSite === 'workday' && command.nonBlockingAssisted === true)
+            ? undefined
+            : requestHandover,
           rateGovernor,
         });
       } else {
@@ -727,16 +729,26 @@ export async function discoverPortalJobs({
       feedUrlsToScan.push(ledger?.discovery?.[site]?.feed_url || config.feedUrl);
     }
     if (site === 'hirist' && !searchUrl) {
-      // Real hirist.com/search?q=... routes frequently hang; /jobfeed (+ page 2) is fast and profile-matched.
-      // Only include search combos when explicitly requested via single query without a broad campaign matrix.
+      // Real hirist.com/search?q=... routes frequently hang; /jobfeed (+ page 2) and QA category feed are fast.
       try {
         const p2 = new URL(ledger?.discovery?.hirist?.feed_url || config.feedUrl);
         p2.searchParams.set('page', '2');
         const p2Str = p2.toString();
         if (!feedUrlsToScan.includes(p2Str)) feedUrlsToScan.push(p2Str);
       } catch {}
+      if (Array.isArray(queries) && queries.length > 0) {
+        const extraHiristFeeds = [
+          'https://www.hirist.tech/c/qa-testing-jobs.html',
+          'https://www.hirist.tech/c/qa-testing-jobs.html?page=2',
+          'https://www.hirist.tech/c/qa-testing-jobs.html?page=3',
+        ];
+        for (const extra of extraHiristFeeds) {
+          if (!feedUrlsToScan.includes(extra)) feedUrlsToScan.push(extra);
+        }
+      }
     } else {
-      for (const combo of searchCombos) {
+      const effectiveCombos = site === 'cutshort' ? searchCombos.slice(0, 3) : searchCombos;
+      for (const combo of effectiveCombos) {
         const baseFeed = buildDiscoveryFeedUrl(site, {
           searchUrl,
           query: combo.query,

@@ -369,11 +369,14 @@ async function completeHiristScreeningForm({
   }
 
   const fallbackBtn = page.locator('button[type="submit"], input[type="submit"]').filter({ visible: true }).first();
-  await fallbackBtn.scrollIntoViewIfNeeded().catch(() => {});
+  if (await fallbackBtn.count() === 0) {
+    throw Error('hirist_screening_submit_button_missing');
+  }
+  await fallbackBtn.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => {});
   try {
     await fallbackBtn.click({ timeout: 2500, noWaitAfter: true });
   } catch {
-    await fallbackBtn.evaluate(el => el.click());
+    await fallbackBtn.evaluate(el => el.click(), null, { timeout: 1500 }).catch(() => null);
   }
   return filledCount;
 }

@@ -826,6 +826,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               allowMixedProfile: Boolean(flags['allow-mixed-profile']),
               allowIncompleteOnboarding: Boolean(flags['allow-incomplete-onboarding']),
               profile_accuracy_user_confirmed: Boolean(flags['allow-incomplete-onboarding']),
+              skipDashboardResumeUpload: flags['force-resume-upload'] ? false : Boolean(flags['skip-dashboard-resume-upload'] ?? (target.site === 'cutshort')),
               allowLoopback: Boolean(flags['allow-loopback']),
               allowLoopbackTargets: Boolean(flags['allow-loopback']),
             },
