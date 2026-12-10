@@ -68,11 +68,11 @@ async function waitForApplyOutcome(page, { includeAllJobsRedirect = false, inclu
     if (/\/profile\/matches\/|view=survey/i.test(location.href)) return 'survey_redirect';
     if (checkAllJobs && /\/profile\/all-jobs/i.test(location.href)) return 'all_jobs_redirect';
     const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
-    if (/application(?: has been)? submitted|successfully applied|you have applied|application sent|message sent|applied successfully/i.test(text)) {
+    if (/application(?: has been)? submitted|successfully applied|you have applied|application sent|message sent|applied successfully|already applied|view conversation/i.test(text)) {
       return 'confirmed_text';
     }
     const appliedBtn = [...document.querySelectorAll('button, [role="button"]')]
-      .find(b => /^applied$/i.test((b.innerText ?? '').trim()));
+      .find(b => /^(?:already )?applied$/i.test((b.innerText ?? '').trim()));
     if (appliedBtn) return 'applied_button';
     if (checkModal && document.querySelector('[role="dialog"], [class*="modal"], #modal__content')) return 'modal_opened';
     return false;
@@ -92,11 +92,11 @@ async function waitForPostSaveOutcome(page, preSaveUrl, {
     if (/\/(?:login|sign[-_]?in|signup|register|auth|otp)\b/i.test(location.pathname)) return 'auth_redirect';
     if (/\/profile\/matches\/|view=survey/i.test(location.href)) return 'survey_redirect';
     const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
-    if (/application(?: has been)? submitted|successfully applied|you have applied|application sent|message sent|applied successfully/i.test(text)) {
+    if (/application(?: has been)? submitted|successfully applied|you have applied|application sent|message sent|applied successfully|already applied|view conversation/i.test(text)) {
       return 'confirmed_text';
     }
     const appliedBtn = [...document.querySelectorAll('button, [role="button"]')]
-      .find(b => /^applied$/i.test((b.innerText ?? '').trim()));
+      .find(b => /^(?:already )?applied$/i.test((b.innerText ?? '').trim()));
     if (appliedBtn) return 'applied_button';
     if (location.href !== initialUrl) return 'post_save_redirect';
     const dialogVisible = [...document.querySelectorAll('[role="dialog"], #modal__content')]

@@ -975,6 +975,13 @@ export async function run({
           await page.locator('input[type="password"]').count() > 0) {
         throw Error('Naukri login or setup is required');
       }
+      // Wait briefly for Naukri's React SPA to hydrate profile name/email after Resume headline renders.
+      await page.waitForFunction(() => {
+        const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
+        if (text.includes('@')) return true;
+        const nameEl = document.querySelector('[class*="fullname"], [class*="name"], .txt-col');
+        return Boolean(nameEl && (nameEl.textContent ?? '').trim().length > 0);
+      }, null, { timeout: 4000 }).catch(() => null);
       const bodyText = normalize(await page.locator('body').innerText());
       observedProfile = await detectObservedProfile(page);
       profileMatchesLedger = bodyText.includes(ledger.candidate) &&
@@ -1042,6 +1049,14 @@ export async function run({
         needsIdentityFallback = true;
         return;
       }
+      await page.waitForFunction(() => {
+        if (document.querySelector('#apply-button, #company-site-button, [class*="jd-header"], [class*="job-desc"]')) {
+          return true;
+        }
+        const h1 = document.querySelector('h1');
+        const main = document.querySelector('main, [role="main"]');
+        return Boolean(h1 && (h1.textContent ?? '').trim().length > 0 && main && (main.textContent ?? '').trim().length > 40);
+      }, null, { timeout: 3000 }).catch(() => null);
       classification = await inspectJob(page, job, command.expectedTitle);
       evidence.classification = classification;
     });
@@ -1050,12 +1065,33 @@ export async function run({
       await benchmark.measure('naukri.job_preflight_recheck', async () => {
         await rateGovernor?.waitIfCoolingDown?.('naukri');
         await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await page.waitForFunction(() => {
+          if (document.querySelector('#apply-button, #company-site-button, [class*="jd-header"], [class*="job-desc"]')) {
+            return true;
+          }
+          const h1 = document.querySelector('h1');
+          const main = document.querySelector('main, [role="main"]');
+          return Boolean(h1 && (h1.textContent ?? '').trim().length > 0 && main && (main.textContent ?? '').trim().length > 40);
+        }, null, { timeout: 3000 }).catch(() => null);
         classification = await inspectJob(page, job, command.expectedTitle);
         evidence.classification = classification;
       });
     }
+    const jdBodyText = await page.evaluate(() => {
+      const jdEl = document.querySelector('[class*="jd-header"], [class*="job-desc"], main, [role="main"]');
+      if (jdEl) {
+        return (jdEl.innerText ?? '').replace(/\s+/g, ' ').trim();
+      }
+      const clone = document.body?.cloneNode(true);
+      if (!clone) return '';
+      for (const el of clone.querySelectorAll('[role="dialog"], [class*="modal"], [class*="job-alert"], [class*="alert-popup"]')) {
+        el.remove();
+      }
+      return (clone.innerText ?? '').replace(/\s+/g, ' ').trim();
+    }).catch(() => '');
     evidence.suitability = await assertPageJobSuitability(page, {
       site: 'naukri', expectedTitle: command.expectedTitle, ledger, command,
+      ...(jdBodyText ? { pageText: jdBodyText } : {}),
     });
     evidence.job_capture = await capture(page, 'naukri-job-preflight');
 

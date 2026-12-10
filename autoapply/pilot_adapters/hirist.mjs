@@ -380,10 +380,18 @@ export async function run({
         }
       };
       await Promise.all([
-        page.waitForURL(url => isHostAllowedForSite('hirist', url.hostname) &&
-          ((url.pathname === '/job/applied' && url.searchParams.get('jobId') === job.posting_id) ||
-           new RegExp(`^/job/${job.posting_id}/screening/?$`, 'i').test(url.pathname)),
-        { timeout: 30000 }),
+        page.waitForFunction(({ postingId }) => {
+          const url = new URL(location.href);
+          if (url.pathname === '/job/applied' && url.searchParams.get('jobId') === postingId) return 'applied_url';
+          if (new RegExp(`^/job/${postingId}/screening/?$`, 'i').test(url.pathname)) return 'screening_url';
+          const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
+          if (/successfully applied|application(?: has been)? submitted|you have applied/i.test(text)) return 'confirmed_text';
+          const appliedBtn = [...document.querySelectorAll('button, [role="button"]')]
+            .find(b => /^(?:already )?applied$/i.test((b.innerText ?? '').trim()) &&
+              (b.offsetParent !== null || b.getBoundingClientRect().height > 0));
+          if (appliedBtn) return 'applied_button';
+          return false;
+        }, { postingId: job.posting_id }, { timeout: 30000 }),
         clickApply(),
       ]);
       if (/\/screening\/?$/i.test(new URL(page.url()).pathname)) {
@@ -413,7 +421,19 @@ export async function run({
           throw Error('Hirist job redirected to recruiter screening questionnaire; explicit screening answers required');
         }
       }
-      await page.getByText(successMessage, { exact: false }).waitFor({ state: 'visible', timeout: 30000 });
+      const confirmedByText = await page.getByText(successMessage, { exact: false }).isVisible().catch(() => false);
+      if (!confirmedByText) {
+        const confirmedAlt = await page.waitForFunction(() => {
+          const text = document.body?.innerText?.replace(/\s+/g, ' ') ?? '';
+          if (/successfully applied|application(?: has been)? submitted|you have applied/i.test(text)) return true;
+          return [...document.querySelectorAll('button, [role="button"]')]
+            .some(b => /^(?:already )?applied$/i.test((b.innerText ?? '').trim()) &&
+              (b.offsetParent !== null || b.getBoundingClientRect().height > 0));
+        }, null, { timeout: 10000 }).catch(() => null);
+        if (!confirmedAlt) {
+          throw Error('Timed out waiting for Hirist application confirmation');
+        }
+      }
       evidence.confirmation = { url: page.url(), text: successMessage, observed_at: new Date().toISOString() };
       rateGovernor?.recordSuccess?.('hirist');
     });
@@ -448,6 +468,14 @@ export async function run({
       evidence.failure_capture = await capture(page, 'hirist-failure').catch(() => null);
       evidence.status = 'unconfirmed';
       evidence.error_type = error.name;
+      const msg = String(error?.message ?? '');
+      evidence.failure_reason = /screening/i.test(msg)
+        ? 'screening_required'
+        : /timed out|timeout/i.test(msg) || error?.name === 'TimeoutError'
+          ? 'confirmation_timeout'
+          : /login|auth|otp/i.test(msg)
+            ? 'auth_required'
+            : 'unconfirmed_error';
       evidence.observed_url = page.url();
       evidence.failed_at = new Date().toISOString();
       const evidencePath = writeEvidence(ledgerPath, attempt, evidence);
