@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -8,7 +8,9 @@ import {
   getDedicatedProfileDir,
   getDedicatedChromeStatus,
   launchDedicatedChrome,
+  readDedicatedBrowserMeta,
   resolveChromeExecutable,
+  resolveEffectiveCdpUrl,
   stopDedicatedChrome,
 } from '../autoapply/browser_config.mjs';
 import { runCli } from '../.agents/skills/autoapply/bin/apply.mjs';
@@ -229,6 +231,81 @@ test('apply.mjs browser start|status|stop delegates to injected deps', async () 
     assert.equal(JSON.parse(output).status, 'stopped');
   } finally {
     process.stdout.write = origWrite;
+    rmSync(pilotDir, { recursive: true, force: true });
+  }
+});
+
+test('launchDedicatedChrome auto-falls back from 9222 (chrome_136_ws_only) to 9223 and persists port 9223', async () => {
+  const pilotDir = makeTempPilotDir();
+  try {
+    let spawnCall = null;
+    const probedUrls = [];
+    const result = await launchDedicatedChrome({
+      pilotDir,
+      port: 9222,
+      executablePath: '/mock/chrome',
+      spawnFn: (exe, args, opts) => {
+        spawnCall = { exe, args, opts };
+        return { pid: 51515, unref: () => {} };
+      },
+      checkCdpFn: async url => {
+        probedUrls.push(url);
+        if (url === 'http://127.0.0.1:9222') {
+          return { reachable: true, mode: 'chrome_136_ws_only' };
+        }
+        if (url === 'http://127.0.0.1:9223') {
+          return probedUrls.filter(u => u === url).length === 1
+            ? { reachable: false, mode: 'unreachable' }
+            : { reachable: true, mode: 'cdp_http' };
+        }
+        return { reachable: false, mode: 'unreachable' };
+      },
+      probeSimplifyFn: async () => ({ installed: false, activeInCdp: false }),
+      waitMs: 500,
+    });
+
+    assert.equal(result.status, 'launched');
+    assert.equal(result.port, 9223);
+    assert.equal(result.port_fallback_reason, 'port_9222_occupied_by_chrome_136_ws_only');
+    assert.ok(spawnCall.args.includes('--remote-debugging-port=9223'));
+
+    const meta = readDedicatedBrowserMeta(pilotDir);
+    assert.equal(meta?.port, 9223);
+    assert.equal(meta?.pid, 51515);
+  } finally {
+    rmSync(pilotDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveEffectiveCdpUrl prioritizes explicit URL, then alive dedicated profile, then default', () => {
+  const pilotDir = makeTempPilotDir();
+  try {
+    assert.deepEqual(
+      resolveEffectiveCdpUrl({ pilotDir, explicitCdpUrl: 'http://127.0.0.1:9555' }),
+      { cdpUrl: 'http://127.0.0.1:9555', source: 'explicit', managedPort: null },
+    );
+
+    assert.deepEqual(
+      resolveEffectiveCdpUrl({ pilotDir }),
+      { cdpUrl: 'ws://127.0.0.1:9222/devtools/browser', source: 'default', managedPort: null },
+    );
+
+    mkdirSync(getDedicatedProfileDir(pilotDir), { recursive: true });
+    writeFileSync(
+      getDedicatedBrowserMetaPath(pilotDir),
+      JSON.stringify({ pid: 62626, port: 9223 }),
+    );
+
+    assert.deepEqual(
+      resolveEffectiveCdpUrl({ pilotDir, isPidAliveFn: pid => pid === 62626 }),
+      { cdpUrl: 'http://127.0.0.1:9223', source: 'dedicated_profile', managedPort: 9223, pid: 62626 },
+    );
+
+    assert.deepEqual(
+      resolveEffectiveCdpUrl({ pilotDir, isPidAliveFn: () => false }),
+      { cdpUrl: 'ws://127.0.0.1:9222/devtools/browser', source: 'default', managedPort: null },
+    );
+  } finally {
     rmSync(pilotDir, { recursive: true, force: true });
   }
 });

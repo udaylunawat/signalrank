@@ -156,13 +156,38 @@ function defaultIsPidAlive(pid){
  }
 }
 
-function readDedicatedBrowserMeta(metaPath){
+export function readDedicatedBrowserMeta(pilotDir){
+ if(!pilotDir)return null;
+ const metaPath=getDedicatedBrowserMetaPath(pilotDir);
  if(!existsSync(metaPath))return null;
  try{
   return JSON.parse(readFileSync(metaPath,'utf8'));
  }catch{
   return null;
  }
+}
+
+export function resolveEffectiveCdpUrl({
+ pilotDir,
+ explicitCdpUrl=null,
+ defaultCdpUrl='ws://127.0.0.1:9222/devtools/browser',
+ isPidAliveFn=defaultIsPidAlive,
+}={}){
+ if(typeof explicitCdpUrl==='string'&&explicitCdpUrl.trim().length>0){
+  return {cdpUrl:explicitCdpUrl,source:'explicit',managedPort:null};
+ }
+ const meta=readDedicatedBrowserMeta(pilotDir);
+ const hasValidPort=typeof meta?.port==='number'&&Number.isFinite(meta.port)&&meta.port>0;
+ const pid=Number.isInteger(meta?.pid)?meta.pid:null;
+ if(hasValidPort&&pid!==null&&isPidAliveFn(pid)){
+  return {
+   cdpUrl:`http://127.0.0.1:${meta.port}`,
+   source:'dedicated_profile',
+   managedPort:meta.port,
+   pid,
+  };
+ }
+ return {cdpUrl:defaultCdpUrl,source:'default',managedPort:null};
 }
 
 export async function getDedicatedChromeStatus({
@@ -173,8 +198,7 @@ export async function getDedicatedChromeStatus({
  isPidAliveFn=defaultIsPidAlive,
 }={}){
  const profileDir=getDedicatedProfileDir(pilotDir);
- const metaPath=getDedicatedBrowserMetaPath(pilotDir);
- const meta=readDedicatedBrowserMeta(metaPath);
+ const meta=readDedicatedBrowserMeta(pilotDir);
  const pid=Number.isInteger(meta?.pid)?meta.pid:null;
  const pidAlive=pid!==null?Boolean(isPidAliveFn(pid)):false;
  const cdp=checkCdpFn
@@ -198,6 +222,7 @@ export async function getDedicatedChromeStatus({
 export async function launchDedicatedChrome({
  pilotDir,
  port=9222,
+ autoFallbackPort=true,
  executablePath,
  platform=process.platform,
  env=process.env,
@@ -210,11 +235,13 @@ export async function launchDedicatedChrome({
  const profileDir=getDedicatedProfileDir(pilotDir);
  mkdirSync(profileDir,{recursive:true,mode:0o700});
  chmodSync(profileDir,0o700);
- const cdpUrl=`ws://127.0.0.1:${port}/devtools/browser`;
+ let selectedPort=port;
+ let portFallbackReason=null;
 
  if(checkCdpFn){
   const existingCdp=await checkCdpFn(`http://127.0.0.1:${port}`);
   if(existingCdp?.reachable&&existingCdp?.mode==='cdp_http'){
+   const cdpUrl=`ws://127.0.0.1:${port}/devtools/browser`;
    const simplifyCopilot=probeSimplifyFn
     ?await probeSimplifyFn({cdpUrl,timeoutMs:1200})
     :{installed:false,activeInCdp:false};
@@ -227,15 +254,41 @@ export async function launchDedicatedChrome({
     approval_prompt_expected:false,
    };
   }
+  if(existingCdp?.reachable&&existingCdp?.mode==='chrome_136_ws_only'&&autoFallbackPort!==false){
+   for(let offset=1;offset<=10;offset+=1){
+    const candidatePort=port+offset;
+    const probe=await checkCdpFn(`http://127.0.0.1:${candidatePort}`);
+    if(probe?.reachable&&probe?.mode==='cdp_http'){
+     const candidateCdpUrl=`ws://127.0.0.1:${candidatePort}/devtools/browser`;
+     const simplifyCopilot=probeSimplifyFn
+      ?await probeSimplifyFn({cdpUrl:candidateCdpUrl,timeoutMs:1200})
+      :{installed:false,activeInCdp:false};
+     return {
+      status:'already_running',
+      port:candidatePort,
+      profile_dir:profileDir,
+      cdp:probe,
+      simplify_copilot:simplifyCopilot,
+      approval_prompt_expected:false,
+     };
+    }
+    if(!probe?.reachable){
+     selectedPort=candidatePort;
+     portFallbackReason=`port_${port}_occupied_by_chrome_136_ws_only`;
+     break;
+    }
+   }
+  }
  }
 
+ const cdpUrl=`ws://127.0.0.1:${selectedPort}/devtools/browser`;
  const resolvedExe=executablePath||resolveChromeExecutable({platform,env,pathExists});
  if(!resolvedExe){
   throw new Error('Chrome executable not found. Set AUTOAPPLY_CHROME_PATH or install Google Chrome/Chromium.');
  }
 
  const args=[
-  `--remote-debugging-port=${port}`,
+  `--remote-debugging-port=${selectedPort}`,
   `--user-data-dir=${profileDir}`,
   '--no-first-run',
   '--no-default-browser-check',
@@ -245,7 +298,7 @@ export async function launchDedicatedChrome({
 
  const meta={
   pid:child?.pid??null,
-  port,
+  port:selectedPort,
   profile_dir:profileDir,
   executable:resolvedExe,
   started_at:new Date().toISOString(),
@@ -257,7 +310,7 @@ export async function launchDedicatedChrome({
  if(checkCdpFn){
   const deadline=Date.now()+Math.max(0,Number(waitMs)||0);
   do{
-   cdp=await checkCdpFn(`http://127.0.0.1:${port}`);
+   cdp=await checkCdpFn(`http://127.0.0.1:${selectedPort}`);
    if(cdp?.reachable)break;
    if(Date.now()>=deadline)break;
    await new Promise(r=>setTimeout(r,200));
@@ -271,13 +324,16 @@ export async function launchDedicatedChrome({
  const result={
   status:'launched',
   pid:meta.pid,
-  port,
+  port:selectedPort,
   profile_dir:profileDir,
   executable:resolvedExe,
   cdp,
   simplify_copilot:simplifyCopilot,
   approval_prompt_expected:cdp?.mode==='chrome_136_ws_only',
  };
+ if(portFallbackReason){
+  result.port_fallback_reason=portFallbackReason;
+ }
  if(!simplifyCopilot?.installed&&!simplifyCopilot?.activeInCdp){
   result.one_time_setup_steps=[
    'In the newly opened AutoApply Chrome window, install the Simplify Copilot extension from the Chrome Web Store.',
@@ -289,7 +345,7 @@ export async function launchDedicatedChrome({
 
 export function stopDedicatedChrome({pilotDir,killFn=process.kill,isPidAliveFn=defaultIsPidAlive}={}){
  const metaPath=getDedicatedBrowserMetaPath(pilotDir);
- const meta=readDedicatedBrowserMeta(metaPath);
+ const meta=readDedicatedBrowserMeta(pilotDir);
  const pid=Number.isInteger(meta?.pid)?meta.pid:null;
  let status='not_running';
  if(pid!==null&&isPidAliveFn(pid)){
