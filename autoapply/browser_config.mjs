@@ -1,6 +1,7 @@
-import {existsSync,readdirSync} from 'node:fs';
+import {chmodSync,existsSync,mkdirSync,readdirSync,readFileSync,unlinkSync,writeFileSync} from 'node:fs';
+import {spawn} from 'node:child_process';
 import {homedir} from 'node:os';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
 
 export const SIMPLIFY_EXTENSION_ID='pbanhockgagggenencehbnadejlgchfc';
 
@@ -101,4 +102,208 @@ export function naukriState(state){
   cookies:state.cookies.filter(cookie=>domainAllowed(cookie.domain)),
   origins:state.origins.filter(origin=>{try{const url=new URL(origin.origin);return url.protocol==='https:'&&domainAllowed(url.hostname);}catch{return false;}})
  };
+}
+
+
+export function resolveChromeExecutable({platform=process.platform,env=process.env,pathExists=existsSync}={}){
+ const envPath=String(env?.AUTOAPPLY_CHROME_PATH??'').trim();
+ if(envPath&&pathExists(envPath))return envPath;
+ let candidates=[];
+ if(platform==='darwin'){
+  candidates=[
+   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+   '/Applications/Chromium.app/Contents/MacOS/Chromium',
+   '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+  ];
+ }else if(platform==='win32'){
+  const pf=env?.PROGRAMFILES||'C:\\Program Files';
+  const pf86=env?.['PROGRAMFILES(X86)']||'C:\\Program Files (x86)';
+  const local=env?.LOCALAPPDATA||join(homedir(),'AppData','Local');
+  candidates=[
+   join(pf,'Google','Chrome','Application','chrome.exe'),
+   join(pf86,'Google','Chrome','Application','chrome.exe'),
+   join(local,'Google','Chrome','Application','chrome.exe'),
+  ];
+ }else{
+  candidates=[
+   '/usr/bin/google-chrome',
+   '/usr/bin/google-chrome-stable',
+   '/usr/bin/chromium',
+   '/usr/bin/chromium-browser',
+  ];
+ }
+ for(const candidate of candidates){
+  if(pathExists(candidate))return candidate;
+ }
+ return null;
+}
+
+export function getDedicatedProfileDir(pilotDir){
+ return join(resolve(pilotDir),'chrome-profile');
+}
+
+export function getDedicatedBrowserMetaPath(pilotDir){
+ return join(getDedicatedProfileDir(pilotDir),'.autoapply-browser.json');
+}
+
+function defaultIsPidAlive(pid){
+ if(!Number.isInteger(pid)||pid<=0)return false;
+ try{
+  process.kill(pid,0);
+  return true;
+ }catch(err){
+  return err?.code==='EPERM';
+ }
+}
+
+function readDedicatedBrowserMeta(metaPath){
+ if(!existsSync(metaPath))return null;
+ try{
+  return JSON.parse(readFileSync(metaPath,'utf8'));
+ }catch{
+  return null;
+ }
+}
+
+export async function getDedicatedChromeStatus({
+ pilotDir,
+ port=9222,
+ checkCdpFn,
+ probeSimplifyFn,
+ isPidAliveFn=defaultIsPidAlive,
+}={}){
+ const profileDir=getDedicatedProfileDir(pilotDir);
+ const metaPath=getDedicatedBrowserMetaPath(pilotDir);
+ const meta=readDedicatedBrowserMeta(metaPath);
+ const pid=Number.isInteger(meta?.pid)?meta.pid:null;
+ const pidAlive=pid!==null?Boolean(isPidAliveFn(pid)):false;
+ const cdp=checkCdpFn
+  ?await checkCdpFn(`http://127.0.0.1:${port}`)
+  :{reachable:false,mode:'unreachable'};
+ const simplifyCopilot=probeSimplifyFn
+  ?await probeSimplifyFn({cdpUrl:`ws://127.0.0.1:${port}/devtools/browser`,timeoutMs:1200})
+  :{installed:false,activeInCdp:false};
+ const running=Boolean(cdp?.reachable)||pidAlive;
+ return {
+  running,
+  pid:pidAlive?pid:null,
+  profile_dir:profileDir,
+  port,
+  cdp,
+  simplify_copilot:simplifyCopilot,
+  approval_prompt_expected:cdp?.mode==='chrome_136_ws_only',
+ };
+}
+
+export async function launchDedicatedChrome({
+ pilotDir,
+ port=9222,
+ executablePath,
+ platform=process.platform,
+ env=process.env,
+ pathExists=existsSync,
+ spawnFn=spawn,
+ checkCdpFn,
+ probeSimplifyFn,
+ waitMs=8000,
+}={}){
+ const profileDir=getDedicatedProfileDir(pilotDir);
+ mkdirSync(profileDir,{recursive:true,mode:0o700});
+ chmodSync(profileDir,0o700);
+ const cdpUrl=`ws://127.0.0.1:${port}/devtools/browser`;
+
+ if(checkCdpFn){
+  const existingCdp=await checkCdpFn(`http://127.0.0.1:${port}`);
+  if(existingCdp?.reachable&&existingCdp?.mode==='cdp_http'){
+   const simplifyCopilot=probeSimplifyFn
+    ?await probeSimplifyFn({cdpUrl,timeoutMs:1200})
+    :{installed:false,activeInCdp:false};
+   return {
+    status:'already_running',
+    port,
+    profile_dir:profileDir,
+    cdp:existingCdp,
+    simplify_copilot:simplifyCopilot,
+    approval_prompt_expected:false,
+   };
+  }
+ }
+
+ const resolvedExe=executablePath||resolveChromeExecutable({platform,env,pathExists});
+ if(!resolvedExe){
+  throw new Error('Chrome executable not found. Set AUTOAPPLY_CHROME_PATH or install Google Chrome/Chromium.');
+ }
+
+ const args=[
+  `--remote-debugging-port=${port}`,
+  `--user-data-dir=${profileDir}`,
+  '--no-first-run',
+  '--no-default-browser-check',
+ ];
+ const child=spawnFn(resolvedExe,args,{detached:true,stdio:'ignore'});
+ child?.unref?.();
+
+ const meta={
+  pid:child?.pid??null,
+  port,
+  profile_dir:profileDir,
+  executable:resolvedExe,
+  started_at:new Date().toISOString(),
+ };
+ const metaPath=getDedicatedBrowserMetaPath(pilotDir);
+ writeFileSync(metaPath,`${JSON.stringify(meta,null,2)}\n`,{mode:0o600});
+
+ let cdp={reachable:false,mode:'unreachable'};
+ if(checkCdpFn){
+  const deadline=Date.now()+Math.max(0,Number(waitMs)||0);
+  do{
+   cdp=await checkCdpFn(`http://127.0.0.1:${port}`);
+   if(cdp?.reachable)break;
+   if(Date.now()>=deadline)break;
+   await new Promise(r=>setTimeout(r,200));
+  }while(Date.now()<deadline);
+ }
+
+ const simplifyCopilot=probeSimplifyFn
+  ?await probeSimplifyFn({cdpUrl,timeoutMs:1200})
+  :{installed:false,activeInCdp:false};
+
+ const result={
+  status:'launched',
+  pid:meta.pid,
+  port,
+  profile_dir:profileDir,
+  executable:resolvedExe,
+  cdp,
+  simplify_copilot:simplifyCopilot,
+  approval_prompt_expected:cdp?.mode==='chrome_136_ws_only',
+ };
+ if(!simplifyCopilot?.installed&&!simplifyCopilot?.activeInCdp){
+  result.one_time_setup_steps=[
+   'In the newly opened AutoApply Chrome window, install the Simplify Copilot extension from the Chrome Web Store.',
+   'Sign in to your Simplify account and job portals (Naukri, LinkedIn, Greenhouse, etc.) once inside this dedicated profile.',
+  ];
+ }
+ return result;
+}
+
+export function stopDedicatedChrome({pilotDir,killFn=process.kill,isPidAliveFn=defaultIsPidAlive}={}){
+ const metaPath=getDedicatedBrowserMetaPath(pilotDir);
+ const meta=readDedicatedBrowserMeta(metaPath);
+ const pid=Number.isInteger(meta?.pid)?meta.pid:null;
+ let status='not_running';
+ if(pid!==null&&isPidAliveFn(pid)){
+  try{
+   killFn(pid,'SIGTERM');
+   status='stopped';
+  }catch(err){
+   if(err?.code!=='ESRCH')throw err;
+  }
+ }
+ if(existsSync(metaPath)){
+  try{
+   unlinkSync(metaPath);
+  }catch{}
+ }
+ return {status,pid};
 }

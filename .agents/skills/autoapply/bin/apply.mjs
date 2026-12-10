@@ -17,6 +17,11 @@ import {
   upsertSavedFormAnswersBatch,
 } from '../../../../autoapply/pilot_guard.mjs';
 import { PilotBenchmark } from '../../../../autoapply/pilot_benchmark.mjs';
+import {
+  getDedicatedChromeStatus,
+  launchDedicatedChrome,
+  stopDedicatedChrome,
+} from '../../../../autoapply/browser_config.mjs';
 import { readLedgerStatus } from '../../../../scripts/pilot_ledger.mjs';
 import {
   appendQueueItems,
@@ -54,6 +59,8 @@ const USAGE = `AutoApply Skill CLI (decoupled, deterministic, Simplify-first, Ha
 Usage:
   apply.mjs init --pilot-dir <dir> [--resume <pdf>] [--candidate "<name>"] [--email "<email>"]
   apply.mjs doctor --pilot-dir <dir> [--cdp-url <ws-url>]
+  apply.mjs browser start|stop|status --pilot-dir <dir> [--port <9222>]
+  apply.mjs migrate --pilot-dir <dir>
   apply.mjs go --pilot-dir <dir> [--url <url> [--title "<title>"] | --limit <n>] [--site <site>] [--execute --batch <id>] [--resume <pdf>] [--simplify-first | --no-simplify] [--allow-external-redirect | --native-only] [--allow-account-creation] [--attach-existing | --profile-dir <dir>] [--dashboard-url <http://127.0.0.1:4317>]
   apply.mjs queue add --pilot-dir <dir> --url <url> [--title "<title>"] [--site <site>] [--score <n>] [--source <src>]
   apply.mjs queue import --pilot-dir <dir> --file <jobs.jsonl|jobs.json>
@@ -354,7 +361,9 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
   if (ledgerExists && !resumeReady) recommendations.push('Provide a reviewed PDF via `--resume <pdf>` or `apply.mjs init --resume <pdf>`.');
   if (existsSync(lockPath)) recommendations.push('Ledger lock is active; wait for the running executor or inspect before retrying.');
   if (!cdp.reachable) recommendations.push('Start Chrome with `--remote-debugging-port=9222` so `apply.mjs go` auto-attaches with your Simplify Copilot extension.');
-  else if (!simplifyCopilot?.installed && !simplifyCopilot?.activeInCdp) {
+  else if (cdp.mode === 'chrome_136_ws_only') {
+    recommendations.push(`Chrome is running in \`chrome_136_ws_only\` mode (which triggers interactive approval prompts). Run \`apply.mjs browser start --pilot-dir ${pilotDir}\` for zero-prompt CDP + Simplify Copilot.`);
+  } else if (!simplifyCopilot?.installed && !simplifyCopilot?.activeInCdp) {
     recommendations.push('Install or enable the Simplify Copilot Chrome extension for fastest Simplify-first autofill (AutoApply will still fill 100% cleanly as fallback).');
   }
   if (pendingUnknownQuestions.length > 0) {
@@ -513,6 +522,49 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       cdpUrl: String(flags['cdp-url'] ?? env.AUTOAPPLY_CDP_URL ?? DEFAULT_CDP_URL),
       probeSimplify: probeSimplifyFn,
     });
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return 0;
+  }
+
+  if (cmd === 'browser') {
+    const { pilotDir } = resolvePilotPaths(flags, env);
+    const port = flags.port !== undefined ? Number(flags.port) : 9222;
+    const checkCdpFn = deps.checkCdpReachable ?? checkCdpReachable;
+    if (sub === 'start') {
+      const launchFn = deps.launchDedicatedChrome ?? launchDedicatedChrome;
+      const result = await launchFn({
+        pilotDir,
+        port,
+        checkCdpFn,
+        probeSimplifyFn,
+      });
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return 0;
+    }
+    if (sub === 'stop') {
+      const stopFn = deps.stopDedicatedChrome ?? stopDedicatedChrome;
+      const result = stopFn({ pilotDir });
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return 0;
+    }
+    if (sub === 'status') {
+      const statusFn = deps.getDedicatedChromeStatus ?? getDedicatedChromeStatus;
+      const result = await statusFn({
+        pilotDir,
+        port,
+        checkCdpFn,
+        probeSimplifyFn,
+      });
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return 0;
+    }
+    throw new Error(`Unknown browser subcommand: ${sub ?? '(missing)'}. Expected start, stop, or status.`);
+  }
+
+  if (cmd === 'migrate') {
+    const { pilotDir } = resolvePilotPaths(flags, env);
+    const { migratePilotDirToSqlite } = await import('../../../../autoapply/store.mjs');
+    const result = await migratePilotDirToSqlite(pilotDir);
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return 0;
   }
