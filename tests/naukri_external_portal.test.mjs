@@ -641,7 +641,7 @@ test('Naukri external redirect honors loopback opt-in, suitability filters, and 
 });
 
 test('Hirist, Cutshort, and Instahyre support external company portal handoffs and hardened screening/text handover', async t => {
-  const env = makeFixtureEnv(t);
+  const env = makeFixtureEnv(t, { candidate_facts: { experience_years: '8' } });
   let screeningCompleted = false;
   const { attach } = await startLoopbackRouter(t, url => {
     if (url.hostname === 'www.hirist.com' && url.pathname === '/myprofile') {
@@ -699,7 +699,7 @@ test('Hirist, Cutshort, and Instahyre support external company portal handoffs a
       return { body: '<p>Your application has been submitted successfully!</p>' };
     }
     if (url.hostname === 'www.hirist.com' && url.pathname === '/applied-jobs') {
-      return { body: '<table><tbody><tr><td>Hirist Screening Role</td><td>Applied/Sent</td><td><a href="/j/screening-role-1689002">View</a></td></tr></tbody></table>' };
+      return { body: '<table><tbody><tr><td>Hirist Screening Role</td><td>Applied/Sent</td><td><a href="/j/screening-role-1689002">View</a></td></tr><tr><td>Hirist AutoFill Screening Role</td><td>Applied/Sent</td><td><a href="/j/screening-role-1689003">View</a></td></tr></tbody></table>' };
     }
     if (url.hostname === 'cutshort.io' && url.pathname === '/profile/candidate-settings/profile') {
       return { body: '<input name="fullName" value="Asha Test" /><p>asha.test@example.invalid</p>' };
