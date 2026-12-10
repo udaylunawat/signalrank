@@ -637,6 +637,7 @@ export async function runPilot(config) {
     const bridge = await openApprovedCdpBridge(cdpUrl, {
       timeoutMs: 180000,
       allowedHosts,
+      allowOpenerPopups: Boolean(allowExternalRedirect || enableAts),
       log: announce,
     });
     try {

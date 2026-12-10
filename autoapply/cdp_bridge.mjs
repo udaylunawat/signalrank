@@ -209,7 +209,7 @@ export async function probeSimplifyExtension({
 
 export async function openApprovedCdpBridge(
   upstreamUrl,
-  { timeoutMs = 180000, probeTimeoutMs = 1500, allowedHosts = null, log = () => {} } = {},
+  { timeoutMs = 180000, probeTimeoutMs = 1500, allowedHosts = null, allowOpenerPopups = false, log = () => {} } = {},
 ) {
   const { WebSocketClient, WebSocketServer } = getWsBundle();
   const endpoint = assertLoopbackEndpoint(upstreamUrl);
@@ -238,6 +238,7 @@ export async function openApprovedCdpBridge(
   let handshakeActive = true;
   const inflight = new Map();
   const createdTargetIds = new Set();
+  const allowedRootTargetIds = new Set();
   const pendingCreateIds = new Set();
   const responsiveTargetIds = new Set();
   const unresponsiveTargetIds = new Set();
@@ -269,16 +270,47 @@ export async function openApprovedCdpBridge(
     });
   }
 
+  function isSafePopupUrl(rawUrl) {
+    const value = String(rawUrl ?? '').trim();
+    if (!value || value === 'about:blank') return true;
+    try {
+      const parsed = new URL(value);
+      if (parsed.username || parsed.password) return false;
+      return parsed.protocol === 'https:' || (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        loopbackHosts.has(parsed.hostname.toLowerCase())
+      );
+    } catch {
+      return false;
+    }
+  }
+
   function shouldAllowRootTarget(targetInfo) {
     if (!targetInfo) return false;
-    if (createdTargetIds.has(targetInfo.targetId)) return true;
+    if (createdTargetIds.has(targetInfo.targetId)) {
+      allowedRootTargetIds.add(targetInfo.targetId);
+      return true;
+    }
     if (targetInfo.type !== 'page') return false;
     if (pendingCreateIds.size > 0 && targetInfo.url === 'about:blank') {
       createdTargetIds.add(targetInfo.targetId);
+      allowedRootTargetIds.add(targetInfo.targetId);
+      return true;
+    }
+    if (
+      allowOpenerPopups &&
+      targetInfo.openerId &&
+      allowedRootTargetIds.has(targetInfo.openerId) &&
+      isSafePopupUrl(targetInfo.url)
+    ) {
+      createdTargetIds.add(targetInfo.targetId);
+      allowedRootTargetIds.add(targetInfo.targetId);
       return true;
     }
     if (!isAllowedPortalUrl(targetInfo.url, allowedHostSet)) return false;
-    return !unresponsiveTargetIds.has(targetInfo.targetId);
+    if (unresponsiveTargetIds.has(targetInfo.targetId)) return false;
+    allowedRootTargetIds.add(targetInfo.targetId);
+    return true;
   }
 
   upstream.on('message', raw => {
@@ -296,7 +328,10 @@ export async function openApprovedCdpBridge(
 
     if (msg.id !== undefined && pendingCreateIds.has(msg.id)) {
       pendingCreateIds.delete(msg.id);
-      if (msg.result?.targetId) createdTargetIds.add(msg.result.targetId);
+      if (msg.result?.targetId) {
+        createdTargetIds.add(msg.result.targetId);
+        allowedRootTargetIds.add(msg.result.targetId);
+      }
     }
 
     if (msg.id !== undefined && inflight.has(msg.id)) {

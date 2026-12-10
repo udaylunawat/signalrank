@@ -388,7 +388,7 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
   };
 }
 
-async function openBrowserContext(flags, { enableAts = false, autoAttach = false, extraHosts = [] } = {}) {
+async function openBrowserContext(flags, { enableAts = false, autoAttach = false, allowOpenerPopups = false, extraHosts = [] } = {}) {
   const { DEFAULT_ALLOWED_HOSTS, ATS_ALLOWED_HOSTS } = await loadPilotMod();
   const cdpUrl = String(flags['cdp-url'] ?? process.env.AUTOAPPLY_CDP_URL ?? DEFAULT_CDP_URL).trim();
   const profileDir = String(flags['profile-dir'] ?? process.env.AUTOAPPLY_PROFILE_DIR ?? '').trim();
@@ -421,6 +421,7 @@ async function openBrowserContext(flags, { enableAts = false, autoAttach = false
     const bridge = await openApprovedCdpBridge(connectWsUrl, {
       timeoutMs: 180000,
       allowedHosts,
+      allowOpenerPopups: Boolean(allowOpenerPopups),
     });
     try {
       const browser = await chromium.connectOverCDP(bridge.wsEndpoint, {
@@ -681,6 +682,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     const session = await openContextFn(flags, {
       enableAts: enableAtsForContext,
       autoAttach: isGo || !flags['profile-dir'],
+      allowOpenerPopups: allowExternalRedirect,
       extraHosts,
     });
     const results = [];

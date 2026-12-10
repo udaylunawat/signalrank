@@ -523,4 +523,87 @@ test('probeSimplifyExtension inspects loopback WS & HTTP CDP endpoints and rejec
   assert.equal(inspectSimplifyTargets([]).installed, false);
   assert.equal(normalizeAllowedHostRule('*.Workday.com'), '*.workday.com');
 });
+
+test('openApprovedCdpBridge allowOpenerPopups forwards external popups opened by allowed Naukri tabs while blocking unrelated tabs', async t => {
+  const upstreamServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise(resolve => upstreamServer.once('listening', resolve));
+  t.after(() => {
+    for (const sock of upstreamServer.clients ?? []) sock.terminate();
+    return new Promise(resolve => upstreamServer.close(() => resolve()));
+  });
+
+  const detached = [];
+  let upstreamSock = null;
+  upstreamServer.on('connection', sock => {
+    upstreamSock = sock;
+    sock.on('message', raw => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.method === 'Browser.getVersion') {
+        sock.send(JSON.stringify({ id: msg.id, result: { product: 'Chrome/159.0.0.0' } }));
+      } else if (msg.method === 'Target.getTargets') {
+        sock.send(JSON.stringify({
+          id: msg.id,
+          result: {
+            targetInfos: [{ targetId: 't-naukri', type: 'page', url: 'https://www.naukri.com/job-listings-test-123' }],
+          },
+        }));
+      } else if (msg.method === 'Target.attachToTarget') {
+        sock.send(JSON.stringify({ id: msg.id, result: { sessionId: `probe-${msg.params.targetId}` } }));
+      } else if (msg.method === 'Page.getFrameTree') {
+        sock.send(JSON.stringify({ id: msg.id, sessionId: msg.sessionId, result: { frameTree: {} } }));
+      } else if (msg.method === 'Target.detachFromTarget') {
+        detached.push(msg.params.sessionId);
+      }
+    });
+  });
+
+  const port = upstreamServer.address().port;
+  const bridge = await openApprovedCdpBridge(`ws://127.0.0.1:${port}/devtools/browser`, {
+    timeoutMs: 5000,
+    probeTimeoutMs: 100,
+    allowedHosts: ['www.naukri.com'],
+    allowOpenerPopups: true,
+  });
+  t.after(() => bridge.close());
+
+  const client = new WebSocketClient(bridge.wsEndpoint);
+  await new Promise(resolve => client.once('open', resolve));
+  t.after(() => client.close());
+
+  const received = [];
+  client.on('message', raw => received.push(JSON.parse(raw.toString('utf8'))));
+
+  // 1. Attach allowed Naukri tab first so its targetId enters allowedRootTargetIds
+  upstreamSock.send(JSON.stringify({
+    method: 'Target.attachedToTarget',
+    params: {
+      sessionId: 's-naukri',
+      targetInfo: { targetId: 't-naukri', type: 'page', url: 'https://www.naukri.com/job-listings-test-123' },
+    },
+  }));
+  // 2. Unrelated personal tab (no opener) must STILL be detached & hidden
+  upstreamSock.send(JSON.stringify({
+    method: 'Target.attachedToTarget',
+    params: {
+      sessionId: 's-personal',
+      targetInfo: { targetId: 't-personal', type: 'page', url: 'https://mail.google.com/mail/u/0/' },
+    },
+  }));
+  // 3. External company-portal popup spawned by t-naukri (even starting at about:blank or company domain) must be forwarded
+  upstreamSock.send(JSON.stringify({
+    method: 'Target.attachedToTarget',
+    params: {
+      sessionId: 's-company-popup',
+      targetInfo: { targetId: 't-company-popup', openerId: 't-naukri', type: 'page', url: 'https://careers.company-example.com/apply/1' },
+    },
+  }));
+
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const sessions = received.filter(m => m.method === 'Target.attachedToTarget').map(m => m.params.sessionId);
+  assert.ok(sessions.includes('s-naukri'));
+  assert.ok(sessions.includes('s-company-popup'));
+  assert.ok(!sessions.includes('s-personal'));
+  assert.ok(detached.includes('s-personal'));
+  assert.ok(!detached.includes('s-company-popup'));
+});
 });

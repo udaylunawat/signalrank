@@ -1197,6 +1197,67 @@ export async function resolveExternalPortalRedirect({
     timerId.unref?.();
   });
 
+  // Also observe first-party portal apply API responses in case Chrome's popup blocker
+  // suppresses window.open() after Naukri returns { redirectUrl / applyRedirectUrl / ... }.
+  let apiRedirectUrl = null;
+  let resolveApiRedirect = null;
+  const apiRedirectPromise = new Promise(resolveApi => { resolveApiRedirect = resolveApi; });
+  const REDIRECT_JSON_KEYS = ['redirectUrl', 'applyRedirectUrl', 'companySiteUrl', 'externalUrl', 'jdRedirectUrl', 'applyUrl', 'targetUrl', 'url'];
+  const extractRedirectUrlFromJson = (payload, depth = 0) => {
+    if (!payload || typeof payload !== 'object' || depth > 4) return null;
+    if (Array.isArray(payload)) {
+      for (const item of payload) {
+        const hit = extractRedirectUrlFromJson(item, depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    for (const key of REDIRECT_JSON_KEYS) {
+      const val = payload[key];
+      if (typeof val === 'string' && /^https?:\/\//i.test(val.trim())) {
+        const check = classifyExternalPortalUrl(val.trim(), { allowLoopback, sourceSite });
+        if (check.valid) return val.trim();
+      }
+    }
+    for (const val of Object.values(payload)) {
+      if (val && typeof val === 'object') {
+        const hit = extractRedirectUrlFromJson(val, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  const onResponse = async (resp) => {
+    if (apiRedirectUrl) return;
+    try {
+      const respUrl = resp.url();
+      const parsed = new URL(respUrl);
+      const fromPortal = !sourceSite || isHostAllowedForSite(sourceSite, parsed.hostname) || (allowLoopback && isLoopbackHost(parsed.hostname));
+      if (!fromPortal) return;
+      const loc = resp.headers?.()?.location;
+      if (loc && /^https?:\/\//i.test(loc)) {
+        const check = classifyExternalPortalUrl(loc, { allowLoopback, sourceSite });
+        if (check.valid) {
+          apiRedirectUrl = loc;
+          setTimeout(() => resolveApiRedirect?.({ kind: 'api_redirect', targetUrl: loc }), 1200).unref?.();
+          return;
+        }
+      }
+      const ct = String(resp.headers?.()?.['content-type'] ?? '');
+      if (!/json/i.test(ct)) return;
+      const body = await resp.json().catch(() => null);
+      const hit = extractRedirectUrlFromJson(body);
+      if (hit) {
+        apiRedirectUrl = hit;
+        // Grace delay so a real popup tab or same-tab navigation always wins first if allowed.
+        setTimeout(() => resolveApiRedirect?.({ kind: 'api_redirect', targetUrl: hit }), 1200).unref?.();
+      }
+    } catch {
+      // Ignore unreadable or aborted responses.
+    }
+  };
+  if (typeof page.on === 'function') page.on('response', onResponse);
+
   try {
     try {
       await targetLocator.click({ timeout: 1000, noWaitAfter: true });
@@ -1212,8 +1273,22 @@ export async function resolveExternalPortalRedirect({
     const winner = await Promise.race([
       popupPromise,
       sameTabPromise.then(res => res ?? new Promise(() => {})),
+      apiRedirectPromise,
       timeoutPromise,
     ]);
+
+    if (winner?.kind === 'api_redirect' && winner.targetUrl) {
+      const destination = classifyExternalPortalUrl(winner.targetUrl, { allowLoopback, sourceSite });
+      if (destination.valid) {
+        return buildHandoff({
+          targetUrl: winner.targetUrl,
+          destination,
+          popupOpened: false,
+          targetPage: null,
+          resolutionMethod: 'click_api_redirect',
+        });
+      }
+    }
 
     if (winner?.kind === 'popup' && winner.page) {
       const resolvedUrl = await waitForPageToLeavePortal(winner.page, {
@@ -1289,5 +1364,6 @@ export async function resolveExternalPortalRedirect({
   } finally {
     if (timerId) clearTimeout(timerId);
     popupCleanup?.();
+    if (typeof page.off === 'function') page.off('response', onResponse);
   }
 }
