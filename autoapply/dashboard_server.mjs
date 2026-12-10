@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ALLOWED_QA_SITES,
@@ -28,6 +28,7 @@ import {
   updateQueueItemStatus,
 } from '../.agents/skills/autoapply/scripts/queue.mjs';
 import { buildSummary } from '../scripts/benchmark_summary.mjs';
+import { openAutoApplyStore } from './store.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_UI_PATH = resolve(__dirname, 'dashboard_ui.html');
@@ -480,6 +481,26 @@ function buildOpenRouterCacheStats(entries) {
   };
 }
 
+export function readCrystallizationEconomics(pilotDir) {
+  const dbPath = join(pilotDir, 'autoapply.db');
+  if (!existsSync(dbPath)) {
+    return { available: false, economics: null, playbooks: [] };
+  }
+  const store = openAutoApplyStore(dbPath, { readonly: true });
+  try {
+    const economics = store.getCrystallizationEconomics();
+    const summary = store.getSummary();
+    const playbooks = store.db
+      .prepare(
+        'SELECT site, tier, success_streak, failure_count, demotion_reason, updated_at FROM playbooks ORDER BY failure_count DESC, updated_at DESC LIMIT 10',
+      )
+      .all();
+    return { available: true, economics, summary, playbooks };
+  } finally {
+    store.close();
+  }
+}
+
 function buildStatePayload({
   pilotDir,
   ledgerPath,
@@ -522,6 +543,7 @@ function buildStatePayload({
     pending_unknown_questions: Array.isArray(ledger.pending_unknown_questions) ? ledger.pending_unknown_questions : [],
     openrouter_fact_map_cache: openrouterCache,
     openrouter_cache_stats: buildOpenRouterCacheStats(openrouterCache),
+    crystallization_economics: readCrystallizationEconomics(pilotDir),
     active_batch: ledger.playwright_batch ?? null,
     batch_history_count: Array.isArray(ledger.playwright_batch_history)
       ? ledger.playwright_batch_history.length
@@ -651,7 +673,7 @@ export async function startDashboardServer({
         return;
       }
 
-      if (method === 'GET' && pathname === '/api/state') {
+      if (method === 'GET' && (pathname === '/api/state' || pathname === '/api/status')) {
         sendJson(res, 200, buildStatePayload({
           pilotDir: resolvedPilotDir,
           ledgerPath: resolvedLedgerPath,
@@ -661,6 +683,11 @@ export async function startDashboardServer({
           controlQueue,
           simplifyStatus: latestSimplifyStatus,
         }));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/economics') {
+        sendJson(res, 200, readCrystallizationEconomics(resolvedPilotDir));
         return;
       }
 
