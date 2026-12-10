@@ -1,4 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { runPlaybook } from './runtime/playbook_runner.mjs';
+import * as axPrimitives from './runtime/ax_primitives.mjs';
+import * as circuitBreaker from './runtime/circuit_breaker.mjs';
+import { openAutoApplyStore } from './store.mjs';
 import { classifyObservedPage } from './naukri.mjs';
 import {
   TIER1_ATS_SITES,
@@ -119,6 +124,12 @@ function registerAllowedHostOnBridge(cdpBridge, rawUrl, { allowLoopback = false 
   }
 }
 
+export function shouldUseV2Engine(site, command = {}) {
+  if (!command || typeof command !== 'object') return false;
+  if (command.engine === 'v2') return true;
+  return Array.isArray(command.v2Sites) && command.v2Sites.includes(site);
+}
+
 /**
  * Execute a single application target through the unified AutoApply orchestration pipeline:
  * - Auto-detects site & job type when omitted
@@ -158,6 +169,84 @@ export async function executeUnifiedTarget({
 
   if (rawUrl) {
     registerAllowedHostOnBridge(cdpBridge, rawUrl, { allowLoopback });
+  }
+
+  if (shouldUseV2Engine(site, command)) {
+    let activePage = page;
+    let openedPage = false;
+    let activeStore = command.store ?? null;
+    let openedStore = false;
+    try {
+      if (!activePage && context && typeof context.newPage === 'function') {
+        activePage = await context.newPage();
+        openedPage = true;
+      }
+      if (activePage && rawUrl && typeof activePage.goto === 'function') {
+        const currentUrl = typeof activePage.url === 'function' ? activePage.url() : '';
+        if (currentUrl !== rawUrl) {
+          await activePage.goto(rawUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        }
+      }
+      if (!activeStore && ledgerPath) {
+        const dbPath = join(dirname(ledgerPath), 'autoapply.db');
+        if (existsSync(dbPath)) {
+          activeStore = openAutoApplyStore(dbPath);
+          openedStore = true;
+        }
+      }
+      const ledger = ledgerPath && existsSync(ledgerPath)
+        ? JSON.parse(readFileSync(ledgerPath, 'utf8'))
+        : null;
+      const playbookResult = await runPlaybook({
+        page: activePage,
+        context,
+        site,
+        job: {
+          key: command.sourceKey || inferred?.canonicalKey || rawUrl,
+          url: rawUrl,
+          title: command.expectedTitle || '',
+          id: command.jobId,
+        },
+        ledger,
+        store: activeStore,
+        command: {
+          ...command,
+          site,
+          execute,
+          simplifyFirst,
+          allowAccountCreation,
+          allowLoopback,
+        },
+        axPrimitives,
+        circuitBreaker,
+        requestHandover,
+      });
+      return {
+        ...playbookResult,
+        engine: 'v2',
+        site: playbookResult.site || site,
+        status: playbookResult.status || 'unknown',
+        simplify: playbookResult.simplify ?? { filledCount: playbookResult.simplify_filled ?? 0 },
+        autoapply: playbookResult.autoapply ?? {
+          filledCount: playbookResult.autoapply_filled ?? 0,
+          unknownQuestions: playbookResult.unknown_questions ?? [],
+        },
+        crystallization_event: playbookResult.crystallization_event ?? {
+          site: playbookResult.site || site,
+          tier_used: playbookResult.tier ?? null,
+          simplify_filled: playbookResult.simplify_filled ?? 0,
+          autoapply_filled: playbookResult.autoapply_filled ?? 0,
+          demoted: playbookResult.demoted ? 1 : 0,
+        },
+      };
+    } finally {
+      if (openedPage && activePage && typeof activePage.close === 'function') {
+        await activePage.close().catch(() => null);
+      }
+      if (openedStore && activeStore && typeof activeStore.close === 'function') {
+        activeStore.close();
+      }
+    }
   }
 
   // Direct Tier-2 ATS or generic company portal -> strictly draft/assisted-only, never autonomous submit.

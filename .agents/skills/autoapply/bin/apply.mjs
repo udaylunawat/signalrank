@@ -61,12 +61,12 @@ Usage:
   apply.mjs doctor --pilot-dir <dir> [--cdp-url <ws-url>]
   apply.mjs browser start|stop|status --pilot-dir <dir> [--port <9222>]
   apply.mjs migrate --pilot-dir <dir>
-  apply.mjs go --pilot-dir <dir> [--url <url> [--title "<title>"] | --limit <n>] [--site <site>] [--execute --batch <id>] [--resume <pdf>] [--simplify-first | --no-simplify] [--allow-external-redirect | --native-only] [--allow-account-creation] [--attach-existing | --profile-dir <dir>] [--dashboard-url <http://127.0.0.1:4317>]
+  apply.mjs go --pilot-dir <dir> [--url <url> [--title "<title>"] | --limit <n>] [--site <site>] [--engine <legacy|v2>] [--v2-sites <csv>] [--execute --batch <id>] [--resume <pdf>] [--simplify-first | --no-simplify] [--allow-external-redirect | --native-only] [--allow-account-creation] [--attach-existing | --profile-dir <dir>] [--dashboard-url <http://127.0.0.1:4317>]
   apply.mjs queue add --pilot-dir <dir> --url <url> [--title "<title>"] [--site <site>] [--score <n>] [--source <src>]
   apply.mjs queue import --pilot-dir <dir> --file <jobs.jsonl|jobs.json>
   apply.mjs queue list --pilot-dir <dir> [--site <site>] [--status <status>]
   apply.mjs discover --pilot-dir <dir> --site <site> [--query "<q>"] [--location "<loc>"] [--limit <n>] [--include-external-redirects] [--attach-existing | --profile-dir <dir>] [--enable-ats]
-  apply.mjs run --pilot-dir <dir> [--url <url> [--title "<title>"] | --limit <n>] [--site <site>] [--execute --batch <id>] [--resume <pdf>] [--simplify-first | --no-simplify] [--allow-external-redirect | --native-only] [--allow-account-creation] [--attach-existing | --profile-dir <dir>] [--enable-ats] [--capture-on-failure] [--dashboard-url <url>]
+  apply.mjs run --pilot-dir <dir> [--url <url> [--title "<title>"] | --limit <n>] [--site <site>] [--engine <legacy|v2>] [--v2-sites <csv>] [--execute --batch <id>] [--resume <pdf>] [--simplify-first | --no-simplify] [--allow-external-redirect | --native-only] [--allow-account-creation] [--attach-existing | --profile-dir <dir>] [--enable-ats] [--capture-on-failure] [--dashboard-url <url>]
   apply.mjs learn answer --pilot-dir <dir> --site <site|all> --question "<q>" --answer "<a1|a2>" [--control <type>]
   apply.mjs learn batch --pilot-dir <dir> (--file <answers.json> | --answers '<json>')
   apply.mjs learn pending --pilot-dir <dir>
@@ -370,12 +370,28 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
     recommendations.push(`Answer ${pendingUnknownQuestions.length} pending unknown question(s) via \`apply.mjs learn pending\` / \`apply.mjs learn batch\` or the Dashboard.`);
   }
 
+  const dbPath = join(pilotDir, 'autoapply.db');
+  let sqliteReady = false;
+  let crystallizationEconomics = null;
+  if (existsSync(dbPath)) {
+    const { openAutoApplyStore } = await import('../../../../autoapply/store.mjs');
+    const store = openAutoApplyStore(dbPath, { readonly: true });
+    try {
+      sqliteReady = true;
+      crystallizationEconomics = store.getCrystallizationEconomics();
+    } finally {
+      store.close();
+    }
+  }
+
   return {
     status: 'ok',
     node_version: process.version,
     pilot_dir: pilotDir,
     ledger_exists: ledgerExists,
     ledger_locked: existsSync(lockPath),
+    sqlite_ready: sqliteReady,
+    crystallization_economics: crystallizationEconomics,
     resume_ready: resumeReady,
     ledger_summary: ledgerSummary,
     saved_form_answers_count: savedAnswerCount,
@@ -662,6 +678,11 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     const allowExternalRedirect = flags['native-only'] ? false : true;
     const allowAccountCreation = Boolean(flags['allow-account-creation']);
     const captureOnFailure = Boolean(flags['capture-on-failure']);
+    const rawEngine = typeof flags.engine === 'string' ? flags.engine.trim().toLowerCase() : 'legacy';
+    const engine = rawEngine === 'v2' ? 'v2' : 'legacy';
+    const v2Sites = typeof flags['v2-sites'] === 'string'
+      ? flags['v2-sites'].split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+      : [];
     const { createHandoverRequester, redactForStdout, validateDashboardUrl } = await loadPilotMod();
     const dashboardUrl = flags['dashboard-url']
       ? validateDashboardUrl(flags['dashboard-url'])
@@ -895,6 +916,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               skipDashboardResumeUpload: flags['force-resume-upload'] ? false : Boolean(flags['skip-dashboard-resume-upload'] ?? (target.site === 'cutshort')),
               allowLoopback: Boolean(flags['allow-loopback']),
               allowLoopbackTargets: Boolean(flags['allow-loopback']),
+              engine,
+              v2Sites,
             },
           });
 
