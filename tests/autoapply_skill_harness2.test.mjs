@@ -542,4 +542,116 @@ test('reconcile mark-unconfirmed auto-creates recovery evidence when --evidence-
   const updatedAttempt = updatedLedger.playwright_attempts.find(a => a.id === attemptId);
   assert.equal(updatedAttempt.status, 'unconfirmed');
 });
+
+test('pickNextJobs includePreflightReady includes preflight_ready only when enabled and still respects blocked ledger keys', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-queue-preflight-'));
+  const queuePath = join(dir, 'jobs.jsonl');
+  appendQueueItems(queuePath, [
+    { url: 'https://www.naukri.com/job-listings-test-111', site: 'naukri', title: 'SDET 1', score: 90 },
+    { url: 'https://www.naukri.com/job-listings-test-222', site: 'naukri', title: 'SDET 2', score: 80 },
+    { url: 'https://www.naukri.com/job-listings-test-333', site: 'naukri', title: 'SDET 3', score: 70 },
+  ]);
+  updateQueueItemStatus(queuePath, 'naukri:111', 'preflight_ready');
+  updateQueueItemStatus(queuePath, 'naukri:222', 'preflight_ready');
+
+  const ledger = {
+    playwright_attempts: [
+      { key: 'naukri:222', status: 'submitted' },
+    ],
+  };
+
+  const defaultPicked = pickNextJobs(queuePath, { limit: 5, ledger });
+  assert.deepEqual(defaultPicked.map(j => j.key), ['naukri:333']);
+
+  const executePicked = pickNextJobs(queuePath, { limit: 5, ledger, includePreflightReady: true });
+  assert.deepEqual(executePicked.map(j => j.key), ['naukri:111', 'naukri:333']);
+});
+
+test('apply.mjs go passes --queries and --locations arrays to discoverPortalJobs', async () => {
+  const pilotDir = mkdtempSync(join(tmpdir(), 'aa-go-queries-'));
+  const initRes = initPilotWorkspace({ pilotDir });
+  const ledger = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
+  ledger.candidate = 'Synthetic Candidate';
+  ledger.email = 'synthetic@example.test';
+  writeFileSync(initRes.ledger_path, `${JSON.stringify(ledger, null, 2)}\n`);
+
+  const discoverCalls = [];
+  const exit = await runCli([
+    'go',
+    '--pilot-dir', pilotDir,
+    '--discover', 'naukri',
+    '--queries', 'sdet,lead sdet,playwright',
+    '--locations', 'bengaluru,pune,remote',
+    '--limit', '2',
+  ], {
+    openPilotBrowser: async () => ({ context: { pages: () => [] }, close: async () => {} }),
+    discoverPortalJobs: async (opts) => {
+      discoverCalls.push(opts);
+      return { jobs: [] };
+    },
+  });
+  assert.equal(exit, 0);
+  assert.equal(discoverCalls.length, 1);
+  assert.deepEqual(discoverCalls[0].queries, ['sdet', 'lead sdet', 'playwright']);
+  assert.deepEqual(discoverCalls[0].locations, ['bengaluru', 'pune', 'remote']);
+});
+
+test('apply.mjs go executes multi-site targets in parallel per-portal lanes with campaign flags and stderr progress', async () => {
+  const pilotDir = mkdtempSync(join(tmpdir(), 'aa-go-parallel-'));
+  const initRes = initPilotWorkspace({ pilotDir });
+  const ledger = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
+  ledger.candidate = 'Synthetic Candidate';
+  ledger.email = 'synthetic@example.test';
+  writeFileSync(initRes.ledger_path, `${JSON.stringify(ledger, null, 2)}\n`);
+
+  const queuePath = join(pilotDir, 'jobs.jsonl');
+  appendQueueItems(queuePath, [
+    { url: 'https://www.naukri.com/job-listings-test-101', site: 'naukri', title: 'SDET A', score: 95 },
+    { url: 'https://www.hirist.tech/j/test-202', site: 'hirist', title: 'SDET B', score: 90 },
+  ]);
+
+  const events = [];
+  const commands = [];
+  const stderrLines = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, ...rest) => {
+    stderrLines.push(String(chunk));
+    return origWrite(chunk, ...rest);
+  };
+
+  try {
+    const exit = await runCli([
+      'go',
+      '--pilot-dir', pilotDir,
+      '--limit', '2',
+    ], {
+      openPilotBrowser: async () => ({ context: { pages: () => [] }, close: async () => {} }),
+      executePilotTarget: async ({ command }) => {
+        commands.push(command);
+        events.push(`start:${command.site}`);
+        await new Promise(resolve => setTimeout(resolve, command.site === 'naukri' ? 40 : 10));
+        events.push(`end:${command.site}`);
+        return {
+          status: 'preflight_ready',
+          simplify: { filledCount: 1 },
+          autoapply: { filledCount: 2 },
+        };
+      },
+    });
+    assert.equal(exit, 0);
+  } finally {
+    process.stderr.write = origWrite;
+  }
+
+  // Both lanes should start before the slower naukri lane finishes
+  assert.equal(events.indexOf('start:hirist') < events.indexOf('end:naukri'), true);
+  assert.equal(commands.length, 2);
+  for (const cmd of commands) {
+    assert.equal(cmd.allowScreeningAutoFill, true);
+    assert.equal(cmd.nonBlockingAssisted, true);
+  }
+  const goLines = stderrLines.filter(l => l.startsWith('[go] '));
+  assert.equal(goLines.length, 2);
+  assert.match(goLines[0], /^\[go\] \(1\/2\) \w+ \S+ -> preflight_ready \(simplify=1, autoapply=2\)/);
+});
 });

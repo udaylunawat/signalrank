@@ -655,6 +655,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
         site: typeof flags.site === 'string' ? flags.site : null,
         limit,
         ledger,
+        includePreflightReady: execute,
       }).map(item => {
         try { extraHosts.push(new URL(item.url).hostname.toLowerCase()); } catch {}
         return { ...item, fromQueue: true };
@@ -710,12 +711,20 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
           : (flags['include-external-redirects'] === undefined && flags['allow-external-redirect'] === undefined
             ? true
             : Boolean(flags['include-external-redirects'] || flags['allow-external-redirect']));
+        const queries = typeof flags.queries === 'string'
+          ? flags.queries.split(',').map(s => s.trim()).filter(Boolean)
+          : (typeof flags.query === 'string' ? [flags.query.trim()].filter(Boolean) : undefined);
+        const locations = typeof flags.locations === 'string'
+          ? flags.locations.split(',').map(s => s.trim()).filter(Boolean)
+          : (typeof flags.location === 'string' ? [flags.location.trim()].filter(Boolean) : undefined);
         for (const dSite of discoverSites) {
           const report = await discoverFn({
             context: session.context,
             site: dSite,
             query: typeof flags.query === 'string' ? flags.query : undefined,
+            queries,
             location: typeof flags.location === 'string' ? flags.location : undefined,
+            locations,
             searchUrl: typeof flags['search-url'] === 'string' ? flags['search-url'] : undefined,
             ledgerPath,
             limit: discoverLimit,
@@ -738,6 +747,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
             site: typeof flags.site === 'string' ? flags.site : null,
             limit,
             ledger,
+            includePreflightReady: execute,
           }).map(item => ({ ...item, fromQueue: true }));
         }
         if (targets.length === 0) {
@@ -751,7 +761,10 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
         }
         validateTargets(targets);
       }
-      for (const target of targets) {
+      const totalTargets = targets.length;
+      let completedTargets = 0;
+      const nonBlockingAssisted = flags['blocking-assisted'] ? false : (targets.length > 1);
+      const runOneTarget = async (target) => {
         const benchmark = new PilotBenchmark();
         let expectedTitle = target.title;
         if (!expectedTitle && isGo && !execute) {
@@ -802,6 +815,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               simplifyFirst,
               allowExternalRedirect,
               allowAccountCreation,
+              allowScreeningAutoFill: true,
+              nonBlockingAssisted,
               atsMode: typeof flags['ats-mode'] === 'string' ? flags['ats-mode'] : 'draft',
               allowMixedProfile: Boolean(flags['allow-mixed-profile']),
               allowIncompleteOnboarding: Boolean(flags['allow-incomplete-onboarding']),
@@ -834,6 +849,10 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               },
             });
           }
+          completedTargets += 1;
+          const sf = Number(out?.simplify?.filledCount ?? 0) || 0;
+          const af = Number(out?.autoapply?.filledCount ?? 0) || 0;
+          process.stderr.write(`[go] (${completedTargets}/${totalTargets}) ${target.site} ${target.key} -> ${out?.status ?? 'ok'} (simplify=${sf}, autoapply=${af})\n`);
         } catch (err) {
           let capturedFixtureDir = null;
           if (captureOnFailure) {
@@ -862,6 +881,29 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
           if (target.fromQueue) {
             updateQueueItemStatus(queuePath, target.key, 'failed', { note: String(err?.message ?? err).slice(0, 180) });
           }
+          completedTargets += 1;
+          process.stderr.write(`[go] (${completedTargets}/${totalTargets}) ${target.site} ${target.key} -> error (simplify=0, autoapply=0)\n`);
+        }
+      };
+
+      const siteGroups = new Map();
+      for (const target of targets) {
+        const laneKey = target.site || 'unknown';
+        if (!siteGroups.has(laneKey)) siteGroups.set(laneKey, []);
+        siteGroups.get(laneKey).push(target);
+      }
+
+      if (siteGroups.size > 1 && !flags.sequential) {
+        await Promise.all(
+          Array.from(siteGroups.values()).map(async (laneTargets) => {
+            for (const target of laneTargets) {
+              await runOneTarget(target);
+            }
+          })
+        );
+      } else {
+        for (const target of targets) {
+          await runOneTarget(target);
         }
       }
     } finally {

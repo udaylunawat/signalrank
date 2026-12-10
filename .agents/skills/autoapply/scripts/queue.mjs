@@ -227,12 +227,13 @@ export function summarizeQueue(queuePath) {
   };
 }
 
-export function pickNextJobs(queuePath, { site = null, limit = 5, ledger = null } = {}) {
+export function pickNextJobs(queuePath, { site = null, limit = 5, ledger = null, includePreflightReady = false } = {}) {
   const items = readQueue(queuePath);
   const targetSite = site ? String(site).trim().toLowerCase() : null;
   const blockedKeys = ledger ? getBlockedAttemptKeys(ledger) : null;
   const eligible = items.filter(item => {
-    if (item.status !== 'queued') return false;
+    const isEligibleStatus = item.status === 'queued' || (includePreflightReady && item.status === 'preflight_ready');
+    if (!isEligibleStatus) return false;
     if (targetSite && item.site !== targetSite) return false;
     if (blockedKeys && (blockedKeys.has(item.key) || (item.source_key && blockedKeys.has(item.source_key)))) {
       return false;
