@@ -435,10 +435,11 @@ test('checkCdpReachable detects Chrome 136+ WS-only loopback listener (404 on /j
   assert.equal(remoteBlocked.reachable, false);
 });
 
-test('go --discover opens Chrome CDP once, discovers sites into queue, and executes targets in same session', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'autoapply-go-discover-'));
+test('go --discover opens Chrome CDP once, discovers sites into queue, and executes targets in same session', async t => {
+  const dir = makeTempDir(t, 'autoapply-go-discover-');
   const pilotDir = join(dir, 'pilot');
   const initRes = initPilotWorkspace({ pilotDir });
+  writeFileSync(join(pilotDir, 'resumes', 'resume.pdf'), '%PDF-1.4\n%synthetic\n%%EOF\n');
 
   let openCalls = 0;
   let closeCalls = 0;
@@ -461,9 +462,9 @@ test('go --discover opens Chrome CDP once, discovers sites into queue, and execu
       discoverPortalJobs: async ({ site }) => {
         discoveredSites.push(site);
         if (site === 'naukri') {
-          return { jobs: [{ jobUrl: 'https://www.naukri.com/job-listings-ml-111', site: 'naukri', title: 'ML Engineer', company: 'SynthCorp' }] };
+          return { jobs: [{ jobUrl: 'https://www.naukri.com/job-listings-ml-engineer-123456789012', site: 'naukri', title: 'ML Engineer', company: 'SynthCorp' }] };
         }
-        return { jobs: [{ jobUrl: 'https://www.hirist.tech/j/ml-222', site: 'hirist', title: 'AI Engineer', company: 'SynthLab' }] };
+        return { jobs: [{ jobUrl: 'https://www.hirist.tech/j/ml-engineer-123456', site: 'hirist', title: 'AI Engineer', company: 'SynthLab' }] };
       },
       executeUnifiedTarget: async ({ command }) => {
         executedUrls.push(command.jobUrl);
@@ -508,19 +509,20 @@ test('reconcile advance-batch accepts both site:n and site=n in --limits', async
   );
 });
 
-test('reconcile mark-unconfirmed auto-creates recovery evidence when --evidence-path is omitted', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'autoapply-mark-unconfirmed-'));
+test('reconcile mark-unconfirmed auto-creates recovery evidence when --evidence-path is omitted', async t => {
+  const dir = makeTempDir(t, 'autoapply-mark-unconfirmed-');
   const pilotDir = join(dir, 'pilot');
   const initRes = initPilotWorkspace({ pilotDir });
 
   const ledger = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
   const attemptId = '11111111-2222-3333-4444-555555555555';
-  ledger.attempts.push({
-    attempt_id: attemptId,
+  ledger.playwright_attempts.push({
+    id: attemptId,
+    batch_id: 'pilot-batch-001',
     key: 'naukri:12345',
     site: 'naukri',
-    status: 'submitted_unconfirmed',
-    started_at: new Date().toISOString(),
+    status: 'submit_intent',
+    created_at: new Date().toISOString(),
   });
   writeFileSync(initRes.ledger_path, `${JSON.stringify(ledger, null, 2)}\n`);
 
@@ -532,12 +534,12 @@ test('reconcile mark-unconfirmed auto-creates recovery evidence when --evidence-
   ]);
   assert.equal(exit, 0);
 
-  const recoveryPath = join(pilotDir, 'captures', 'recover-111111112222.json');
+  const recoveryPath = join(pilotDir, 'captures', 'recover-11111111-222.json');
   const recovery = JSON.parse(readFileSync(recoveryPath, 'utf8'));
   assert.equal(recovery.attempt_id, attemptId);
   assert.equal(recovery.source, 'cli_mark_unconfirmed');
   const updatedLedger = JSON.parse(readFileSync(initRes.ledger_path, 'utf8'));
-  const updatedAttempt = updatedLedger.attempts.find(a => a.attempt_id === attemptId);
+  const updatedAttempt = updatedLedger.playwright_attempts.find(a => a.id === attemptId);
   assert.equal(updatedAttempt.status, 'unconfirmed');
 });
 });
