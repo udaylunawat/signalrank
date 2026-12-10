@@ -327,7 +327,28 @@ async function completeHiristScreeningForm({
     }
   }
 
-  const alreadyApplied = await page.evaluate(() => {
+  await page.evaluate(() => {
+    window.scrollTo(0, document.body?.scrollHeight || 0);
+  }).catch(() => {});
+  await page.waitForFunction(() => {
+    const url = new URL(window.location.href);
+    if (url.pathname === '/job/applied') return true;
+    const text = document.body?.innerText || '';
+    if (/successfully applied|application(?: has been)? submitted|you have applied/i.test(text)) return true;
+    const includeRe = /submit|apply|save\s*(?:&|and)\s*(?:apply|submit|continue)|confirm|proceed|continue|send|finish/i;
+    const excludeRe = /\b(?:cancel|back|close|login|sign\s*in)\b/i;
+    for (const el of document.querySelectorAll('button[type="submit"], input[type="submit"], button, [role="button"], a')) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      const label = (el.tagName === 'INPUT' ? (el.value || el.getAttribute('value') || '') : (el.innerText || el.textContent || '')).replace(/\s+/g, ' ').trim();
+      if (!label || excludeRe.test(label)) continue;
+      if (/^(?:already )?applied$/i.test(label) || includeRe.test(label)) return true;
+    }
+    return false;
+  }, null, { timeout: 3000 }).catch(() => null);
+
+  const isAlreadyApplied = () => page.evaluate(() => {
     const url = new URL(window.location.href);
     if (url.pathname === '/job/applied') return true;
     const text = document.body?.innerText || '';
@@ -339,12 +360,12 @@ async function completeHiristScreeningForm({
       return r.width > 0 && r.height > 0;
     });
   }).catch(() => false);
-  if (alreadyApplied) return filledCount;
+  if (await isAlreadyApplied()) return filledCount;
 
-  const submitIndex = await page.evaluate(() => {
+  const findSubmitIndex = selector => page.evaluate(sel => {
     const includeRe = /submit|apply|save\s*(?:&|and)\s*(?:apply|submit|continue)|confirm|proceed|continue|send|finish/i;
     const excludeRe = /\b(?:cancel|back|close|login|sign\s*in)\b/i;
-    const candidates = [...document.querySelectorAll('button[type="submit"], input[type="submit"], button, [role="button"]')];
+    const candidates = [...document.querySelectorAll(sel)];
     for (let i = 0; i < candidates.length; i += 1) {
       const el = candidates[i];
       const r = el.getBoundingClientRect();
@@ -355,10 +376,12 @@ async function completeHiristScreeningForm({
       if (includeRe.test(label)) return i;
     }
     return -1;
-  });
+  }, selector);
 
+  const primarySelector = 'button[type="submit"], input[type="submit"], button, [role="button"]';
+  const submitIndex = await findSubmitIndex(primarySelector);
   if (submitIndex >= 0) {
-    const submitBtn = page.locator('button[type="submit"], input[type="submit"], button, [role="button"]').nth(submitIndex);
+    const submitBtn = page.locator(primarySelector).nth(submitIndex);
     await submitBtn.scrollIntoViewIfNeeded().catch(() => {});
     try {
       await submitBtn.click({ timeout: 2500, noWaitAfter: true });
@@ -368,8 +391,21 @@ async function completeHiristScreeningForm({
     return filledCount;
   }
 
+  const anchorIndex = await findSubmitIndex('a');
+  if (anchorIndex >= 0) {
+    const submitAnchor = page.locator('a').nth(anchorIndex);
+    await submitAnchor.scrollIntoViewIfNeeded().catch(() => {});
+    try {
+      await submitAnchor.click({ timeout: 2500, noWaitAfter: true });
+    } catch {
+      await submitAnchor.evaluate(el => el.click());
+    }
+    return filledCount;
+  }
+
   const fallbackBtn = page.locator('button[type="submit"], input[type="submit"]').filter({ visible: true }).first();
   if (await fallbackBtn.count() === 0) {
+    if (await isAlreadyApplied()) return filledCount;
     throw Error('hirist_screening_submit_button_missing');
   }
   await fallbackBtn.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => {});
@@ -398,13 +434,44 @@ const HIRIST_APPLY_TIERS = [
 
 const HIRIST_CLOSED_RE = /already applied|application (?:has been )?submitted|job (?:expired|closed|no longer available|no longer accepting)|no longer accepting applications|position (?:is )?(?:closed|filled)/i;
 
+function normalizeHiristTitle(value) {
+  return String(value ?? '')
+    .replace(/^[^-\n]{1,60}\s+-\s+/, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function matchesHiristTitle(expectedTitle, actualTitle) {
+  const expected = normalizeHiristTitle(expectedTitle);
+  const actual = normalizeHiristTitle(actualTitle);
+  if (!expected || !actual) return false;
+  if (expected === actual) return true;
+  if (expected.length >= 6 && actual.includes(expected)) return true;
+  if (actual.length >= 6 && expected.includes(actual)) return true;
+  const expectedTokens = expected.split(' ').filter(t => t.length >= 3 && /^[a-z0-9]+$/i.test(t));
+  if (expectedTokens.length === 0) return false;
+  const actualTokenSet = new Set(actual.split(' ').filter(Boolean));
+  const matched = expectedTokens.filter(t => actualTokenSet.has(t) || actual.includes(t)).length;
+  return matched / expectedTokens.length >= 0.6;
+}
+
 async function verifyJob(page, job, expectedTitle, { ledgerPath = null, allowLoopback = false } = {}) {
   if (canonicalJob('hirist', page.url()).key !== job.key) {
     throw Error('Hirist posting identity changed');
   }
-  const heading = page.getByRole('heading', { name: expectedTitle, exact: true, level: 1 });
-  await heading.waitFor({ state: 'visible', timeout: 30000 });
-  if (await heading.count() !== 1) throw Error('Ambiguous Hirist posting title');
+  const firstH1 = page.locator('h1').filter({ visible: true }).first();
+  await firstH1.waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
+  const exactHeading = page.getByRole('heading', { name: expectedTitle, exact: true, level: 1 });
+  const exactCount = await exactHeading.count();
+  if (exactCount > 1) throw Error('Ambiguous Hirist posting title');
+  if (exactCount !== 1) {
+    const visibleH1s = await page.locator('h1').filter({ visible: true }).allInnerTexts().catch(() => []);
+    if (!visibleH1s.some(text => matchesHiristTitle(expectedTitle, text))) {
+      throw Error('Hirist posting title mismatch');
+    }
+  }
   const body = normalize(await page.locator('body').innerText());
   if (HIRIST_CLOSED_RE.test(body)) {
     throw Error('Posting is already applied, unavailable or uncertain');
