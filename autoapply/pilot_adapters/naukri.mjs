@@ -1317,11 +1317,28 @@ export async function run({
       await rateGovernor?.waitIfCoolingDown?.('naukri');
       await clickApplyButton(page, apply);
       const handle = await page.waitForFunction(() => {
-        if (/\/myapply\/saveApply/i.test(location.pathname)) {
-          return 'confirmed_save_apply';
-        }
         const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
         const text = norm(document.body?.innerText);
+        if (/\/myapply\/saveApply/i.test(location.pathname)) {
+          try {
+            const rawResp = new URLSearchParams(location.search).get('multiApplyResp');
+            if (rawResp) {
+              const parsed = JSON.parse(rawResp);
+              if (parsed && typeof parsed === 'object') {
+                for (const code of Object.values(parsed)) {
+                  const num = Number(code);
+                  if (Number.isFinite(num) && num >= 400) {
+                    return `save_apply_error:${num}`;
+                  }
+                }
+              }
+            }
+          } catch {}
+          if (/\bdaily\s+(?:application\s+)?limit|limit\s+(?:has\s+been\s+)?reached|maximum\s+applications?\s+for\s+today/i.test(text)) {
+            return 'save_apply_daily_limit';
+          }
+          return 'confirmed_save_apply';
+        }
         if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(text)) {
           return 'confirmed_text';
         }
@@ -1336,6 +1353,12 @@ export async function run({
       }, null, { timeout: 30000 });
       let outcome = await handle.jsonValue();
       await handle.dispose();
+      if (outcome === 'save_apply_daily_limit' || outcome === 'save_apply_error:403009') {
+        throw Error('Naukri daily application limit reached (code 403009)');
+      }
+      if (typeof outcome === 'string' && outcome.startsWith('save_apply_error:')) {
+        throw Error(`Naukri saveApply rejected application (${outcome})`);
+      }
       if (outcome === 'questionnaire_opened') {
         const chatTrace = [];
         const chatOutcome = await tryHandleChatbot(page, ledger.candidate_facts, chatTrace, {

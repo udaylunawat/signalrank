@@ -878,7 +878,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
             }
           }
           const errMsg = String(err?.message ?? err);
-          const isBatchLimit = /batch limit was consumed|rate cap.*exceeded/i.test(errMsg);
+          const isBatchLimit = /batch limit was consumed|rate cap.*exceeded|daily application limit reached|403009/i.test(errMsg);
           results.push(redactForStdout({
             key: target.key,
             site: target.site,
