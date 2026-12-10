@@ -807,4 +807,146 @@ test('Hirist, Cutshort, and Instahyre support external company portal handoffs a
   assert.equal(ihExt.portalType, 'tier2_ats');
   assert.equal(ihExt.destination.autoSubmitAllowed, false);
 });
+
+test('Hirist allowScreeningAutoFill completes /screening deterministically and fails closed on unknown questions', async t => {
+  let submittedPayload = null;
+  const router = await startLoopbackRouter(t, url => {
+    if (url.pathname === '/myprofile') {
+      return { body: '<html><body><h1>Asha Test</h1><p>asha.test@example.invalid</p><p>SDET</p></body></html>' };
+    }
+    if (url.pathname === '/registration/addPersonalDetails') {
+      return {
+        body: `<html><body>
+          <input name="name" value="Asha Test" />
+          <input type="file" accept=".pdf" onchange="document.getElementById('msg').style.display='block'" />
+          <p id="msg" style="display:none">Your resume has been uploaded successfully!</p>
+        </body></html>`,
+      };
+    }
+    if (url.pathname === '/j/sdet-role-1687910') {
+      return {
+        body: `<html><body>
+          <h1>Senior SDET</h1>
+          <button type="button" onclick="location.href='/job/1687910/screening'">Apply</button>
+        </body></html>`,
+      };
+    }
+    if (url.pathname === '/job/1687910/screening') {
+      return {
+        body: `<html><body>
+          <h1>Screening Questions</h1>
+          <form onsubmit="event.preventDefault(); window.__submitted = {
+            cctc: document.getElementById('cctc').value,
+            notice: document.getElementById('notice').value,
+            reloc: document.querySelector('input[name=reloc]:checked')?.value || ''
+          }; location.href='/job/applied?jobId=1687910&cctc=' + encodeURIComponent(window.__submitted.cctc);">
+            <label for="cctc">Current CTC (LPA)</label>
+            <input id="cctc" name="cctc" type="text" required />
+            <label for="notice">Notice Period (in days)</label>
+            <input id="notice" name="notice" type="number" required />
+            <fieldset>
+              <legend>Are you willing to relocate?</legend>
+              <label><input type="radio" name="reloc" value="Yes" /> Yes</label>
+              <label><input type="radio" name="reloc" value="No" /> No</label>
+            </fieldset>
+            <button type="submit">Submit</button>
+          </form>
+        </body></html>`,
+      };
+    }
+    if (url.pathname === '/job/applied') {
+      submittedPayload = url.searchParams.get('cctc');
+      return { body: '<html><body><p>Your application has been submitted successfully!</p></body></html>' };
+    }
+    if (url.pathname === '/applied-jobs') {
+      return { body: '<html><body><div data-job-id="1687910">Senior SDET</div></body></html>' };
+    }
+    if (url.pathname === '/j/sdet-unknown-1688459') {
+      return {
+        body: `<html><body>
+          <h1>Lead SDET</h1>
+          <button type="button" onclick="location.href='/job/1688459/screening'">Apply</button>
+        </body></html>`,
+      };
+    }
+    if (url.pathname === '/job/1688459/screening') {
+      return {
+        body: `<html><body>
+          <h1>Screening Questions</h1>
+          <form onsubmit="event.preventDefault(); location.href='/job/applied?jobId=1688459';">
+            <label for="secret">Favorite obscure compiler flag?</label>
+            <input id="secret" name="secret" type="text" required />
+            <button type="submit">Submit</button>
+          </form>
+        </body></html>`,
+      };
+    }
+    return { status: 404, body: 'Not found' };
+  });
+
+  const env = makeFixtureEnv(t, {
+    sites: { hirist: { authorized: true } },
+    playwright_batch: {
+      id: 'batch-ext-1',
+      authorized: true,
+      limits: { naukri: 2, hirist: 2, cutshort: 2, instahyre: 2 },
+      deferred: [],
+    },
+    candidate_facts: {
+      current_ctc_lpa: '24',
+      expected_ctc_lpa: '32',
+      notice_days: 30,
+      notice_period_label: '30 days',
+      willing_to_relocate: 'Yes',
+    },
+  });
+  const ctx = await sharedBrowser.newContext();
+  t.after(() => ctx.close());
+  await router.attach(ctx, ['www.hirist.tech']);
+
+  const okRes = await runHirist({
+    context: ctx,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'hirist',
+      batchId: env.batchId,
+      execute: true,
+      allowLoopbackFixture: true,
+      allowScreeningAutoFill: true,
+      deferHistoryReconciliation: true,
+      jobUrl: 'https://www.hirist.tech/j/sdet-role-1687910',
+      expectedTitle: 'Senior SDET',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(okRes.status, 'submitted');
+  assert.equal(submittedPayload, '24');
+  const okEvidence = JSON.parse(readFileSync(okRes.evidencePath, 'utf8'));
+  assert.equal(okEvidence.screening_detected, true);
+  assert.equal(okEvidence.screening_filled_count, 3);
+
+  await assert.rejects(
+    () => runHirist({
+      context: ctx,
+      ledgerPath: env.ledgerPath,
+      capture: noopCapture,
+      benchmark: new PilotBenchmark(),
+      command: {
+        site: 'hirist',
+        batchId: env.batchId,
+        execute: true,
+        allowLoopbackFixture: true,
+        allowScreeningAutoFill: true,
+        jobUrl: 'https://www.hirist.tech/j/sdet-unknown-1688459',
+        expectedTitle: 'Lead SDET',
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+      },
+    }),
+    /unknown_screening_question:Favorite obscure compiler flag\?/,
+  );
+});
 });

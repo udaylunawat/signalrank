@@ -3,7 +3,13 @@ import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
+  upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
+import {
+  findSavedFormAnswer,
+  resolveExtendedDeterministicFact,
+  resolveExtendedOptionSelection,
+} from '../form_answers.mjs';
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
@@ -32,6 +38,283 @@ function reviewedResume(command) {
   if (!buffer.subarray(0, 5).equals(Buffer.from('%PDF-')) ||
       sha256 !== command.resumeSha256) throw Error('Reviewed resume hash mismatch');
   return { path, buffer, sha256 };
+}
+
+function resolveScreeningFact(questionText, facts = {}) {
+  const q = normalize(questionText).toLowerCase();
+  if (!q || !facts || typeof facts !== 'object') return null;
+  const extended = resolveExtendedDeterministicFact(questionText, facts);
+  if (extended != null) return extended;
+  if ((/\b(?:current|present|existing)\s+(?:\w+\s+){0,2}(?:ctc|salary|compensation|package)\b/i.test(q) || /\bcctc\b/i.test(q)) && facts.current_ctc_lpa != null) {
+    return String(facts.current_ctc_lpa);
+  }
+  if ((/\b(?:expected|desired)\s+(?:\w+\s+){0,2}(?:ctc|salary|compensation|package)\b/i.test(q) || /\bectc\b/i.test(q)) && facts.expected_ctc_lpa != null) {
+    return String(facts.expected_ctc_lpa);
+  }
+  if (/\bnotice\s*period\b|\bhow\s*soon\s*can\s*you\s*join\b|\bserving\s*notice\b/i.test(q)) {
+    if (/\bdays\b/i.test(q) && facts.notice_days != null) return String(facts.notice_days);
+    if (facts.notice_period_label) return String(facts.notice_period_label);
+    if (facts.notice_days != null) return String(facts.notice_days);
+  }
+  if (/\b(?:relocat(?:e|ion|ing)?|open to relocate|willing to relocate)\b/i.test(q) && facts.willing_to_relocate != null) {
+    return String(facts.willing_to_relocate);
+  }
+  const expYears = facts.experience_years ?? facts.total_experience_years;
+  if (/\b(?:total|overall|years?\s*of)\s*(?:years?\s*of\s*)?(?:professional\s*|work\s*|relevant\s*|it\s*)?experience\b/i.test(q) && expYears != null) {
+    return String(expYears);
+  }
+  if (/\b(?:current\s*(?:city|location)|where\s*are\s*you\s*(?:located|based))\b/i.test(q) && facts.city) {
+    return String(facts.city);
+  }
+  return null;
+}
+
+function resolveScreeningOptionSelection(questionText, optionLabels, facts = {}) {
+  const extended = resolveExtendedOptionSelection(questionText, optionLabels, facts);
+  if (extended != null) return extended;
+  const q = normalize(questionText).toLowerCase();
+  if (!q || !Array.isArray(optionLabels) || optionLabels.length === 0) return null;
+  const normalizedOptions = optionLabels.map(o => normalize(o)).filter(Boolean);
+  const hasYes = normalizedOptions.find(o => /^yes$/i.test(o));
+  const hasNo = normalizedOptions.find(o => /^no$/i.test(o));
+  if (hasYes && hasNo && /\b(?:relocat(?:e|ion|ing)?|open to relocate|willing to relocate)\b/i.test(q) && facts.willing_to_relocate != null) {
+    const val = String(facts.willing_to_relocate).trim().toLowerCase();
+    if (/^(?:yes|true|1|open|willing)$/i.test(val)) return [hasYes];
+    if (/^(?:no|false|0|not)$/i.test(val)) return [hasNo];
+  }
+  if (/\bnotice\s*period\b|\bhow\s*soon\b/i.test(q)) {
+    const candidates = [
+      facts.notice_period_label,
+      facts.notice_days != null ? `${facts.notice_days} days` : null,
+      facts.notice_days != null ? String(facts.notice_days) : null,
+    ].filter(Boolean);
+    for (const c of candidates) {
+      const low = String(c).toLowerCase();
+      const exact = normalizedOptions.find(o => o.toLowerCase() === low);
+      if (exact) return [exact];
+    }
+    for (const c of candidates) {
+      const low = String(c).toLowerCase();
+      const partial = normalizedOptions.find(o => o.toLowerCase().includes(low));
+      if (partial) return [partial];
+    }
+  }
+  return null;
+}
+
+async function completeHiristScreeningForm({
+  page,
+  ledger,
+  ledgerPath,
+  job,
+  attempt,
+  requestHandover,
+}) {
+  const controls = await page.evaluate(() => {
+    const isVisible = el => {
+      if (!el) return false;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+    const labelFor = el => {
+      if (el.id) {
+        const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (lbl && norm(lbl.innerText)) return norm(lbl.innerText);
+      }
+      const parentLabel = el.closest('label');
+      if (parentLabel && norm(parentLabel.innerText)) return norm(parentLabel.innerText);
+      const aria = el.getAttribute('aria-label');
+      if (aria && norm(aria)) return norm(aria);
+      const container = el.closest('fieldset, .question, .form-group, [data-question], div');
+      if (container) {
+        const qEl = container.querySelector('legend, label, p, h3, h4, .question-text');
+        if (qEl && qEl !== el && !qEl.contains(el) && norm(qEl.innerText)) return norm(qEl.innerText);
+      }
+      return norm(el.getAttribute('placeholder') || el.name || '');
+    };
+
+    const items = [];
+    const seenRadios = new Set();
+    const allInputs = [...document.querySelectorAll('input, textarea, select')].filter(isVisible);
+    for (const el of allInputs) {
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute('type') || (tag === 'textarea' ? 'textarea' : tag)).toLowerCase();
+      if (['hidden', 'submit', 'button', 'reset', 'file'].includes(type)) continue;
+      if (type === 'radio') {
+        const key = el.name || el.id || `radio_${items.length}`;
+        if (seenRadios.has(key)) continue;
+        seenRadios.add(key);
+        const group = el.name
+          ? [...document.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)].filter(isVisible)
+          : [el];
+        const fieldset = el.closest('fieldset, .question, .form-group, [data-question], div');
+        const qEl = fieldset?.querySelector('legend, p, h3, h4, .question-text, .question-label');
+        const questionText = norm(qEl?.innerText || fieldset?.getAttribute('aria-label') || el.name || '');
+        const options = group.map((r, idx) => {
+          const rLabel = (r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`)?.innerText)
+            || r.closest('label')?.innerText
+            || r.value
+            || `Option ${idx + 1}`;
+          return { label: norm(rLabel), value: r.value, checked: r.checked };
+        });
+        items.push({
+          kind: 'radio',
+          name: el.name || '',
+          questionText,
+          filled: options.some(o => o.checked),
+          options: options.map(o => o.label),
+        });
+      } else if (tag === 'select') {
+        const questionText = labelFor(el);
+        const opts = [...el.options]
+          .filter(o => o.value !== '' && !/^(?:select|choose|--)/i.test(norm(o.textContent)))
+          .map(o => norm(o.textContent));
+        const selectedOpt = el.selectedOptions?.[0];
+        const filled = Boolean(el.value && selectedOpt && !/^(?:select|choose|--)/i.test(norm(selectedOpt.textContent)));
+        items.push({
+          kind: 'select',
+          id: el.id || '',
+          name: el.name || '',
+          questionText,
+          filled,
+          options: opts,
+        });
+      } else if (type === 'checkbox') {
+        const questionText = labelFor(el);
+        items.push({
+          kind: 'checkbox',
+          id: el.id || '',
+          name: el.name || '',
+          questionText,
+          filled: el.checked,
+          options: [questionText],
+        });
+      } else {
+        const questionText = labelFor(el);
+        items.push({
+          kind: 'text',
+          id: el.id || '',
+          name: el.name || '',
+          questionText,
+          filled: norm(el.value) !== '',
+          options: [],
+        });
+      }
+    }
+    return items;
+  });
+
+  let filledCount = 0;
+  for (const ctrl of controls) {
+    if (ctrl.filled) continue;
+    const controlType = ctrl.kind === 'select' ? 'select' : ctrl.kind === 'radio' ? 'radio' : ctrl.kind === 'checkbox' ? 'checkbox' : 'text';
+    let answer = null;
+    const saved = findSavedFormAnswer(ledger.saved_form_answers, ctrl.questionText, {
+      site: 'hirist',
+      controlType,
+      optionLabels: ctrl.options,
+    });
+    if (saved?.values?.length) {
+      answer = controlType === 'text' ? saved.values[0] : saved.values;
+    } else if (controlType === 'text') {
+      answer = resolveScreeningFact(ctrl.questionText, ledger.candidate_facts);
+    } else {
+      answer = resolveScreeningOptionSelection(ctrl.questionText, ctrl.options, ledger.candidate_facts);
+    }
+
+    if (answer == null || (Array.isArray(answer) && answer.length === 0) || String(answer).trim() === '') {
+      if (typeof requestHandover === 'function') {
+        const reply = await requestHandover({
+          kind: 'unknown_question',
+          site: 'hirist',
+          stage: 'screening',
+          attemptId: attempt.id,
+          posting_id: job.posting_id,
+          jobUrl: job.url,
+          observedUrl: page.url(),
+          question: ctrl.questionText,
+          controlType,
+          options: ctrl.options,
+          reason: `Unknown Hirist screening question: ${ctrl.questionText}`,
+          actionRequired: 'provide_screening_answer',
+        });
+        if (reply?.abort) {
+          throw Error(`Hirist screening handover aborted: ${reply?.reason || 'user_aborted'}`);
+        }
+        const provided = Array.isArray(reply?.values) ? reply.values : (reply?.answer != null ? [String(reply.answer)] : []);
+        if (provided.length === 0 || String(provided[0]).trim() === '') {
+          throw Error(`unknown_screening_question:${ctrl.questionText}`);
+        }
+        answer = controlType === 'text' ? provided[0] : provided;
+        if (reply?.saveAnswer !== false && !/\b(?:password|otp|aadhaar|pan\s*card|consent|agree)\b/i.test(ctrl.questionText)) {
+          upsertSavedFormAnswer(ledgerPath, {
+            site: 'hirist',
+            questionText: ctrl.questionText,
+            controlType,
+            values: provided,
+            source: 'handover',
+          });
+        }
+      } else {
+        throw Error(`unknown_screening_question:${ctrl.questionText}`);
+      }
+    }
+
+    if (ctrl.kind === 'text') {
+      const selector = ctrl.id
+        ? `#${ctrl.id}`
+        : ctrl.name
+          ? `[name="${ctrl.name}"]`
+          : null;
+      const loc = selector
+        ? page.locator(selector).filter({ visible: true }).first()
+        : page.getByLabel(ctrl.questionText, { exact: false }).filter({ visible: true }).first();
+      await loc.fill(String(answer));
+      filledCount += 1;
+    } else if (ctrl.kind === 'select') {
+      const targetLabel = Array.isArray(answer) ? answer[0] : String(answer);
+      const selector = ctrl.id ? `#${ctrl.id}` : ctrl.name ? `select[name="${ctrl.name}"]` : 'select';
+      await page.locator(selector).filter({ visible: true }).first().selectOption({ label: targetLabel });
+      filledCount += 1;
+    } else if (ctrl.kind === 'radio') {
+      const targetLabel = Array.isArray(answer) ? answer[0] : String(answer);
+      const radioGroup = ctrl.name
+        ? page.locator(`input[type="radio"][name="${ctrl.name}"]`)
+        : page.locator('input[type="radio"]');
+      const count = await radioGroup.count();
+      let clicked = false;
+      for (let i = 0; i < count; i += 1) {
+        const r = radioGroup.nth(i);
+        const rText = await r.evaluate(el => {
+          const lbl = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : el.closest('label');
+          return (lbl?.innerText || el.value || '').replace(/\s+/g, ' ').trim();
+        });
+        if (rText.toLowerCase() === targetLabel.toLowerCase()) {
+          await r.check();
+          clicked = true;
+          break;
+        }
+      }
+      if (!clicked) {
+        await page.getByLabel(targetLabel, { exact: false }).filter({ visible: true }).first().check();
+      }
+      filledCount += 1;
+    } else if (ctrl.kind === 'checkbox') {
+      const selector = ctrl.id ? `#${ctrl.id}` : ctrl.name ? `input[type="checkbox"][name="${ctrl.name}"]` : 'input[type="checkbox"]';
+      await page.locator(selector).filter({ visible: true }).first().check();
+      filledCount += 1;
+    }
+  }
+
+  const submitBtn = page.locator('button[type="submit"], input[type="submit"], button, [role="button"]')
+    .filter({ hasText: /^(?:Submit|Apply|Continue|Send)$/i })
+    .filter({ visible: true })
+    .first();
+  await submitBtn.click();
+  return filledCount;
 }
 
 const HIRIST_APPLY_TIERS = [
@@ -397,7 +680,16 @@ export async function run({
       if (/\/screening\/?$/i.test(new URL(page.url()).pathname)) {
         evidence.screening_detected = true;
         evidence.screening_url = page.url();
-        if (command.handoverScreening === true && typeof requestHandover === 'function') {
+        if (command.allowScreeningAutoFill === true) {
+          evidence.screening_filled_count = await completeHiristScreeningForm({
+            page,
+            ledger,
+            ledgerPath,
+            job,
+            attempt,
+            requestHandover,
+          });
+        } else if (command.handoverScreening === true && typeof requestHandover === 'function') {
           const reply = await requestHandover({
             kind: 'screening_form',
             site: 'hirist',
