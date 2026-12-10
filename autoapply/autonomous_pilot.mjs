@@ -726,6 +726,11 @@ export async function discoverPortalJobs({
       : null;
 
     const feedUrlsToScan = [];
+    // Always include the portal's primary logged-in feed first for Hirist (/jobfeed) and Cutshort (/profile/all-jobs),
+    // which return live personalized postings reliably even when SEO search routes hang or return 0 cards.
+    if (!searchUrl && (site === 'hirist' || site === 'cutshort')) {
+      feedUrlsToScan.push(ledger?.discovery?.[site]?.feed_url || config.feedUrl);
+    }
     for (const combo of searchCombos) {
       const baseFeed = buildDiscoveryFeedUrl(site, {
         searchUrl,
@@ -733,12 +738,13 @@ export async function discoverPortalJobs({
         location: combo.location,
         ledger,
       });
-      feedUrlsToScan.push(baseFeed);
+      if (!feedUrlsToScan.includes(baseFeed)) feedUrlsToScan.push(baseFeed);
       if ((site === 'naukri' || site === 'hirist') && !searchUrl) {
         try {
           const p2 = new URL(baseFeed);
           p2.searchParams.set('page', '2');
-          feedUrlsToScan.push(p2.toString());
+          const p2Str = p2.toString();
+          if (!feedUrlsToScan.includes(p2Str)) feedUrlsToScan.push(p2Str);
         } catch {}
       }
     }
@@ -746,7 +752,12 @@ export async function discoverPortalJobs({
     for (const feed of feedUrlsToScan) {
       if (resolved.length >= limit) break;
       lastFeedUrl = feed;
-      await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      try {
+        await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 20000 });
+      } catch {
+        // Resilient discovery: skip slow/unreachable search URL and continue to next feed/query.
+        continue;
+      }
       const waitSel = site === 'instahyre'
         ? `${config.linkSelector}, .employer-block ul[id^="job-skills-"]`
         : config.linkSelector;

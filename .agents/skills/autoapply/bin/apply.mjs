@@ -717,30 +717,35 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
         const locations = typeof flags.locations === 'string'
           ? flags.locations.split(',').map(s => s.trim()).filter(Boolean)
           : (typeof flags.location === 'string' ? [flags.location.trim()].filter(Boolean) : undefined);
-        for (const dSite of discoverSites) {
-          const report = await discoverFn({
-            context: session.context,
-            site: dSite,
-            query: typeof flags.query === 'string' ? flags.query : undefined,
-            queries,
-            location: typeof flags.location === 'string' ? flags.location : undefined,
-            locations,
-            searchUrl: typeof flags['search-url'] === 'string' ? flags['search-url'] : undefined,
-            ledgerPath,
-            limit: discoverLimit,
-            nativeOnly: !includeExternalRedirects,
-          });
-          const jobs = Array.isArray(report?.jobs) ? report.jobs : (Array.isArray(report) ? report : []);
-          appendQueueItems(queuePath, jobs.map(j => ({
-            url: j.jobUrl || j.url,
-            site: j.site || dSite,
-            title: j.title || j.expectedTitle || '',
-            company: j.company || '',
-            score: j.score ?? 0,
-            source: `discover:${dSite}`,
-            external_redirect: Boolean(j.external_redirect),
-          })), { ledger });
-        }
+        await Promise.all(discoverSites.map(async (dSite) => {
+          try {
+            const report = await discoverFn({
+              context: session.context,
+              site: dSite,
+              query: typeof flags.query === 'string' ? flags.query : undefined,
+              queries,
+              location: typeof flags.location === 'string' ? flags.location : undefined,
+              locations,
+              searchUrl: typeof flags['search-url'] === 'string' ? flags['search-url'] : undefined,
+              ledgerPath,
+              limit: discoverLimit,
+              nativeOnly: !includeExternalRedirects,
+            });
+            const jobs = Array.isArray(report?.jobs) ? report.jobs : (Array.isArray(report) ? report : []);
+            appendQueueItems(queuePath, jobs.map(j => ({
+              url: j.jobUrl || j.url,
+              site: j.site || dSite,
+              title: j.title || j.expectedTitle || '',
+              company: j.company || '',
+              score: j.score ?? 0,
+              source: `discover:${dSite}`,
+              external_redirect: Boolean(j.external_redirect),
+            })), { ledger });
+            process.stderr.write(`[go] discovered ${jobs.length} eligible job(s) on ${dSite}\n`);
+          } catch (err) {
+            process.stderr.write(`[go] discover ${dSite} skipped: ${String(err?.message ?? err).slice(0, 140)}\n`);
+          }
+        }));
         if (targets.length === 0) {
           const limit = Number.parseInt(String(flags.limit ?? '3'), 10);
           targets = pickNextJobs(queuePath, {
