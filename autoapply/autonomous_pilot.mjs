@@ -625,11 +625,15 @@ export function buildDiscoveryFeedUrl(site, { searchUrl, query, location, ledger
   if (site === 'hirist') {
     const q = String(query ?? '').trim();
     const loc = String(location ?? '').trim();
-    if (q || loc) {
-      const params = new URLSearchParams();
-      if (q) params.set('q', q);
-      if (loc) params.set('loc', loc);
-      return `https://www.hirist.com/search?${params.toString()}`;
+    const jobFilters = ledger?.job_filters || ledger?.candidate_facts?.job_filters || {};
+    const minExp = jobFilters.min_job_max_exp_years ?? '';
+    const maxExp = jobFilters.max_job_min_exp_years ?? '';
+    const qSlug = slugify(q).replace(/-jobs$/i, '');
+    if (qSlug) {
+      return `https://www.hirist.com/search/${qSlug}-jobs?loc=${encodeURIComponent(loc)}&minexp=${encodeURIComponent(String(minExp))}&maxexp=${encodeURIComponent(String(maxExp))}&posting=&category=&searchType=&method=`;
+    }
+    if (loc) {
+      return `https://www.hirist.com/search?loc=${encodeURIComponent(loc)}`;
     }
     return ledger?.discovery?.hirist?.feed_url || config.feedUrl;
   }
@@ -779,7 +783,7 @@ export async function discoverPortalJobs({
       feedUrlsToScan.push(ledger?.discovery?.[site]?.feed_url || config.feedUrl);
     }
     if (site === 'hirist' && !searchUrl) {
-      // Real hirist.com/search?q=... routes frequently hang; /jobfeed (+ page 2) and QA category feed are fast.
+      // /jobfeed (+ page 2) is fast; user queries and /search/<slug>-jobs?... routes are used instead of broken /k/...-jobs.html.
       try {
         const p2 = new URL(ledger?.discovery?.hirist?.feed_url || config.feedUrl);
         p2.searchParams.set('page', '2');
@@ -787,26 +791,36 @@ export async function discoverPortalJobs({
         if (!feedUrlsToScan.includes(p2Str)) feedUrlsToScan.push(p2Str);
       } catch {}
       if (Array.isArray(queries) && queries.length > 0) {
+        for (const q of queries) {
+          const qUrl = buildDiscoveryFeedUrl('hirist', { query: q, ledger });
+          if (!feedUrlsToScan.includes(qUrl)) feedUrlsToScan.push(qUrl);
+        }
+        const minExp = jobFilters.min_job_max_exp_years ?? '';
+        const maxExp = jobFilters.max_job_min_exp_years ?? '';
+        const hiristSearchSlugs = [
+          'sdet',
+          'playwright',
+          'qa-automation',
+          'automation-testing',
+          'qa-lead',
+          'qa-manager',
+          'test-architect',
+          'selenium',
+          'cypress',
+          'api-testing',
+          'performance-testing',
+          'quality-engineering',
+          'qa-architect',
+          'test-lead',
+          'appium',
+          'rest-assured',
+        ];
         const extraHiristFeeds = [
+          ...hiristSearchSlugs.map(
+            (slug) => `https://www.hirist.com/search/${slug}-jobs?loc=&minexp=${encodeURIComponent(String(minExp))}&maxexp=${encodeURIComponent(String(maxExp))}&posting=&category=&searchType=&method=`,
+          ),
           'https://www.hirist.tech/c/qa-testing-jobs.html',
           'https://www.hirist.tech/c/automation-testing-jobs.html',
-          'https://www.hirist.tech/c/selenium-jobs.html',
-          'https://www.hirist.tech/c/software-testing-jobs.html',
-          'https://www.hirist.tech/c/api-testing-jobs.html',
-          'https://www.hirist.tech/c/performance-testing-jobs.html',
-          'https://www.hirist.tech/c/mobile-testing-jobs.html',
-          'https://www.hirist.tech/k/sdet-jobs.html',
-          'https://www.hirist.tech/k/playwright-jobs.html',
-          'https://www.hirist.tech/k/qa-lead-jobs.html',
-          'https://www.hirist.tech/k/qa-manager-jobs.html',
-          'https://www.hirist.tech/k/test-architect-jobs.html',
-          'https://www.hirist.tech/k/qa-automation-jobs.html',
-          'https://www.hirist.tech/k/cypress-jobs.html',
-          'https://www.hirist.tech/k/appium-jobs.html',
-          'https://www.hirist.tech/k/rest-assured-jobs.html',
-          'https://www.hirist.tech/k/quality-engineering-jobs.html',
-          'https://www.hirist.tech/k/test-lead-jobs.html',
-          'https://www.hirist.tech/k/qa-architect-jobs.html',
         ];
         for (const extra of extraHiristFeeds) {
           if (!feedUrlsToScan.includes(extra)) feedUrlsToScan.push(extra);

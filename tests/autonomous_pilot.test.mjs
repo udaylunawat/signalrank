@@ -352,6 +352,17 @@ test('buildDiscoveryFeedUrl resolves searchUrl override, query/location params, 
     'https://www.hirist.com/custom-feed',
   );
 
+  assert.equal(
+    buildDiscoveryFeedUrl('hirist', {
+      query: 'Playwright Jobs',
+      ledger: { job_filters: { min_job_max_exp_years: 7, max_job_min_exp_years: 10 } },
+    }),
+    'https://www.hirist.com/search/playwright-jobs?loc=&minexp=7&maxexp=10&posting=&category=&searchType=&method=',
+  );
+  assert.equal(
+    buildDiscoveryFeedUrl('hirist', { query: 'SDET' }),
+    'https://www.hirist.com/search/sdet-jobs?loc=&minexp=&maxexp=&posting=&category=&searchType=&method=',
+  );
   assert.equal(buildDiscoveryFeedUrl('hirist'), 'https://www.hirist.com/jobfeed');
   assert.equal(buildDiscoveryFeedUrl('cutshort'), 'https://cutshort.io/profile/all-jobs');
   assert.equal(buildDiscoveryFeedUrl('instahyre'), 'https://www.instahyre.com/candidate/opportunities/');
