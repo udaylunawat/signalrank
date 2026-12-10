@@ -18,6 +18,11 @@ import {
   isCandidateSafe,
   parseExperienceMarkdown,
 } from './schema.mjs';
+export {
+  evaluatePromotionEligibility,
+  promotePlaybookCandidate,
+  promoteSemanticCacheCandidates,
+} from './promoter.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_EXPERIENCE_PATH = resolve(__dirname, '../.agents/skills/autoapply/EXPERIENCE.md');
