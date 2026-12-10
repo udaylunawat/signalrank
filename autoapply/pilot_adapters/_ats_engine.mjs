@@ -627,7 +627,7 @@ async function openComboboxAndReadOptions(page, locator) {
   return [...new Set(options)];
 }
 
-async function fillSingleAtsField(page, field, value, { deferExtensionRace = false } = {}) {
+export async function fillSingleAtsField(page, field, value, { deferExtensionRace = false } = {}) {
   const locator = page.locator(`[data-autoapply-field="${field.fieldId}"]`);
   const valStr = normalize(value);
 
@@ -650,13 +650,36 @@ async function fillSingleAtsField(page, field, value, { deferExtensionRace = fal
   }
 
   if (field.type === 'select') {
+    const loc = locator.first();
     const match = matchBestOption(field.options, valStr) || valStr;
-    await locator.first().selectOption({ label: match });
-    const selected = normalize(await locator.first().locator('option:checked').innerText());
-    if (selected.toLowerCase() !== match.toLowerCase()) {
-      throw Error(`ATS select readback mismatch on "${field.label}"`);
+    const isAriaHidden = await loc.getAttribute('aria-hidden').catch(() => null) === 'true';
+    const isVis = !isAriaHidden && await loc.isVisible().catch(() => false);
+    if (isVis) {
+      await loc.selectOption({ label: match });
+      const selected = normalize(await loc.locator('option:checked').innerText());
+      if (selected.toLowerCase() !== match.toLowerCase()) {
+        throw Error(`ATS select readback mismatch on "${field.label}"`);
+      }
+      return selected;
     }
-    return selected;
+    // Hidden <select> (e.g. Select2 / aria-hidden="true" / tabindex="-1"):
+    // Never burn 20s waiting for visibility; force-select with short timeout + dispatch change event.
+    try {
+      await loc.selectOption({ label: match }, { force: true, timeout: 1500 });
+      await loc.evaluate(el => {
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }).catch(() => {});
+      const selected = normalize(await loc.evaluate(el => el.options[el.selectedIndex]?.textContent || '').catch(() => ''));
+      if (selected.toLowerCase() === match.toLowerCase()) {
+        return selected;
+      }
+      if (!field.required) return '';
+      throw Error(`ATS select readback mismatch on "${field.label}"`);
+    } catch (err) {
+      if (!field.required) return '';
+      throw err;
+    }
   }
 
   if (field.type === 'combobox') {

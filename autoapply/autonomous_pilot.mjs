@@ -188,7 +188,7 @@ export async function executeUnifiedTarget({
         capture,
         benchmark,
         command: effectiveCommand,
-        requestHandover,
+        requestHandover: command.nonBlockingAssisted === true ? undefined : requestHandover,
         rateGovernor,
       });
     } else {
@@ -273,13 +273,8 @@ export async function executeUnifiedTarget({
     ...(TIER1_ATS_SITES.has(site) && command.atsMode === undefined ? { atsMode: 'draft' } : {}),
   };
 
-  const effectiveRequestHandover = (site === 'workday' && command.nonBlockingAssisted === true && typeof requestHandover === 'function')
-    ? async req => {
-      if (/auth|login|sign|account|review/i.test(String(req?.kind || req?.stage || ''))) {
-        return { abort: true, action: 'abort', reason: 'non_blocking_assisted_workday' };
-      }
-      return requestHandover(req);
-    }
+  const effectiveRequestHandover = (site === 'workday' && command.nonBlockingAssisted === true)
+    ? undefined
     : requestHandover;
 
   const initialOutcome = await adapter.run({
@@ -430,7 +425,7 @@ export async function executeUnifiedTarget({
             capture,
             benchmark,
             command: extCommand,
-            requestHandover,
+            requestHandover: command.nonBlockingAssisted === true ? undefined : requestHandover,
             rateGovernor,
           });
         } else {

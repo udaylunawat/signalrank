@@ -1095,4 +1095,42 @@ test('P1-2, P1-8, P1-10, P1-11: rateGovernor acquire/telemetry, handover control
   const ledgerAfter = JSON.parse(readFileSync(env.ledgerPath, 'utf8'));
   assert.equal(ledgerAfter.saved_form_answers.length, 1, 'Essay and consent must NOT be auto-saved');
 });
+
+test('Hidden <select tabindex="-1" aria-hidden="true"> (Select2) does not time out on selectOption', async () => {
+  const { fillSingleAtsField } = await import('../autoapply/pilot_adapters/_ats_engine.mjs');
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<!doctype html><html><body><form>
+      <select id="country" tabindex="-1" aria-hidden="true" data-autoapply-field="f_6" style="display:none">
+        <option value="">Select...</option>
+        <option value="IN">India</option>
+        <option value="US">United States</option>
+      </select>
+      <script>
+        window.__changeFired = false;
+        document.getElementById('country').addEventListener('change', () => { window.__changeFired = true; });
+      </script>
+    </form></body></html>`);
+  });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const port = srv.address().port;
+  const ctx = await sharedBrowser.newContext();
+  const page = await ctx.newPage();
+  try {
+    await page.goto(`http://127.0.0.1:${port}/`);
+    const t0 = Date.now();
+    const selected = await fillSingleAtsField(
+      page,
+      { fieldId: 'f_6', type: 'select', label: 'Country', options: ['India', 'United States'], required: true },
+      'India',
+    );
+    const elapsed = Date.now() - t0;
+    assert.equal(selected, 'India');
+    assert.ok(elapsed < 3000, `Expected fast force-select (<3000ms), took ${elapsed}ms`);
+    assert.equal(await page.evaluate(() => window.__changeFired), true);
+  } finally {
+    await ctx.close();
+    await closeHttpServerFast(srv);
+  }
+});
 });
