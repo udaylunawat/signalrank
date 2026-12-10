@@ -741,9 +741,20 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               source: `discover:${dSite}`,
               external_redirect: Boolean(j.external_redirect),
             })), { ledger });
-            const diag = report && typeof report === 'object'
-              ? ` (links=${report.total_links ?? report.total_fetched ?? '?'}, seen=${report.skipped_seen ?? '?'}, filtered=${report.skipped_filtered ?? '?'})`
-              : '';
+            let diag = '';
+            if (report && typeof report === 'object') {
+              diag = ` (links=${report.links_found ?? report.total_observed ?? report.total_links ?? '?'}, seen=${report.skipped_seen ?? '?'}, filtered=${report.skipped_filtered ?? '?'})`;
+              if (jobs.length === 0) {
+                diag += ` url=${report.final_url || report.feed_url || '?'}`;
+                if (report.diagnostic) diag += ` diag=${report.diagnostic}`;
+                if (dSite === 'hiringcafe') {
+                  diag += ` source=${report.discovery_source || '?'}`;
+                  if (report.observed_json) {
+                    diag += ` json=${JSON.stringify(report.observed_json || []).slice(0, 120)}`;
+                  }
+                }
+              }
+            }
             process.stderr.write(`[go] discovered ${jobs.length} eligible job(s) on ${dSite}${diag}\n`);
           } catch (err) {
             process.stderr.write(`[go] discover ${dSite} skipped: ${String(err?.message ?? err).slice(0, 140)}\n`);
