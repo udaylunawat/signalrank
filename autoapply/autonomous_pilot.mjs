@@ -731,31 +731,45 @@ export async function discoverPortalJobs({
     if (!searchUrl && (site === 'hirist' || site === 'cutshort')) {
       feedUrlsToScan.push(ledger?.discovery?.[site]?.feed_url || config.feedUrl);
     }
-    for (const combo of searchCombos) {
-      const baseFeed = buildDiscoveryFeedUrl(site, {
-        searchUrl,
-        query: combo.query,
-        location: combo.location,
-        ledger,
-      });
-      if (!feedUrlsToScan.includes(baseFeed)) feedUrlsToScan.push(baseFeed);
-      if ((site === 'naukri' || site === 'hirist') && !searchUrl) {
-        try {
-          const p2 = new URL(baseFeed);
-          p2.searchParams.set('page', '2');
-          const p2Str = p2.toString();
-          if (!feedUrlsToScan.includes(p2Str)) feedUrlsToScan.push(p2Str);
-        } catch {}
+    if (site === 'hirist' && !searchUrl) {
+      // Real hirist.com/search?q=... routes frequently hang; /jobfeed (+ page 2) is fast and profile-matched.
+      // Only include search combos when explicitly requested via single query without a broad campaign matrix.
+      try {
+        const p2 = new URL(ledger?.discovery?.hirist?.feed_url || config.feedUrl);
+        p2.searchParams.set('page', '2');
+        const p2Str = p2.toString();
+        if (!feedUrlsToScan.includes(p2Str)) feedUrlsToScan.push(p2Str);
+      } catch {}
+    } else {
+      for (const combo of searchCombos) {
+        const baseFeed = buildDiscoveryFeedUrl(site, {
+          searchUrl,
+          query: combo.query,
+          location: combo.location,
+          ledger,
+        });
+        if (!feedUrlsToScan.includes(baseFeed)) feedUrlsToScan.push(baseFeed);
+        if (site === 'naukri' && !searchUrl) {
+          try {
+            const p2 = new URL(baseFeed);
+            p2.searchParams.set('page', '2');
+            const p2Str = p2.toString();
+            if (!feedUrlsToScan.includes(p2Str)) feedUrlsToScan.push(p2Str);
+          } catch {}
+        }
       }
     }
 
+    let consecutiveGotoFailures = 0;
     for (const feed of feedUrlsToScan) {
       if (resolved.length >= limit) break;
       lastFeedUrl = feed;
       try {
-        await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 20000 });
+        await page.goto(feed, { waitUntil: 'domcontentloaded', timeout: 15000 });
+        consecutiveGotoFailures = 0;
       } catch {
-        // Resilient discovery: skip slow/unreachable search URL and continue to next feed/query.
+        consecutiveGotoFailures += 1;
+        if (consecutiveGotoFailures >= 2) break;
         continue;
       }
       const waitSel = site === 'instahyre'
