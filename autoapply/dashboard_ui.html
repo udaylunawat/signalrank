@@ -731,9 +731,12 @@
         </div>
 
         <div class="quick-controls" id="quickControlsBar">
-          <div style="display:flex; align-items:center; gap:10px;">
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
             <strong style="font-size:13.5px;">Quick Controls</strong>
             <span class="pill pill-muted" id="pendingControlsPill">0 queued</span>
+            <span class="pill pill-muted" id="activeExecutorPill">Executor: Idle</span>
+            <button class="btn btn-danger btn-sm" id="btnStopRunner" type="button" style="display:none;">Stop</button>
+            <button class="btn btn-sm" id="btnToggleRunnerLog" type="button">Live Run Log</button>
           </div>
           <div class="quick-controls-actions">
             <button class="btn btn-sm" id="btnDryRun" type="button">Dry-Run Preflight</button>
@@ -743,6 +746,14 @@
             <button class="btn btn-sm" id="btnReconcileAll" type="button">Reconcile All</button>
             <button class="btn btn-danger btn-sm" id="btnPauseAll" type="button">Pause All Portals</button>
           </div>
+        </div>
+
+        <div class="card" id="runnerLogDrawer" style="display:none; margin-bottom:14px;">
+          <div class="card-title" style="display:flex; justify-content:space-between; align-items:center;">
+            <span>Live Run Log</span>
+            <button class="btn btn-sm" id="btnCloseRunnerLog" type="button">Hide</button>
+          </div>
+          <pre id="runnerLogOutput" style="max-height:220px; overflow:auto; font-size:11.5px; margin:0; padding:8px; background:var(--bg); border-radius:6px; white-space:pre-wrap;"></pre>
         </div>
 
         <div class="card" id="simplifyControlCard" style="margin-bottom:18px;">
@@ -1669,6 +1680,32 @@
             td.textContent = val;
             tr.appendChild(td);
           }
+          const tdAct = document.createElement('td');
+          tdAct.style.padding = '4px 6px';
+          if (Number(pb.tier) > 1 && Number(pb.success_streak) >= 3) {
+            const btnPromote = document.createElement('button');
+            btnPromote.type = 'button';
+            btnPromote.className = 'btn btn-sm btn-primary';
+            btnPromote.textContent = 'Promote → T1';
+            btnPromote.addEventListener('click', async () => {
+              btnPromote.disabled = true;
+              try {
+                const res = await api('/api/evolve/promote', {
+                  method: 'POST',
+                  body: JSON.stringify({ site: pb.site, apply: true }),
+                });
+                const status = res?.report?.status || (res?.ok ? 'promoted' : 'rejected');
+                toast(`Playbook ${pb.site}: ${status}`, res?.ok ? 'success' : 'error');
+                await loadState();
+              } catch (err) {
+                toast(`Promote failed: ${err.message}`, 'error');
+              } finally {
+                btnPromote.disabled = false;
+              }
+            });
+            tdAct.appendChild(btnPromote);
+          }
+          tr.appendChild(tdAct);
           pbBody.appendChild(tr);
         }
       }
@@ -3428,6 +3465,60 @@
         }
       });
 
+      function renderActiveRunner(runner) {
+        const pill = el('activeExecutorPill');
+        const stopBtn = el('btnStopRunner');
+        if (!pill || !stopBtn) return;
+        if (runner && runner.running) {
+          pill.textContent = `Executor: ${runner.action || 'running'} (PID ${runner.pid || '?'})`;
+          pill.className = 'pill pill-primary';
+          stopBtn.style.display = 'inline-flex';
+        } else {
+          const exitInfo = runner && runner.last_exit_code !== null && runner.last_exit_code !== undefined
+            ? ` (exit ${runner.last_exit_code})`
+            : '';
+          pill.textContent = `Executor: Idle${exitInfo}`;
+          pill.className = 'pill pill-muted';
+          stopBtn.style.display = 'none';
+        }
+        if (runner && Array.isArray(runner.recent_logs)) {
+          const out = el('runnerLogOutput');
+          if (out) {
+            out.textContent = runner.recent_logs
+              .map((l) => `[${l.stream || 'stdout'}] ${l.line || ''}`)
+              .join('\n');
+            out.scrollTop = out.scrollHeight;
+          }
+        }
+      }
+
+      function appendRunnerLogLine(entry) {
+        const out = el('runnerLogOutput');
+        if (!out || !entry || !entry.line) return;
+        const prefix = `[${entry.stream || 'stdout'}] ${entry.line}`;
+        out.textContent = out.textContent ? `${out.textContent}\n${prefix}` : prefix;
+        out.scrollTop = out.scrollHeight;
+      }
+
+      el('btnToggleRunnerLog')?.addEventListener('click', () => {
+        const drawer = el('runnerLogDrawer');
+        if (!drawer) return;
+        drawer.style.display = drawer.style.display === 'none' ? 'block' : 'none';
+      });
+      el('btnCloseRunnerLog')?.addEventListener('click', () => {
+        const drawer = el('runnerLogDrawer');
+        if (drawer) drawer.style.display = 'none';
+      });
+      el('btnStopRunner')?.addEventListener('click', async () => {
+        try {
+          const res = await api('/api/runner/stop', { method: 'POST', body: '{}' });
+          toast(res?.stopped ? 'Executor stopped' : 'No active executor', 'info');
+          if (res?.active_runner) renderActiveRunner(res.active_runner);
+        } catch (err) {
+          toast(`Stop failed: ${err.message}`, 'error');
+        }
+      });
+
       // Live SSE stream
       try {
         const es = new EventSource('/api/events');
@@ -3452,6 +3543,22 @@
         es.addEventListener('handover_resolved', onEvent);
         es.addEventListener('control_queued', onEvent);
         es.addEventListener('simplify_updated', onEvent);
+        es.addEventListener('runner_state', (ev) => {
+          try {
+            const payload = JSON.parse(ev.data || '{}');
+            if (payload.active_runner) {
+              renderActiveRunner(payload.active_runner);
+              return;
+            }
+          } catch {}
+          onEvent();
+        });
+        es.addEventListener('runner_log', (ev) => {
+          try {
+            const entry = JSON.parse(ev.data || '{}');
+            appendRunnerLogLine(entry);
+          } catch {}
+        });
         es.addEventListener('rate_updated', (ev) => {
           try {
             const payload = JSON.parse(ev.data || '{}');

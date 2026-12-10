@@ -318,7 +318,81 @@ export async function probeSimplifyReadiness({ cdpUrl = DEFAULT_CDP_URL, timeout
   };
 }
 
-export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFAULT_CDP_URL, probeSimplify = probeSimplifyReadiness }) {
+export function resolveEffectiveCdpUrl(flags = {}, env = process.env, pilotDir = '') {
+  if (typeof flags['cdp-url'] === 'string' && flags['cdp-url'].trim()) {
+    return flags['cdp-url'].trim();
+  }
+  if (typeof env.AUTOAPPLY_CDP_URL === 'string' && env.AUTOAPPLY_CDP_URL.trim()) {
+    return env.AUTOAPPLY_CDP_URL.trim();
+  }
+  if (pilotDir) {
+    const metaPath = join(pilotDir, 'chrome-profile', '.autoapply-browser.json');
+    if (existsSync(metaPath)) {
+      try {
+        const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+        if (
+          typeof meta?.port === 'number' && Number.isFinite(meta.port) && meta.port > 0
+          && typeof meta?.pid === 'number' && Number.isFinite(meta.pid) && meta.pid > 0
+        ) {
+          process.kill(meta.pid, 0);
+          return `http://127.0.0.1:${meta.port}`;
+        }
+      } catch {
+        // Stale metadata or dead PID; fall back to default CDP URL.
+      }
+    }
+  }
+  return DEFAULT_CDP_URL;
+}
+
+export function formatHumanOutput(cmd, payload) {
+  if (!payload || typeof payload !== 'object') return `${String(payload ?? '')}\n`;
+  const lines = [];
+  if (cmd === 'doctor') {
+    const mark = payload.ready_for_go ? '✓' : '✗';
+    lines.push(`${mark} AutoApply Doctor (ready_for_go=${Boolean(payload.ready_for_go)})`);
+    lines.push(`  profile_complete: ${payload.profile_complete ? '✓' : '✗'} | resume_ready: ${payload.resume_ready ? '✓' : '✗'} | cdp: ${payload.cdp?.reachable ? '✓' : '✗'}`);
+    lines.push(`  queue: ${payload.queue_queued ?? 0} queued / ${payload.queue_total ?? 0} total | pending_questions: ${payload.pending_unknown_questions_count ?? 0}`);
+    if (Array.isArray(payload.next_actions) && payload.next_actions.length > 0) {
+      lines.push('  Next actions:');
+      payload.next_actions.forEach((a, i) => {
+        lines.push(`    ${i + 1}. [${a.priority}] ${a.command} — ${a.reason}`);
+      });
+    }
+    return `${lines.join('\n')}\n`;
+  }
+  if (cmd === 'profile') {
+    lines.push(`${payload.profile_complete ? '✓' : '✗'} Profile (complete=${Boolean(payload.profile_complete)})`);
+    lines.push(`  facts: ${(payload.fact_keys_populated ?? []).join(', ') || 'none'}`);
+    if (Array.isArray(payload.missing_profile_fields) && payload.missing_profile_fields.length > 0) {
+      lines.push(`  missing: ${payload.missing_profile_fields.join(', ')}`);
+    }
+    return `${lines.join('\n')}\n`;
+  }
+  if (cmd === 'go' || cmd === 'run') {
+    const results = Array.isArray(payload.results) ? payload.results : [];
+    const okCount = results.filter(r => r.ok && !r.filtered_out).length;
+    const filteredCount = results.filter(r => r.filtered_out).length;
+    const errCount = results.filter(r => !r.ok).length;
+    lines.push(`✓ ${cmd} finished: ${okCount} ok, ${filteredCount} filtered_out, ${errCount} error`);
+    return `${lines.join('\n')}\n`;
+  }
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+function writeCliOutput(cmd, payload, flags = {}) {
+  if (flags.compact) {
+    process.stdout.write(`${JSON.stringify(payload)}\n`);
+    return;
+  }
+  if (Boolean(process.stdout.isTTY) && !flags.json && !flags.ndjson) {
+    process.stdout.write(formatHumanOutput(cmd, payload));
+    return;
+  }
+  process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+}
+
+export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFAULT_CDP_URL, probeSimplify = probeSimplifyReadiness, compact = false, verbose = false }) {
   const lockPath = `${ledgerPath}.lock`;
   const ledgerExists = existsSync(ledgerPath);
   let ledgerSummary = null;
@@ -328,8 +402,19 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
   let pendingUnknownQuestions = [];
   let simplifyMetrics = null;
   let resumeReady = false;
+  let activeBatchRemaining = {};
+  let isPlaceholderCandidate = true;
+  let missingProfileFields = ['candidate', 'email', 'city', 'experience_years', 'notice_days'];
+  let profileComplete = false;
   if (ledgerExists) {
-    ledgerSummary = readLedgerStatus(ledgerPath);
+    const rawSummary = readLedgerStatus(ledgerPath);
+    const blockedKeysCount = Array.isArray(rawSummary?.blocked_keys) ? rawSummary.blocked_keys.length : 0;
+    if (verbose && !compact) {
+      ledgerSummary = { ...rawSummary, blocked_keys_count: blockedKeysCount };
+    } else {
+      const { blocked_keys: _bk, ...restSummary } = rawSummary || {};
+      ledgerSummary = { ...restSummary, blocked_keys_count: blockedKeysCount };
+    }
     const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
     selectorDrift = Array.isArray(ledger.selector_drift) ? ledger.selector_drift : [];
     savedAnswerCount = Array.isArray(ledger.saved_form_answers) ? ledger.saved_form_answers.length : 0;
@@ -338,6 +423,21 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
     simplifyMetrics = ledger.simplify_metrics && typeof ledger.simplify_metrics === 'object' ? ledger.simplify_metrics : null;
     const defaultResume = findDefaultResumePath(pilotDir, ledger);
     resumeReady = Boolean(defaultResume && existsSync(defaultResume) && statSync(defaultResume).isFile());
+    if (ledger.playwright_batch?.limits && typeof ledger.playwright_batch.limits === 'object') {
+      const usedMap = ledger.playwright_batch.used && typeof ledger.playwright_batch.used === 'object' ? ledger.playwright_batch.used : {};
+      for (const [site, limit] of Object.entries(ledger.playwright_batch.limits)) {
+        const usedInBatch = Number(usedMap[site] ?? 0);
+        activeBatchRemaining[site] = Math.max(0, Number(limit) - (Number.isFinite(usedInBatch) ? usedInBatch : 0));
+      }
+    }
+    isPlaceholderCandidate = !ledger.candidate || ledger.candidate === 'Alex Example' || /example\.invalid$/i.test(ledger.email || '');
+    const facts = ledger.candidate_facts && typeof ledger.candidate_facts === 'object' ? ledger.candidate_facts : {};
+    const missingFacts = ['city', 'experience_years', 'notice_days'].filter(k => !facts[k]);
+    missingProfileFields = [
+      ...(isPlaceholderCandidate ? ['candidate_identity'] : []),
+      ...missingFacts,
+    ];
+    profileComplete = Boolean(!isPlaceholderCandidate && missingFacts.length === 0);
   }
   const queueSummary = summarizeQueue(queuePath);
   const capturedDir = join(pilotDir, 'captured-fixtures');
@@ -357,17 +457,38 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
     : rawSimplify;
 
   const recommendations = [];
-  if (!ledgerExists) recommendations.push('Run `apply.mjs init --pilot-dir <dir> --resume <pdf>` to initialize your workspace.');
-  if (ledgerExists && !resumeReady) recommendations.push('Provide a reviewed PDF via `--resume <pdf>` or `apply.mjs init --resume <pdf>`.');
-  if (existsSync(lockPath)) recommendations.push('Ledger lock is active; wait for the running executor or inspect before retrying.');
-  if (!cdp.reachable) recommendations.push('Start Chrome with `--remote-debugging-port=9222` so `apply.mjs go` auto-attaches with your Simplify Copilot extension.');
-  else if (cdp.mode === 'chrome_136_ws_only') {
+  const nextActions = [];
+  if (!ledgerExists) {
+    recommendations.push('Run `apply.mjs init --pilot-dir <dir> --resume <pdf>` to initialize your workspace.');
+    nextActions.push({ command: `apply.mjs init --pilot-dir ${pilotDir} --resume <pdf>`, reason: 'Initialize workspace', priority: 'high' });
+  }
+  if (ledgerExists && !resumeReady) {
+    recommendations.push('Provide a reviewed PDF via `--resume <pdf>` or `apply.mjs init --resume <pdf>`.');
+    nextActions.push({ command: `apply.mjs init --pilot-dir ${pilotDir} --resume <pdf>`, reason: 'Provide reviewed resume PDF', priority: 'high' });
+  }
+  if (ledgerExists && !profileComplete) {
+    recommendations.push(`Complete candidate profile fields (${missingProfileFields.join(', ')}) before live applications.`);
+    nextActions.push({ command: `apply.mjs profile show --pilot-dir ${pilotDir}`, reason: `Missing profile fields: ${missingProfileFields.join(', ')}`, priority: 'medium' });
+  }
+  if (existsSync(lockPath)) {
+    recommendations.push('Ledger lock is active; wait for the running executor or inspect before retrying.');
+    nextActions.push({ command: `apply.mjs doctor --pilot-dir ${pilotDir}`, reason: 'Wait for active ledger lock to clear', priority: 'high' });
+  }
+  if (!cdp.reachable) {
+    recommendations.push('Start Chrome with `--remote-debugging-port=9222` so `apply.mjs go` auto-attaches with your Simplify Copilot extension.');
+    nextActions.push({ command: `apply.mjs browser start --pilot-dir ${pilotDir}`, reason: 'Start dedicated Chrome with CDP', priority: 'high' });
+  } else if (cdp.mode === 'chrome_136_ws_only') {
     recommendations.push(`Chrome is running in \`chrome_136_ws_only\` mode (which triggers interactive approval prompts). Run \`apply.mjs browser start --pilot-dir ${pilotDir}\` for zero-prompt CDP + Simplify Copilot.`);
+    nextActions.push({ command: `apply.mjs browser start --pilot-dir ${pilotDir}`, reason: 'Avoid Chrome 136+ interactive CDP prompt', priority: 'medium' });
   } else if (!simplifyCopilot?.installed && !simplifyCopilot?.activeInCdp) {
     recommendations.push('Install or enable the Simplify Copilot Chrome extension for fastest Simplify-first autofill (AutoApply will still fill 100% cleanly as fallback).');
   }
   if (pendingUnknownQuestions.length > 0) {
     recommendations.push(`Answer ${pendingUnknownQuestions.length} pending unknown question(s) via \`apply.mjs learn pending\` / \`apply.mjs learn batch\` or the Dashboard.`);
+    nextActions.push({ command: `apply.mjs learn pending --interactive --pilot-dir ${pilotDir}`, reason: `Answer ${pendingUnknownQuestions.length} pending question(s)`, priority: 'medium' });
+  }
+  if (queueSummary.queued > 0 && ledgerExists && !existsSync(lockPath) && resumeReady) {
+    nextActions.push({ command: `apply.mjs go --pilot-dir ${pilotDir} --execute --batch auto`, reason: `Process ${queueSummary.queued} queued job(s)`, priority: 'normal' });
   }
 
   const dbPath = join(pilotDir, 'autoapply.db');
@@ -393,6 +514,9 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
     sqlite_ready: sqliteReady,
     crystallization_economics: crystallizationEconomics,
     resume_ready: resumeReady,
+    profile_complete: profileComplete,
+    missing_profile_fields: missingProfileFields,
+    active_batch_remaining: activeBatchRemaining,
     ledger_summary: ledgerSummary,
     saved_form_answers_count: savedAnswerCount,
     pending_unknown_questions_count: pendingUnknownQuestions.length,
@@ -405,17 +529,18 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
     queue_queued: queueSummary.queued,
     queue_summary: queueSummary,
     pending_captured_fixtures: pendingFixtures,
-    supported_sites: ALL_SUPPORTED_SITES,
+    ...(compact ? {} : { supported_sites: ALL_SUPPORTED_SITES }),
     cdp,
     simplify_copilot: simplifyCopilot,
     ready_for_go: Boolean(ledgerExists && !existsSync(lockPath) && resumeReady),
+    next_actions: nextActions,
     recommendations,
   };
 }
 
-async function openBrowserContext(flags, { enableAts = false, autoAttach = false, allowOpenerPopups = false, extraHosts = [] } = {}) {
+async function openBrowserContext(flags, { enableAts = false, autoAttach = false, allowOpenerPopups = false, extraHosts = [], pilotDir = '', env = process.env } = {}) {
   const { DEFAULT_ALLOWED_HOSTS, ATS_ALLOWED_HOSTS } = await loadPilotMod();
-  const cdpUrl = String(flags['cdp-url'] ?? process.env.AUTOAPPLY_CDP_URL ?? DEFAULT_CDP_URL).trim();
+  const cdpUrl = resolveEffectiveCdpUrl(flags, env, pilotDir);
   const profileDir = String(flags['profile-dir'] ?? process.env.AUTOAPPLY_PROFILE_DIR ?? '').trim();
   let attachExisting = Boolean(flags['attach-existing']);
   let detectedCdp = null;
@@ -535,11 +660,52 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     const paths = resolvePilotPaths(flags, env);
     const result = await runDoctor({
       ...paths,
-      cdpUrl: String(flags['cdp-url'] ?? env.AUTOAPPLY_CDP_URL ?? DEFAULT_CDP_URL),
+      cdpUrl: resolveEffectiveCdpUrl(flags, env, paths.pilotDir),
       probeSimplify: probeSimplifyFn,
+      compact: Boolean(flags.compact),
+      verbose: Boolean(flags.verbose),
     });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    writeCliOutput('doctor', result, flags);
     return 0;
+  }
+
+  if (cmd === 'profile') {
+    if (sub === 'show') {
+      const { pilotDir, ledgerPath } = resolvePilotPaths(flags, env);
+      const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+      const isPlaceholderCandidate = !ledger.candidate || ledger.candidate === 'Alex Example' || /example\.invalid$/i.test(ledger.email || '');
+      const facts = ledger.candidate_facts && typeof ledger.candidate_facts === 'object' ? ledger.candidate_facts : {};
+      const factKeysPopulated = Object.keys(facts).filter(k => facts[k] !== undefined && facts[k] !== null && String(facts[k]).trim() !== '');
+      const missingFacts = ['city', 'experience_years', 'notice_days'].filter(k => !facts[k]);
+      const missingProfileFields = [
+        ...(isPlaceholderCandidate ? ['candidate_identity'] : []),
+        ...missingFacts,
+      ];
+      const activeBatchRemaining = {};
+      if (ledger.playwright_batch?.limits && typeof ledger.playwright_batch.limits === 'object') {
+        const usedMap = ledger.playwright_batch.used && typeof ledger.playwright_batch.used === 'object' ? ledger.playwright_batch.used : {};
+        for (const [site, limit] of Object.entries(ledger.playwright_batch.limits)) {
+          const usedInBatch = Number(usedMap[site] ?? 0);
+          activeBatchRemaining[site] = Math.max(0, Number(limit) - (Number.isFinite(usedInBatch) ? usedInBatch : 0));
+        }
+      }
+      const dbPath = join(pilotDir, 'autoapply.db');
+      const result = {
+        status: 'ok',
+        profile_complete: Boolean(!isPlaceholderCandidate && missingFacts.length === 0),
+        has_candidate_name: Boolean(ledger.candidate && ledger.candidate !== 'Alex Example'),
+        has_email: Boolean(ledger.email && !/example\.invalid$/i.test(ledger.email)),
+        fact_keys_populated: factKeysPopulated,
+        missing_profile_fields: missingProfileFields,
+        job_filters: ledger.job_filters ?? null,
+        active_batch_id: ledger.playwright_batch?.id ?? null,
+        active_batch_remaining: activeBatchRemaining,
+        sqlite_ready: existsSync(dbPath),
+      };
+      writeCliOutput('profile', result, flags);
+      return 0;
+    }
+    throw new Error(`Unknown profile subcommand: ${sub ?? '(missing)'}. Expected show.`);
   }
 
   if (cmd === 'browser') {
@@ -633,7 +799,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     }
     const limit = Number.parseInt(String(flags.limit ?? '5'), 10);
     const includeExternalRedirects = Boolean(flags['include-external-redirects'] || flags['allow-external-redirect']);
-    const session = await openContextFn(flags, { enableAts, autoAttach: true });
+    const session = await openContextFn(flags, { enableAts, autoAttach: true, pilotDir, env });
     try {
       const report = await discoverFn({
         context: session.context,
@@ -673,7 +839,10 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     const { pilotDir, ledgerPath, queuePath } = resolvePilotPaths(flags, env);
     const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
     const execute = Boolean(flags.execute);
-    const batchId = typeof flags.batch === 'string' ? flags.batch.trim() : ledger?.playwright_batch?.id;
+    const rawBatchFlag = typeof flags.batch === 'string' ? flags.batch.trim() : '';
+    const batchId = (!rawBatchFlag || rawBatchFlag === 'auto')
+      ? (ledger?.playwright_batch?.id ?? null)
+      : rawBatchFlag;
     const simplifyFirst = flags['no-simplify'] ? false : true;
     const allowExternalRedirect = flags['native-only'] ? false : true;
     const allowAccountCreation = Boolean(flags['allow-account-creation']);
@@ -688,7 +857,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       ? validateDashboardUrl(flags['dashboard-url'])
       : (env.AUTOAPPLY_DASHBOARD_URL ? validateDashboardUrl(env.AUTOAPPLY_DASHBOARD_URL) : null);
 
-    if (execute && !flags.batch) {
+    if (execute && !batchId) {
       throw new Error('Live execution (--execute) requires explicit --batch <batchId> matching pilot-ledger.json');
     }
     const discoverSites = isGo && typeof flags.discover === 'string'
@@ -765,7 +934,10 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       autoAttach: isGo || !flags['profile-dir'],
       allowOpenerPopups: allowExternalRedirect,
       extraHosts,
+      pilotDir,
+      env,
     });
+    const ndjson = Boolean(flags.ndjson);
     const results = [];
     const unknownQuestionsCollected = [];
     let externalPortalHops = 0;
@@ -931,7 +1103,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
             })));
           }
 
-          results.push(redactForStdout({ key: target.key, site: target.site, ok: true, result: out }));
+          const okEntry = redactForStdout({ key: target.key, site: target.site, ok: true, result: out });
+          results.push(okEntry);
+          if (ndjson) process.stdout.write(`${JSON.stringify(okEntry)}\n`);
           if (target.fromQueue && !out?.chained_external_portal) {
             const nextStatus = execute
               ? (out?.status === 'submitted' ? 'submitted' : (out?.status || 'completed'))
@@ -967,19 +1141,32 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
             }
           }
           const errMsg = String(err?.message ?? err);
-          const isBatchLimit = /batch limit was consumed|rate cap.*exceeded|daily application limit reached|403009/i.test(errMsg);
-          results.push(redactForStdout({
-            key: target.key,
-            site: target.site,
-            ok: false,
-            error: errMsg,
-            captured_fixture: capturedFixtureDir,
-          }));
+          const isFilteredOut = /Job skipped by suitability filter/i.test(errMsg);
+          const isBatchLimit = !isFilteredOut && /batch limit was consumed|rate cap.*exceeded|daily application limit reached|403009/i.test(errMsg);
+          const errEntry = redactForStdout(isFilteredOut
+            ? {
+                key: target.key,
+                site: target.site,
+                ok: true,
+                filtered_out: true,
+                status: 'filtered_out',
+                filter_reason: errMsg,
+              }
+            : {
+                key: target.key,
+                site: target.site,
+                ok: false,
+                error: errMsg,
+                captured_fixture: capturedFixtureDir,
+              });
+          results.push(errEntry);
+          if (ndjson) process.stdout.write(`${JSON.stringify(errEntry)}\n`);
           if (target.fromQueue && !isBatchLimit) {
-            updateQueueItemStatus(queuePath, target.key, 'failed', { note: errMsg.slice(0, 180) });
+            updateQueueItemStatus(queuePath, target.key, isFilteredOut ? 'filtered_out' : 'failed', { note: errMsg.slice(0, 180) });
           }
           completedTargets += 1;
-          process.stderr.write(`[go] (${completedTargets}/${totalTargets}) ${target.site} ${target.key} -> ${isBatchLimit ? 'batch_limit_reached' : 'error'} (simplify=0, autoapply=0)\n`);
+          const label = isFilteredOut ? 'filtered_out' : (isBatchLimit ? 'batch_limit_reached' : 'error');
+          process.stderr.write(`[go] (${completedTargets}/${totalTargets}) ${target.site} ${target.key} -> ${label} (simplify=0, autoapply=0)\n`);
           if (isBatchLimit) return 'stop_lane';
         }
         return 'continue';
@@ -1027,7 +1214,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       } : {}),
       results,
     };
-    process.stdout.write(`${JSON.stringify(summaryPayload, null, 2)}\n`);
+    if (!ndjson) {
+      writeCliOutput(cmd, summaryPayload, flags);
+    }
     return results.every(r => r.ok) ? 0 : 1;
   }
 
@@ -1075,6 +1264,39 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     if (sub === 'pending') {
       const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
       const pending = Array.isArray(ledger.pending_unknown_questions) ? ledger.pending_unknown_questions : [];
+      if (flags.interactive) {
+        let rl = null;
+        const promptFn = deps.promptAnswer ?? (async (q) => {
+          if (!rl) {
+            const { createInterface } = await import('node:readline/promises');
+            rl = createInterface({ input: process.stdin, output: process.stdout });
+          }
+          const optsHint = Array.isArray(q.options) && q.options.length ? ` [${q.options.join(', ')}]` : '';
+          return rl.question(`[${q.site || 'all'}] ${q.question}${optsHint}: `);
+        });
+        const answersToSave = [];
+        try {
+          for (const q of pending) {
+            const ans = String((await promptFn(q)) ?? '').trim();
+            if (ans) {
+              answersToSave.push({
+                site: q.site || 'all',
+                question: q.question,
+                controlType: q.control_type || 'text',
+                answer: ans,
+                source: 'skill_cli_learn_interactive',
+              });
+            }
+          }
+        } finally {
+          if (rl) rl.close();
+        }
+        const savedResult = answersToSave.length > 0
+          ? upsertSavedFormAnswersBatch(ledgerPath, answersToSave)
+          : { added: 0, updated: 0, total: 0 };
+        process.stdout.write(`${JSON.stringify({ status: 'interactive_learned', answered: answersToSave.length, ...savedResult }, null, 2)}\n`);
+        return 0;
+      }
       process.stdout.write(`${JSON.stringify({
         pending_count: pending.length,
         items: pending,
