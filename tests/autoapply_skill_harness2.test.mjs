@@ -12,7 +12,7 @@ import { closeHttpServerFast } from './_shared_browser.mjs';
 const execFileAsync = promisify(execFile);
 import { findSavedFormAnswer } from '../autoapply/form_answers.mjs';
 import { canonicalJob, recordSelectorDrift, updatePortalRateState } from '../autoapply/pilot_guard.mjs';
-import { initPilotWorkspace, runCli, runDoctor } from '../.agents/skills/autoapply/bin/apply.mjs';
+import { checkCdpReachable, initPilotWorkspace, runCli, runDoctor } from '../.agents/skills/autoapply/bin/apply.mjs';
 import { appendQueueItems, classifyQueueUrl, inferSiteFromUrl, pickNextJobs, readQueue, recordQueueRedirectHop } from '../.agents/skills/autoapply/scripts/queue.mjs';
 import { sanitizeHtmlForFixture, scanFilesForPii, scanTextForPii } from '../.agents/skills/autoapply/scripts/sanitizer.mjs';
 import { captureUrlToSanitizedFixture } from '../.agents/skills/autoapply/scripts/snapshot_dom.mjs';
@@ -414,5 +414,24 @@ test('apply.mjs go, discover, learn batch/pending, mark-unconfirmed, and doctor 
   assert.equal(doc.simplify_copilot.activeInCdp, true);
   assert.equal(doc.supported_sites.length, 17);
   assert.equal(doc.ready_for_go, true);
+});
+
+test('checkCdpReachable detects Chrome 136+ WS-only loopback listener (404 on /json/version) and rejects non-loopback', async t => {
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(404, { 'content-type': 'text/html' });
+    res.end();
+  });
+  await new Promise(resolveListen => srv.listen(0, '127.0.0.1', resolveListen));
+  t.after(() => closeHttpServerFast(srv));
+  const { port } = srv.address();
+
+  const wsOnly = await checkCdpReachable(`ws://127.0.0.1:${port}/devtools/browser`);
+  assert.equal(wsOnly.reachable, true);
+  assert.equal(wsOnly.mode, 'chrome_136_ws_only');
+  assert.equal(wsOnly.approval_prompt_expected, true);
+  assert.equal(wsOnly.ws_url, `ws://127.0.0.1:${port}/devtools/browser`);
+
+  const remoteBlocked = await checkCdpReachable('ws://example.invalid:9222/devtools/browser');
+  assert.equal(remoteBlocked.reachable, false);
 });
 });

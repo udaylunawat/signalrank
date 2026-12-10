@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -119,8 +120,27 @@ function computeFileSha256(filePath) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+function findDefaultResumePath(pilotDir, ledger) {
+  if (ledger?.default_resume_path && existsSync(ledger.default_resume_path)) {
+    return resolve(String(ledger.default_resume_path));
+  }
+  const canonicalDefault = join(pilotDir, 'resumes', 'resume.pdf');
+  if (existsSync(canonicalDefault) && statSync(canonicalDefault).isFile()) {
+    return canonicalDefault;
+  }
+  const resumesDir = join(pilotDir, 'resumes');
+  if (existsSync(resumesDir)) {
+    const pdfs = readdirSync(resumesDir).filter(f => /\.pdf$/i.test(f) && !f.startsWith('.')).sort();
+    if (pdfs.length === 1) {
+      const candidate = join(resumesDir, pdfs[0]);
+      if (statSync(candidate).isFile()) return candidate;
+    }
+  }
+  return canonicalDefault;
+}
+
 function resolveResumeSpec(pilotDir, flags, ledger) {
-  const rawPath = flags.resume || ledger?.default_resume_path || join(pilotDir, 'resumes', 'resume.pdf');
+  const rawPath = flags.resume || findDefaultResumePath(pilotDir, ledger);
   const resumePath = resolve(String(rawPath));
   if (!existsSync(resumePath) || !statSync(resumePath).isFile()) {
     throw new Error(`Reviewed resume PDF not found at ${resumePath}. Pass --resume <pdf>.`);
@@ -203,17 +223,66 @@ export function initPilotWorkspace({ pilotDir, resumeSource = null, candidate = 
   };
 }
 
-async function checkCdpReachable(cdpUrl) {
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+function probeLoopbackTcp(host, port, timeoutMs = 400) {
+  if (!LOOPBACK_HOSTS.has(String(host || '').toLowerCase())) return Promise.resolve(false);
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolvePromise(ok);
+    };
+    const socket = createConnection({ host, port: Number(port) });
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+export async function checkCdpReachable(cdpUrl) {
   try {
     const parsed = new URL(cdpUrl);
-    const httpUrl = `http://${parsed.hostname}:${parsed.port || 9222}/json/version`;
+    const host = parsed.hostname;
+    const port = Number(parsed.port || 9222);
+    if (!LOOPBACK_HOSTS.has(host.toLowerCase())) {
+      return { reachable: false };
+    }
+    const httpUrl = `http://${host}:${port}/json/version`;
+    const wsUrl = parsed.protocol === 'ws:' || parsed.protocol === 'wss:'
+      ? cdpUrl
+      : `ws://${host}:${port}/devtools/browser`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1200);
     const res = await fetch(httpUrl, { signal: controller.signal }).catch(() => null);
     clearTimeout(timer);
-    if (!res || !res.ok) return { reachable: false, http_url: httpUrl };
-    const info = await res.json().catch(() => ({}));
-    return { reachable: true, browser: info.Browser || 'Chrome', http_url: httpUrl };
+    if (res && res.ok) {
+      const info = await res.json().catch(() => ({}));
+      return {
+        reachable: true,
+        mode: 'cdp_http',
+        browser: info.Browser || 'Chrome',
+        http_url: httpUrl,
+        ws_url: info.webSocketDebuggerUrl || wsUrl,
+      };
+    }
+    // Chrome 136+ `chrome://inspect/#remote-debugging` listens on TCP 9222
+    // and accepts WebSocket connections on ws://127.0.0.1:9222/devtools/browser
+    // while intentionally returning HTTP 404 on /json/version.
+    if ((res && res.status === 404) || await probeLoopbackTcp(host, port, 400)) {
+      return {
+        reachable: true,
+        mode: 'chrome_136_ws_only',
+        browser: 'Chrome (remote debugging WS)',
+        http_url: httpUrl,
+        ws_url: wsUrl,
+        approval_prompt_expected: true,
+      };
+    }
+    return { reachable: false, http_url: httpUrl, ws_url: wsUrl };
   } catch {
     return { reachable: false };
   }
@@ -260,8 +329,8 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
     redirectLineageCount = Array.isArray(ledger.redirect_lineage) ? ledger.redirect_lineage.length : 0;
     pendingUnknownQuestions = Array.isArray(ledger.pending_unknown_questions) ? ledger.pending_unknown_questions : [];
     simplifyMetrics = ledger.simplify_metrics && typeof ledger.simplify_metrics === 'object' ? ledger.simplify_metrics : null;
-    const defaultResume = ledger.default_resume_path || join(pilotDir, 'resumes', 'resume.pdf');
-    resumeReady = Boolean(defaultResume && existsSync(defaultResume));
+    const defaultResume = findDefaultResumePath(pilotDir, ledger);
+    resumeReady = Boolean(defaultResume && existsSync(defaultResume) && statSync(defaultResume).isFile());
   }
   const queueSummary = summarizeQueue(queuePath);
   const capturedDir = join(pilotDir, 'captured-fixtures');
@@ -269,11 +338,16 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
     ? readdirSync(capturedDir).filter(name => !name.startsWith('.'))
     : [];
   const cdp = await checkCdpReachable(cdpUrl);
-  const simplifyCopilot = await probeSimplify({ cdpUrl, timeoutMs: 1200 }).catch(() => ({
+  // Avoid triggering Chrome 136+'s interactive "Allow remote debugging?" dialog on read-only doctor checks.
+  const simplifyProbeUrl = cdp.mode === 'chrome_136_ws_only' ? null : cdpUrl;
+  const rawSimplify = await probeSimplify({ cdpUrl: simplifyProbeUrl, timeoutMs: 1200 }).catch(() => ({
     installed: false,
     activeInCdp: false,
     cdpReachable: Boolean(cdp.reachable),
   }));
+  const simplifyCopilot = cdp.mode === 'chrome_136_ws_only'
+    ? { ...rawSimplify, cdpReachable: true }
+    : rawSimplify;
 
   const recommendations = [];
   if (!ledgerExists) recommendations.push('Run `apply.mjs init --pilot-dir <dir> --resume <pdf>` to initialize your workspace.');
@@ -319,10 +393,11 @@ async function openBrowserContext(flags, { enableAts = false, autoAttach = false
   const cdpUrl = String(flags['cdp-url'] ?? process.env.AUTOAPPLY_CDP_URL ?? DEFAULT_CDP_URL).trim();
   const profileDir = String(flags['profile-dir'] ?? process.env.AUTOAPPLY_PROFILE_DIR ?? '').trim();
   let attachExisting = Boolean(flags['attach-existing']);
+  let detectedCdp = null;
 
   if (!attachExisting && autoAttach && !profileDir) {
-    const probe = await checkCdpReachable(cdpUrl);
-    if (probe.reachable) {
+    detectedCdp = await checkCdpReachable(cdpUrl);
+    if (detectedCdp.reachable) {
       attachExisting = true;
     }
   }
@@ -335,11 +410,15 @@ async function openBrowserContext(flags, { enableAts = false, autoAttach = false
     : [...new Set([...baseHosts, ...extraHosts.filter(Boolean)])];
 
   if (attachExisting) {
+    const connectWsUrl = detectedCdp?.ws_url || cdpUrl;
+    if (detectedCdp?.mode === 'chrome_136_ws_only') {
+      process.stderr.write(`[autoapply] Connecting to Chrome remote debugging (${connectWsUrl}) — click "Allow" in Chrome if prompted.\n`);
+    }
     const [{ openApprovedCdpBridge }, { chromium }] = await Promise.all([
       import('../../../../autoapply/cdp_bridge.mjs'),
       import('../../../../autoapply/browser_runtime.mjs'),
     ]);
-    const bridge = await openApprovedCdpBridge(cdpUrl, {
+    const bridge = await openApprovedCdpBridge(connectWsUrl, {
       timeoutMs: 180000,
       allowedHosts,
     });
