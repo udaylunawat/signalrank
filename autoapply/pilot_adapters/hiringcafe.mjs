@@ -346,18 +346,22 @@ export async function discoverHiringCafeJobs({
     const task = (async () => {
       try {
         const url = response.url();
-        if (response.status() < 200 || response.status() >= 300) return;
+        const status = response.status();
         const contentType = response.headers()['content-type'] || '';
-        if (!contentType.includes('json')) return;
+        const isApiOrNextData = /\/api\/|\/_next\/data\//i.test(url);
+        if (!isApiOrNextData && (status < 200 || status >= 300 || !contentType.includes('json'))) return;
         if (!/hiring\.cafe|hiringcafe\.com|127\.0\.0\.1|localhost|\/api\//i.test(url)) return;
-        const body = await response.json().catch(() => null);
-        if (observedJsonResponses.length < 10) {
+        const body = contentType.includes('json') ? await response.json().catch(() => null) : null;
+        if (observedJsonResponses.length < 15) {
           const u = new URL(url);
           observedJsonResponses.push({
             path: u.pathname,
+            status,
+            contentType: contentType.split(';')[0].trim(),
             keys: body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body).slice(0, 10) : (Array.isArray(body) ? [`array(${body.length})`] : []),
           });
         }
+        if (status < 200 || status >= 300 || !body) return;
         const items = extractJobsArrayFromApiPayload(body);
         if (items.length > 0 && items.some(it => it && typeof it === 'object' && (
           it.apply_url || it.applyUrl || it.job_information || it.v5_processed_job_data ||
@@ -393,6 +397,82 @@ export async function discoverHiringCafeJobs({
 
     let rawItems = capturedApiItems;
     let discoverySource = 'passive_api';
+
+    if (rawItems.length === 0) {
+      let currentHost = '';
+      try {
+        currentHost = new URL(page.url() || feedUrl).hostname.toLowerCase();
+      } catch {}
+      const isLiveHiringCafe = currentHost === 'hiring.cafe' || currentHost.endsWith('.hiring.cafe')
+        || currentHost === 'hiringcafe.com' || currentHost.endsWith('.hiringcafe.com');
+
+      if (isLiveHiringCafe) {
+        let stateObj = null;
+        try {
+          const rawParam = new URL(page.url() || feedUrl).searchParams.get('searchState');
+          if (rawParam) stateObj = JSON.parse(rawParam);
+        } catch {}
+        if (!stateObj || typeof stateObj !== 'object') {
+          stateObj = { searchQuery: query || '', dateFetchedPastNDays };
+        }
+
+        const apiAttempt = await page.evaluate(async ({ initialState }) => {
+          const postSearch = async state => {
+            try {
+              const res = await fetch('/api/search-jobs', {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ size: 40, page: 0, searchState: state }),
+              });
+              const payload = await res.json().catch(() => null);
+              return { status: res.status, ok: res.ok, payload };
+            } catch {
+              return { status: 0, ok: false, payload: null };
+            }
+          };
+
+          const first = await postSearch(initialState);
+          return { first, hasExcluded: Boolean(initialState?.excludedCompanies) };
+        }, { initialState: stateObj }).catch(() => null);
+
+        let sameOriginStatus = apiAttempt?.first?.status ?? 0;
+        let sameOriginItems = extractJobsArrayFromApiPayload(apiAttempt?.first?.payload);
+
+        if (sameOriginItems.length === 0 && apiAttempt?.hasExcluded) {
+          const { excludedCompanies: _omitted, ...stateWithoutExcluded } = stateObj;
+          const retryAttempt = await page.evaluate(async ({ retryState }) => {
+            try {
+              const res = await fetch('/api/search-jobs', {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ size: 40, page: 0, searchState: retryState }),
+              });
+              const payload = await res.json().catch(() => null);
+              return { status: res.status, payload };
+            } catch {
+              return { status: 0, payload: null };
+            }
+          }, { retryState: stateWithoutExcluded }).catch(() => null);
+          if (retryAttempt) {
+            sameOriginStatus = retryAttempt.status ?? sameOriginStatus;
+            sameOriginItems = extractJobsArrayFromApiPayload(retryAttempt.payload);
+          }
+        }
+
+        observedJsonResponses.push({
+          path: '/api/search-jobs(post)',
+          status: sameOriginStatus,
+          count: sameOriginItems.length,
+        });
+
+        if (sameOriginItems.length > 0) {
+          rawItems = sameOriginItems;
+          discoverySource = 'same_origin_api';
+        }
+      }
+    }
 
     if (rawItems.length === 0) {
       discoverySource = 'dom_fallback';
@@ -635,7 +715,21 @@ export async function discoverHiringCafeJobs({
       } else if (/login|sign[-_]?in|otp/i.test(finalUrl)) {
         diagnostic = 'auth_gate_redirect';
       } else {
-        diagnostic = 'no_api_or_dom_jobs';
+        const uiHint = await page.evaluate(() => {
+          const norm = s => String(s ?? '')
+            .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const headings = [...document.querySelectorAll('h1, h2')]
+            .map(el => norm(el.innerText || el.textContent))
+            .filter(Boolean);
+          const buttons = [...document.querySelectorAll('button')]
+            .slice(0, 5)
+            .map(el => norm(el.innerText || el.textContent))
+            .filter(Boolean);
+          return [...new Set([...headings, ...buttons])].join(' | ').slice(0, 100);
+        }).catch(() => '');
+        diagnostic = uiHint ? `no_api_or_dom_jobs:${uiHint}` : 'no_api_or_dom_jobs';
       }
     }
 
