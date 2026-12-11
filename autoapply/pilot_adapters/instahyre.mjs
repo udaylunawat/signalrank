@@ -15,7 +15,6 @@ import {
   setCachedIdentity,
   shouldReuseSharedProfileResume,
   validatePilotRun,
-  verifyExpectedHeading,
   writeAdapterEvidence,
 } from './_shared.mjs';
 
@@ -26,6 +25,36 @@ function isAuthOrOtpGate(url, bodyText, hasPassword) {
   return hasPassword ||
     /change_mobile_number|verify_mobile_number|login|sign[-_]?in|register/i.test(pathname) ||
     /\b(?:verify your mobile|send otp|verify & continue)\b/i.test(bodyText);
+}
+
+function extractCoreTitle(expectedTitle) {
+  if (!expectedTitle) return '';
+  return expectedTitle.includes(' - ')
+    ? expectedTitle.split(' - ').slice(1).join(' - ').trim()
+    : expectedTitle;
+}
+
+async function verifyInstahyreHeading(page, expectedTitle, timeoutMs = 10000) {
+  if (!expectedTitle) return;
+  const coreTitle = extractCoreTitle(expectedTitle);
+  const expectedLower = normalize(expectedTitle).toLowerCase();
+  const coreLower = normalize(coreTitle).toLowerCase();
+  const headingLocator = page.locator('h1, h2, .profile-info h1, .job-title, [class*="job-title" i]').filter({ visible: true });
+
+  const deadline = Date.now() + timeoutMs;
+  let lastHeadings = [];
+  while (Date.now() < deadline) {
+    const texts = await headingLocator.allInnerTexts().catch(() => []);
+    lastHeadings = texts.map(t => normalize(t)).filter(Boolean);
+    const matched = lastHeadings.some(h => {
+      const hLower = h.toLowerCase();
+      return (expectedLower && hLower.includes(expectedLower)) ||
+        (coreLower && hLower.includes(coreLower));
+    });
+    if (matched) return;
+    await page.waitForTimeout(200);
+  }
+  throw Error(`Expected heading "${expectedTitle}" not found on page (saw: ${lastHeadings.slice(0, 3).join(' | ') || 'none'})`);
 }
 
 async function openOpportunityModalInSpa(page, job, expectedTitle, { rateGovernor } = {}) {
@@ -46,49 +75,102 @@ async function openOpportunityModalInSpa(page, job, expectedTitle, { rateGoverno
   await closeAnyModal();
 
   let card = page.locator(`.employer-block:has(#job-skills-${job.posting_id})`).first();
-  if (await card.count() === 0) {
-    // Try next page (page 2 of recommended opportunities)
+  for (let pageAttempt = 0; pageAttempt < 2 && await card.count() === 0; pageAttempt += 1) {
     const nextBtn = page.locator('.pagination a, .pagination button, button, a').filter({ hasText: /^Next(?:\s*»)?$/i }).filter({ visible: true }).first();
-    if (await nextBtn.count() > 0) {
-      await nextBtn.click({ timeout: 5000 }).catch(() => null);
-      card = page.locator(`.employer-block:has(#job-skills-${job.posting_id})`).first();
-      await card.waitFor({ state: 'visible', timeout: 1500 }).catch(() => null);
-    }
+    if (await nextBtn.count() === 0) break;
+    await nextBtn.click({ timeout: 5000 }).catch(() => null);
+    card = page.locator(`.employer-block:has(#job-skills-${job.posting_id})`).first();
+    await card.waitFor({ state: 'visible', timeout: 1500 }).catch(() => null);
   }
   if (await card.count() === 0) {
     throw Error(`Instahyre SPA opportunity card not found for job ${job.posting_id}`);
   }
-  const viewBtn = card.locator('button.btn-interested, #employer-profile-opportunity').filter({ visible: true }).first();
+
+  const coreTitle = extractCoreTitle(expectedTitle);
+  const directCardApply = card.locator('button, a').filter({ hasText: /^Apply(?: Now)?$/i }).filter({ visible: true }).first();
+  if (await directCardApply.count() > 0) {
+    const cardText = normalize(await card.innerText().catch(() => ''));
+    if (expectedTitle) {
+      const cardLower = cardText.toLowerCase();
+      if (!cardLower.includes(coreTitle.toLowerCase()) && !cardLower.includes(expectedTitle.toLowerCase())) {
+        throw Error('Instahyre SPA modal title mismatch');
+      }
+    }
+    if (closedPattern.test(cardText)) {
+      throw Error('Instahyre SPA posting is already applied, unavailable or uncertain');
+    }
+    return directCardApply;
+  }
+
+  const viewBtn = card.locator('button.btn-interested, #employer-profile-opportunity, a:has-text("View")').filter({ visible: true }).first();
   if (await viewBtn.count() === 0) {
     throw Error(`Instahyre SPA View job control unavailable for job ${job.posting_id}`);
   }
   await viewBtn.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' })).catch(() => null);
   await viewBtn.click({ timeout: 8000 }).catch(() => viewBtn.evaluate(el => el.click()));
 
-  const modalContainer = page.locator('#candidate-opportunity-modal, .modal.in, .modal.show, [role="dialog"]')
-    .filter({ visible: true })
-    .first();
-  await modalContainer.waitFor({ state: 'visible', timeout: 15000 });
-  const modalBody = normalize(await modalContainer.innerText().catch(() => ''));
-  if (expectedTitle) {
-    const coreTitle = expectedTitle.includes(' - ') ? expectedTitle.split(' - ').slice(1).join(' - ').trim() : expectedTitle;
-    if (!modalBody.toLowerCase().includes(coreTitle.toLowerCase()) &&
-        !modalBody.toLowerCase().includes(expectedTitle.toLowerCase())) {
-      throw Error('Instahyre SPA modal title mismatch');
+  const containerSelector = '#candidate-opportunity-modal, .modal.in, .modal.show, .modal-dialog, .modal-content, [role="dialog"], [class*="job-details" i], [class*="opportunity-detail" i], #job-details-modal';
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    const currentUrl = page.url();
+    const bodyText = normalize(await page.locator('body').innerText().catch(() => ''));
+    if (isAuthOrOtpGate(currentUrl, bodyText, await page.locator('input[type="password"]').count() > 0)) {
+      throw Error('Instahyre mobile OTP verification or login is required');
     }
+
+    // (a) URL navigation to /job-<id>
+    if (/\/job-\d+/i.test(currentUrl)) {
+      if (closedPattern.test(bodyText)) {
+        throw Error('Instahyre SPA posting is already applied, unavailable or uncertain');
+      }
+      const applied = page.getByRole('button', { name: /^(?:already )?applied$/i }).filter({ visible: true });
+      if (await applied.count() > 0) {
+        throw Error('Instahyre SPA posting already shows Applied');
+      }
+      const directApply = page.getByRole('button', { name: /^Apply(?: Now)?$/i }).filter({ visible: true }).first();
+      if (await directApply.count() > 0) {
+        await verifyInstahyreHeading(page, expectedTitle);
+        return directApply;
+      }
+    }
+
+    // (b) Visible modal/drawer/detail container
+    const containers = page.locator(containerSelector).filter({ visible: true });
+    const containerCount = await containers.count();
+    for (let i = 0; i < containerCount; i += 1) {
+      const container = containers.nth(i);
+      const containerApply = container.locator('button').filter({ hasText: /^Apply(?: Now)?$/i }).filter({ visible: true });
+      const containerApplied = container.locator('button').filter({ hasText: /^(?:already )?applied$/i }).filter({ visible: true });
+      if (await containerApply.count() === 0 && await containerApplied.count() === 0) continue;
+
+      const modalBody = normalize(await container.innerText().catch(() => ''));
+      if (expectedTitle) {
+        const modalLower = modalBody.toLowerCase();
+        if (!modalLower.includes(coreTitle.toLowerCase()) && !modalLower.includes(expectedTitle.toLowerCase())) {
+          throw Error('Instahyre SPA modal title mismatch');
+        }
+      }
+      if (closedPattern.test(modalBody)) {
+        throw Error('Instahyre SPA posting is already applied, unavailable or uncertain');
+      }
+      if (await containerApplied.count() > 0) {
+        throw Error('Instahyre SPA posting already shows Applied');
+      }
+      return containerApply.first();
+    }
+
+    // (c) Newly visible Apply button on the page paired with coreTitle visible in active detail container
+    const pageApply = page.locator('button').filter({ hasText: /^Apply(?: Now)?$/i }).filter({ visible: true });
+    if (await pageApply.count() > 0 && (!expectedTitle || bodyText.toLowerCase().includes(coreTitle.toLowerCase()) || bodyText.toLowerCase().includes(expectedTitle.toLowerCase()))) {
+      if (closedPattern.test(bodyText)) {
+        throw Error('Instahyre SPA posting is already applied, unavailable or uncertain');
+      }
+      return pageApply.first();
+    }
+
+    await page.waitForTimeout(200);
   }
-  if (closedPattern.test(modalBody)) {
-    throw Error('Instahyre SPA posting is already applied, unavailable or uncertain');
-  }
-  const modalApplied = modalContainer.locator('button').filter({ hasText: /^(?:already )?applied$/i }).filter({ visible: true });
-  if (await modalApplied.count() > 0) {
-    throw Error('Instahyre SPA posting already shows Applied');
-  }
-  const modalApply = modalContainer.locator('button')
-    .filter({ hasText: /^Apply(?: Now)?$/i })
-    .filter({ visible: true });
-  await modalApply.first().waitFor({ state: 'visible', timeout: 15000 });
-  return modalApply.first();
+  throw Error(`Instahyre SPA opportunity modal/detail did not open for job ${job.posting_id}`);
 }
 
 async function verifyJob(page, job, expectedTitle, { rateGovernor, allowLoopback = false } = {}) {
@@ -112,7 +194,7 @@ async function verifyJob(page, job, expectedTitle, { rateGovernor, allowLoopback
   }
   const buttons = page.getByRole('button', { name: /^Apply(?: Now)?$/i }).filter({ visible: true });
   if (await buttons.count() >= 1) {
-    await verifyExpectedHeading(page, expectedTitle);
+    await verifyInstahyreHeading(page, expectedTitle);
     return { button: buttons.first(), mode: 'direct_page', externalPreview: null };
   }
   const externalPreview = await inspectExternalApplyControl(page, {
@@ -120,7 +202,7 @@ async function verifyJob(page, job, expectedTitle, { rateGovernor, allowLoopback
     allowLoopback,
   });
   if (externalPreview.found) {
-    await verifyExpectedHeading(page, expectedTitle);
+    await verifyInstahyreHeading(page, expectedTitle);
     return { button: null, mode: 'external_redirect', externalPreview };
   }
   // Live Instahyre public job pages (/job-<id>-...) do not expose an Apply button;
