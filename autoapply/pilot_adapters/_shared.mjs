@@ -1239,7 +1239,8 @@ export async function resolveExternalPortalRedirect({
         const check = classifyExternalPortalUrl(loc, { allowLoopback, sourceSite });
         if (check.valid) {
           apiRedirectUrl = loc;
-          setTimeout(() => resolveApiRedirect?.({ kind: 'api_redirect', targetUrl: loc }), 1200).unref?.();
+          // 3xx Location redirects are active browser navigations; give same-tab/popup plenty of time to settle.
+          setTimeout(() => resolveApiRedirect?.({ kind: 'api_redirect', targetUrl: loc }), 3500).unref?.();
           return;
         }
       }
@@ -1280,12 +1281,22 @@ export async function resolveExternalPortalRedirect({
     if (winner?.kind === 'api_redirect' && winner.targetUrl) {
       const destination = classifyExternalPortalUrl(winner.targetUrl, { allowLoopback, sourceSite });
       if (destination.valid) {
+        let sameTabLanded = false;
+        try {
+          const curUrl = page.url();
+          if (curUrl && curUrl !== initialUrl && curUrl !== 'about:blank') {
+            const parsedCur = new URL(curUrl);
+            sameTabLanded = !sourceSite || !isHostAllowedForSite(sourceSite, parsedCur.hostname);
+          }
+        } catch {
+          sameTabLanded = false;
+        }
         return buildHandoff({
           targetUrl: winner.targetUrl,
           destination,
           popupOpened: false,
-          targetPage: null,
-          resolutionMethod: 'click_api_redirect',
+          targetPage: sameTabLanded ? page : null,
+          resolutionMethod: sameTabLanded ? 'click_same_tab' : 'click_api_redirect',
         });
       }
     }

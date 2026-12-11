@@ -1,4 +1,4 @@
-import { basename } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
   findSavedFormAnswer, hasPastInterviewDate, resolveCtcTextAnswer, resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
@@ -427,6 +427,7 @@ async function resolveWithOpenRouterIfConfigured(questionText, controlType, opti
       key,
       fetcher: openRouterCfg.fetcher,
       modelId: openRouterCfg.modelId,
+      statePath: openRouterCfg.statePath ?? (ledgerPath ? join(dirname(ledgerPath), 'openrouter-cooldown.json') : undefined),
       cacheEntries,
       site: 'naukri',
       onCacheStore: (field, storeInfo) => {

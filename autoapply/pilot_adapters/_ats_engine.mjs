@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
   findSavedFormAnswer,
   matchOptionValue,
@@ -1028,9 +1028,10 @@ export async function fillAtsFieldsSimplifyFirst({
       })),
       openRouterRegistry,
       {
-        key: command.openRouterKey || process.env.OPENROUTER_API_KEY || '',
+        key: command.openRouterKey ?? process.env.OPENROUTER_API_KEY ?? '',
         fetcher: command.openRouterFetcher,
         modelId: command.openRouterModelId,
+        statePath: command.openRouterStatePath ?? (ledgerPath ? join(dirname(ledgerPath), 'openrouter-cooldown.json') : undefined),
         cacheEntries,
         site,
         onCacheHit: (f, hit) => {

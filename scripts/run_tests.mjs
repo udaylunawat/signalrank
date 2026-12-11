@@ -105,6 +105,8 @@ async function main() {
   let browserServers = [];
   let poolDir = null;
   const childEnv = { ...process.env };
+  // Never inherit live OpenRouter credentials into automated loopback tests.
+  delete childEnv.OPENROUTER_API_KEY;
 
   if (poolSize > 0) {
     try {
