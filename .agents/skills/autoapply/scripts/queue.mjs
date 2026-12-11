@@ -222,17 +222,22 @@ export function summarizeQueue(queuePath) {
   return {
     total: items.length,
     queued: byStatus.queued || 0,
+    paused_qa: byStatus.paused_qa || 0,
+    filtered_out: byStatus.filtered_out || 0,
     by_site: bySite,
     by_status: byStatus,
   };
 }
 
-export function pickNextJobs(queuePath, { site = null, limit = 5, ledger = null, includePreflightReady = false } = {}) {
+export function pickNextJobs(queuePath, { site = null, limit = 5, ledger = null, includePreflightReady = false, includePausedQa = false } = {}) {
   const items = readQueue(queuePath);
   const targetSite = site ? String(site).trim().toLowerCase() : null;
   const blockedKeys = ledger ? getBlockedAttemptKeys(ledger) : null;
   const eligible = items.filter(item => {
-    const isEligibleStatus = item.status === 'queued' || (includePreflightReady && item.status === 'preflight_ready');
+    const isEligibleStatus =
+      item.status === 'queued' ||
+      (includePreflightReady && item.status === 'preflight_ready') ||
+      (includePausedQa && item.status === 'paused_qa');
     if (!isEligibleStatus) return false;
     if (targetSite && item.site !== targetSite) return false;
     if (blockedKeys && (blockedKeys.has(item.key) || (item.source_key && blockedKeys.has(item.source_key)))) {

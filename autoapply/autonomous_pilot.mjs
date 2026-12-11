@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { runPlaybook } from './runtime/playbook_runner.mjs';
@@ -22,6 +23,180 @@ import { attachSafeTrackerTrimming, normalize } from './pilot_adapters/_shared.m
 import { buildHiringCafeSearchUrl, discoverHiringCafeJobs } from './pilot_adapters/hiringcafe.mjs';
 import { matchesJobFilters } from './form_answers.mjs';
 import { PortalRateGovernor } from './rate_governor.mjs';
+
+export const FRESHNESS_WINDOWS = Object.freeze([
+  { id: '24h', maxDays: 1 },
+  { id: '3d', maxDays: 3 },
+  { id: '7d', maxDays: 7 },
+  { id: '15d', maxDays: 15 },
+]);
+
+export function computeSafeConcurrency({
+  totalMemBytes = os.totalmem(),
+  requestedConcurrency = null,
+  lowMemory = false,
+} = {}) {
+  const totalMemGb = Math.round((Number(totalMemBytes) / (1024 ** 3)) * 100) / 100;
+  if (lowMemory === true || totalMemBytes <= 8.5 * (1024 ** 3)) {
+    return {
+      maxConcurrentPages: 1,
+      sequential: true,
+      profile: 'low_memory_8gb',
+      totalMemGb,
+    };
+  }
+  const req = requestedConcurrency == null ? null : Math.max(1, Math.floor(Number(requestedConcurrency) || 1));
+  if (totalMemBytes <= 12.5 * (1024 ** 3)) {
+    const maxConcurrentPages = Math.min(req ?? 2, 2);
+    return {
+      maxConcurrentPages,
+      sequential: maxConcurrentPages === 1,
+      profile: 'medium_memory_12gb',
+      totalMemGb,
+    };
+  }
+  const maxConcurrentPages = Math.min(req ?? 3, 4);
+  return {
+    maxConcurrentPages,
+    sequential: maxConcurrentPages === 1,
+    profile: 'standard_memory',
+    totalMemGb,
+  };
+}
+
+export function createConcurrencyLimiter(maxConcurrent = 1) {
+  const limit = Math.max(1, Math.floor(Number(maxConcurrent) || 1));
+  let active = 0;
+  const queue = [];
+  const next = () => {
+    if (active >= limit || queue.length === 0) return;
+    active += 1;
+    const { fn, resolve, reject } = queue.shift();
+    Promise.resolve()
+      .then(fn)
+      .then(resolve, reject)
+      .finally(() => {
+        active -= 1;
+        next();
+      });
+  };
+  return function runWithLimit(fn) {
+    return new Promise((resolve, reject) => {
+      queue.push({ fn, resolve, reject });
+      next();
+    });
+  };
+}
+
+function classifyAgeDaysWindow(ageDays) {
+  if (ageDays == null || !Number.isFinite(ageDays) || ageDays < 0) return 'unknown';
+  if (ageDays <= 1) return '24h';
+  if (ageDays <= 3) return '3d';
+  if (ageDays <= 7) return '7d';
+  if (ageDays <= 15) return '15d';
+  return '>15d';
+}
+
+export function parsePostedAgeDays(rawText, { nowMs = Date.now() } = {}) {
+  const raw = String(rawText ?? '').replace(/\s+/g, ' ').trim();
+  if (!raw) return { ageDays: null, window: 'unknown', raw: '' };
+  const lower = raw.toLowerCase();
+
+  if (/\b(just now|few seconds? ago|moments? ago|today|few hours? ago|hours? ago|mins? ago|minutes? ago)\b/i.test(lower)) {
+    return { ageDays: 0, window: '24h', raw };
+  }
+  if (/\byesterday\b/i.test(lower)) {
+    return { ageDays: 1, window: '24h', raw };
+  }
+
+  let match = lower.match(/\b(\d+)\s*(?:hr|hrs|hour|hours|h|min|mins|minute|minutes|m)\s*(?:ago)?\b/i);
+  if (match && /\bago\b/i.test(lower)) {
+    const num = Number(match[1]);
+    const isHour = /h/i.test(match[0]);
+    const ageDays = isHour ? Math.round((num / 24) * 100) / 100 : 0;
+    return { ageDays, window: classifyAgeDaysWindow(ageDays), raw };
+  }
+
+  match = lower.match(/\b(\d+)\+?\s*(?:d|day|days)\s*(?:ago)?\b/i);
+  if (match) {
+    const ageDays = Number(match[1]);
+    return { ageDays, window: classifyAgeDaysWindow(ageDays), raw };
+  }
+
+  match = lower.match(/\b(\d+)\+?\s*(?:w|wk|wks|week|weeks)\s*(?:ago)?\b/i);
+  if (match) {
+    const ageDays = Number(match[1]) * 7;
+    return { ageDays, window: classifyAgeDaysWindow(ageDays), raw };
+  }
+
+  match = lower.match(/\b(\d+)\+?\s*(?:mo|mos|month|months)\s*(?:ago)?\b/i);
+  if (match) {
+    const ageDays = Number(match[1]) * 30;
+    return { ageDays, window: classifyAgeDaysWindow(ageDays), raw };
+  }
+
+  const isoMatch = raw.match(/\b(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)?)\b/);
+  if (isoMatch) {
+    const parsedMs = Date.parse(isoMatch[1]);
+    if (Number.isFinite(parsedMs)) {
+      const ageDays = Math.max(0, Math.round(((nowMs - parsedMs) / 86_400_000) * 100) / 100);
+      return { ageDays, window: classifyAgeDaysWindow(ageDays), raw };
+    }
+  }
+
+  return { ageDays: null, window: 'unknown', raw };
+}
+
+export function groupAndDedupeByFreshness(jobs = [], { windows = FRESHNESS_WINDOWS, maxWindowDays = 15 } = {}) {
+  const grouped = {};
+  for (const w of windows) grouped[w.id] = [];
+  grouped.unknown = [];
+
+  const seenKeys = new Set();
+  const seenSignatures = new Set();
+  let duplicatesRemoved = 0;
+
+  for (const job of jobs) {
+    if (!job || typeof job !== 'object') continue;
+    const key = job.key ? String(job.key).trim() : '';
+    const companyNorm = normalize(job.company || '').toLowerCase();
+    const titleNorm = normalize(job.expectedTitle || job.title || '').toLowerCase();
+    const sig = companyNorm && titleNorm ? `${companyNorm}::${titleNorm}` : '';
+
+    if ((key && seenKeys.has(key)) || (sig && seenSignatures.has(sig))) {
+      duplicatesRemoved += 1;
+      continue;
+    }
+    if (key) seenKeys.add(key);
+    if (sig) seenSignatures.add(sig);
+
+    const parsed = job.freshness_window
+      ? { ageDays: job.posted_age_days ?? null, window: job.freshness_window }
+      : parsePostedAgeDays(job.posted_at_raw || '');
+
+    if (parsed.ageDays != null && parsed.ageDays > maxWindowDays) {
+      continue;
+    }
+    const bucket = grouped[parsed.window] ? parsed.window : 'unknown';
+    grouped[bucket].push(job);
+  }
+
+  const ordered = [];
+  const counts = {};
+  for (const w of windows) {
+    counts[w.id] = grouped[w.id].length;
+    ordered.push(...grouped[w.id]);
+  }
+  counts.unknown = grouped.unknown.length;
+  ordered.push(...grouped.unknown);
+
+  return {
+    ordered,
+    grouped,
+    counts,
+    duplicates_removed: duplicatesRemoved,
+  };
+}
 
 export const discoveryConfigs = {
   hirist: {
@@ -760,6 +935,7 @@ export async function discoverPortalJobs({
   persistAssistedQueue = true,
   verifyCardTitles = false,
   fastDiscovery = false,
+  freshnessWindows = false,
 } = {}) {
   const config = discoveryConfigs[site];
   if (!config) throw Error(`Unsupported discovery site: ${site}`);
@@ -1083,6 +1259,8 @@ export async function discoverPortalJobs({
         const salaryEl = card ? card.querySelector(salarySelector) : null;
         const cardTextFull = norm(card?.innerText || '');
         const salarySource = norm(salaryEl?.innerText || cardTextFull);
+        const dateEl = card ? card.querySelector('time, [class*="date" i], [class*="time" i], [class*="ago" i], [class*="post" i]') : null;
+        const postedAtRaw = norm(dateEl?.getAttribute?.('datetime') || dateEl?.innerText || '');
         const { salary_lpa, max_salary_lpa } = parseSalary(salarySource);
         const { min_exp_years, max_exp_years } = parseExp(cardTextFull);
 
@@ -1214,6 +1392,7 @@ export async function discoverPortalJobs({
           : candidate.hasStructuredCard)
       );
 
+      const parsedAge = parsePostedAgeDays(candidate.postedAtRaw || '');
       if (canSkipGoto) {
         zeroReloadCount += 1;
         resolved.push({
@@ -1226,6 +1405,9 @@ export async function discoverPortalJobs({
           ...(candidate.salary_lpa != null ? { salary_lpa: candidate.salary_lpa } : {}),
           ...(candidate.max_salary_lpa != null ? { max_salary_lpa: candidate.max_salary_lpa } : {}),
           ...(candidate.externalRedirect ? { external_redirect: true, portal_type: 'external_redirect' } : {}),
+          posted_at_raw: parsedAge.raw,
+          posted_age_days: parsedAge.ageDays,
+          freshness_window: parsedAge.window,
           discovery_mode: 'zero_reload',
         });
         continue;
@@ -1262,6 +1444,9 @@ export async function discoverPortalJobs({
           ...(candidate.salary_lpa != null ? { salary_lpa: candidate.salary_lpa } : {}),
           ...(candidate.max_salary_lpa != null ? { max_salary_lpa: candidate.max_salary_lpa } : {}),
           ...(isExternalRedirect ? { external_redirect: true, portal_type: 'external_redirect' } : {}),
+          posted_at_raw: parsedAge.raw,
+          posted_age_days: parsedAge.ageDays,
+          freshness_window: parsedAge.window,
           discovery_mode: 'page_inspected',
         });
       } catch {
@@ -1281,6 +1466,9 @@ export async function discoverPortalJobs({
       diagnostic = 'zero_cards_on_page';
     }
 
+    const freshnessResult = freshnessWindows ? groupAndDedupeByFreshness(resolved) : null;
+    const finalJobs = freshnessResult ? freshnessResult.ordered : resolved;
+
     return {
       site,
       feed_url: lastFeedUrl,
@@ -1291,7 +1479,12 @@ export async function discoverPortalJobs({
       skipped_applied: skippedApplied,
       skipped_filtered: skippedFiltered,
       zero_reload_count: zeroReloadCount,
-      jobs: resolved,
+      ...(freshnessResult ? {
+        freshness_grouped: freshnessResult.grouped,
+        freshness_counts: freshnessResult.counts,
+        duplicates_removed: freshnessResult.duplicates_removed,
+      } : {}),
+      jobs: finalJobs,
     };
   } finally {
     if (ownsPage) await page.close().catch(() => null);
@@ -1461,7 +1654,12 @@ export async function runAutonomousBatch({
   }
 
   const effectiveActiveSites = [...new Set([...targetsBySite.keys(), ...siteBudgets.keys()])];
-  const effectiveParallel = command.parallelPortals !== false && effectiveActiveSites.length > 1;
+  const concurrency = computeSafeConcurrency({
+    requestedConcurrency: command.maxConcurrentPages ?? command.concurrency ?? null,
+    lowMemory: Boolean(command.lowMemory),
+  });
+  const effectiveParallel = !concurrency.sequential && command.parallelPortals !== false && effectiveActiveSites.length > 1;
+  const limiter = createConcurrencyLimiter(concurrency.maxConcurrentPages);
 
   async function runPortalLane(site) {
     if (!targetsBySite.has(site) && typeof rateGovernor.isPaused === 'function' && rateGovernor.isPaused(site)) {
@@ -1712,7 +1910,7 @@ export async function runAutonomousBatch({
   }
 
   if (effectiveParallel) {
-    await Promise.allSettled(effectiveActiveSites.map(site => runPortalLane(site)));
+    await Promise.allSettled(effectiveActiveSites.map(site => limiter(() => runPortalLane(site))));
   } else {
     for (const site of effectiveActiveSites) {
       await runPortalLane(site);
