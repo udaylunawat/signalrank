@@ -289,6 +289,7 @@ export async function launchDedicatedChrome({
 
  const args=[
   `--remote-debugging-port=${selectedPort}`,
+  '--remote-debugging-address=127.0.0.1',
   `--user-data-dir=${profileDir}`,
   '--no-first-run',
   '--no-default-browser-check',
