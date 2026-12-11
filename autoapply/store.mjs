@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS saved_answers (
   grounded_fact_hash TEXT,
   use_count INTEGER DEFAULT 0,
   source TEXT,
+  scope TEXT NOT NULL DEFAULT 'reusable',
+  job_key TEXT,
   updated_at TEXT NOT NULL
 );
 
@@ -191,6 +193,15 @@ export function openAutoApplyStore(dbPath, { readonly = false } = {}) {
     }
     db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
     db.exec(SCHEMA_SQL);
+    const savedAnswerCols = new Set(
+      db.prepare('PRAGMA table_info(saved_answers)').all().map(col => col.name)
+    );
+    if (!savedAnswerCols.has('scope')) {
+      db.exec("ALTER TABLE saved_answers ADD COLUMN scope TEXT NOT NULL DEFAULT 'reusable'");
+    }
+    if (!savedAnswerCols.has('job_key')) {
+      db.exec('ALTER TABLE saved_answers ADD COLUMN job_key TEXT');
+    }
     if (!isMemory) {
       chmodSync(absPath, 0o600);
     }
@@ -496,27 +507,45 @@ export function openAutoApplyStore(dbPath, { readonly = false } = {}) {
     values,
     groundedFactHash = null,
     source = 'user',
+    scope = 'reusable',
+    jobKey = null,
   }) {
     if (!site || !question) throw new Error('upsertSavedAnswer requires site and question');
     const norm = normalizeQuestion(question);
+    const resolvedScope = scope === 'job_specific' ? 'job_specific' : 'reusable';
+    const resolvedJobKey = resolvedScope === 'job_specific' ? (jobKey ? String(jobKey) : null) : null;
     const ts = nowIso();
     db.prepare(
       `INSERT INTO saved_answers (
         id, site, normalized_question, question, control_type,
-        values_json, grounded_fact_hash, use_count, source, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        values_json, grounded_fact_hash, use_count, source, scope, job_key, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
       ON CONFLICT(site, normalized_question, control_type) DO UPDATE SET
         question = excluded.question,
         values_json = excluded.values_json,
         grounded_fact_hash = COALESCE(excluded.grounded_fact_hash, saved_answers.grounded_fact_hash),
         use_count = saved_answers.use_count + 1,
         source = excluded.source,
+        scope = excluded.scope,
+        job_key = excluded.job_key,
         updated_at = excluded.updated_at`
-    ).run(id, site, norm, question, controlType, JSON.stringify(values), groundedFactHash, source, ts);
-    return findSavedAnswer(question, { site, controlType });
+    ).run(
+      id,
+      site,
+      norm,
+      question,
+      controlType,
+      JSON.stringify(values),
+      groundedFactHash,
+      source,
+      resolvedScope,
+      resolvedJobKey,
+      ts
+    );
+    return findSavedAnswer(question, { site, controlType, jobKey: resolvedJobKey });
   }
 
-  function findSavedAnswer(question, { site, controlType = 'text' } = {}) {
+  function findSavedAnswer(question, { site, controlType = 'text', jobKey = null } = {}) {
     const norm = normalizeQuestion(question);
     const row = db
       .prepare(
@@ -525,6 +554,9 @@ export function openAutoApplyStore(dbPath, { readonly = false } = {}) {
       )
       .get(site, norm, controlType);
     if (!row) return null;
+    if (row.scope === 'job_specific' && (!jobKey || row.job_key !== String(jobKey))) {
+      return null;
+    }
     return {
       ...row,
       values: parseJson(row.values_json, []),
