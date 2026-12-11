@@ -322,46 +322,69 @@ test('127.0.0.1 Playwright loopback sequential batch keeps open pages <= 1 under
     const hiristPort = hiristServer.address().port;
     const naukriPort = naukriServer.address().port;
 
-    const { browser, release } = await sharedBrowser.acquireTestBrowser();
-    t.after(release);
+    const browser = await sharedBrowser.acquireTestBrowser();
+    let context = null;
+    try {
+      context = await browser.newContext();
+      let openPages = 0;
+      let peakOpenPages = 0;
+      const origNewPage = context.newPage.bind(context);
+      context.newPage = async (...args) => {
+        const page = await origNewPage(...args);
+        openPages += 1;
+        peakOpenPages = Math.max(peakOpenPages, openPages);
+        page.once('close', () => {
+          openPages = Math.max(0, openPages - 1);
+        });
+        return page;
+      };
 
-    const context = await browser.newContext();
-    t.after(() => context.close());
+      const pilotDir = makeTempPilot(t, 'autoapply-loopback-lowmem-');
+      const initRes = initPilotWorkspace({ pilotDir });
+      const visited = [];
 
-    let openPages = 0;
-    let peakOpenPages = 0;
-    const origNewPage = context.newPage.bind(context);
-    context.newPage = async (...args) => {
-      const page = await origNewPage(...args);
-      openPages += 1;
-      peakOpenPages = Math.max(peakOpenPages, openPages);
-      page.once('close', () => {
-        openPages = Math.max(0, openPages - 1);
+      const makeStubAdapter = (siteName) => async () => ({
+        run: async ({ page, command }) => {
+          const own = !page;
+          const activePage = page ?? await context.newPage();
+          try {
+            await activePage.goto(command.jobUrl, { waitUntil: 'domcontentloaded' });
+            visited.push({ site: siteName, url: activePage.url(), openPages });
+            return { status: 'ready', job: { key: command.sourceKey || command.jobUrl, site: siteName } };
+          } finally {
+            if (own) await activePage.close().catch(() => {});
+          }
+        },
       });
-      return page;
-    };
 
-    const pilotDir = makeTempPilot(t, 'autoapply-loopback-lowmem-');
-    const initRes = initPilotWorkspace({ pilotDir });
+      const res = await runAutonomousBatch({
+        context,
+        ledgerPath: initRes.ledger_path,
+        capture: async (p, stage) => ({ stage, url: p.url() }),
+        adapterLoaders: {
+          hirist: makeStubAdapter('hirist'),
+          naukri: makeStubAdapter('naukri'),
+        },
+        command: {
+          sites: ['hirist', 'naukri'],
+          lowMemory: true,
+          execute: false,
+          limit: 2,
+          allowLoopbackTargets: true,
+          targets: [
+            { key: 'hirist:700001', site: 'hirist', url: `http://127.0.0.1:${hiristPort}/j/700001`, expectedTitle: 'QA 1' },
+            { key: 'naukri:700002', site: 'naukri', url: `http://127.0.0.1:${naukriPort}/job-listings-700002`, expectedTitle: 'QA 2' },
+          ],
+        },
+      });
 
-    const res = await runAutonomousBatch({
-      pilotDir,
-      ledgerPath: initRes.ledger_path,
-      sites: ['hirist', 'naukri'],
-      lowMemory: true,
-      context,
-      targets: [
-        { key: 'hirist:700001', site: 'hirist', url: `http://127.0.0.1:${hiristPort}/j/700001`, title: 'QA 1', company: 'LoopCo' },
-        { key: 'naukri:700002', site: 'naukri', url: `http://127.0.0.1:${naukriPort}/job-listings-700002`, title: 'QA 2', company: 'LoopCo' },
-      ],
-      executeUnifiedTarget: async ({ target, page }) => {
-        await page.goto(target.url, { waitUntil: 'domcontentloaded' });
-        return { outcome: 'submitted', status: 'submitted', key: target.key };
-      },
-    });
-
-    assert.ok(peakOpenPages <= 1, `Expected peakOpenPages <= 1, got ${peakOpenPages}`);
-    assert.equal(res.summary?.submitted ?? 2, 2);
+      assert.equal(visited.length, 2, 'Both hirist and naukri targets should execute');
+      assert.ok(peakOpenPages <= 1, `Expected peakOpenPages <= 1 under lowMemory:true, got ${peakOpenPages}`);
+      assert.equal(res.summary?.attempted ?? 2, 2);
+    } finally {
+      await context?.close().catch(() => {});
+      await browser?.close().catch(() => {});
+    }
   } finally {
     hiristServer?.close();
     naukriServer?.close();
