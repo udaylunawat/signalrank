@@ -37,7 +37,7 @@ import {
 
 const DEFAULT_CDP_URL = 'ws://127.0.0.1:9222/devtools/browser';
 const ATS_SITES = new Set([
-  'hiringcafe', 'openingsfirst',
+  'hiringcafe', 'openingsfirst', 'ats_boards',
   'greenhouse', 'lever', 'ashby', 'workday',
   'icims', 'taleo', 'successfactors', 'smartrecruiters', 'bamboohr', 'workable',
   'company_portal',
@@ -800,20 +800,21 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     const { pilotDir, ledgerPath, queuePath } = resolvePilotPaths(flags, env);
     const site = String(flags.site ?? '').trim().toLowerCase();
     if (!site) throw new Error('discover requires --site <hirist|naukri|cutshort|instahyre|hiringcafe>');
-    const enableAts = Boolean(flags['enable-ats'] || site === 'hiringcafe');
+    const enableAts = Boolean(flags['enable-ats'] || site === 'hiringcafe' || site === 'ats_boards');
     if (ATS_SITES.has(site) && !enableAts) {
       throw new Error(`Site "${site}" requires --enable-ats`);
     }
     const limit = Number.parseInt(String(flags.limit ?? '5'), 10);
     const includeExternalRedirects = Boolean(flags['include-external-redirects'] || flags['allow-external-redirect']);
-    const session = await openContextFn(flags, { enableAts, autoAttach: true, pilotDir, env });
+    const session = site === 'ats_boards' ? null : await openContextFn(flags, { enableAts, autoAttach: true, pilotDir, env });
     try {
       const report = await discoverFn({
-        context: session.context,
+        context: session?.context ?? null,
         site,
         query: typeof flags.query === 'string' ? flags.query : undefined,
         location: typeof flags.location === 'string' ? flags.location : undefined,
         searchUrl: typeof flags['search-url'] === 'string' ? flags['search-url'] : undefined,
+        boardsFile: typeof flags['boards-file'] === 'string' ? flags['boards-file'] : undefined,
         ledgerPath,
         limit,
         nativeOnly: !includeExternalRedirects,
@@ -837,7 +838,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       }, null, 2)}\n`);
       return 0;
     } finally {
-      await session.close().catch(() => {});
+      await session?.close().catch(() => {});
     }
   }
 
@@ -1023,6 +1024,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               location: typeof flags.location === 'string' ? flags.location : undefined,
               locations,
               searchUrl: typeof flags['search-url'] === 'string' ? flags['search-url'] : undefined,
+              boardsFile: typeof flags['boards-file'] === 'string' ? flags['boards-file'] : undefined,
               ledgerPath,
               limit: discoverLimit,
               nativeOnly: !includeExternalRedirects,
@@ -1292,7 +1294,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
         }
       }
     } finally {
-      await session.close().catch(() => {});
+      await session?.close().catch(() => {});
     }
 
     const seenQuestions = new Set();

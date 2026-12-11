@@ -936,7 +936,27 @@ export async function discoverPortalJobs({
   verifyCardTitles = false,
   fastDiscovery = false,
   freshnessWindows = false,
+  boards = null,
+  boardsFile = null,
+  fetcher = undefined,
+  concurrency = 4,
 } = {}) {
+  if (site === 'ats_boards') {
+    const { discoverAtsBoardJobs } = await import('./pilot_adapters/ats_boards.mjs');
+    return discoverAtsBoardJobs({
+      boards,
+      boardsFile,
+      query,
+      queries,
+      location,
+      locations,
+      freshnessWindows: freshnessWindows !== false,
+      ledgerPath,
+      limit,
+      ...(fetcher ? { fetcher } : {}),
+      concurrency,
+    });
+  }
   const config = discoveryConfigs[site];
   if (!config) throw Error(`Unsupported discovery site: ${site}`);
   if (site === 'hiringcafe') {
