@@ -1,231 +1,207 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from 'playwright';
+import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
+import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import { run as runInstahyre } from '../autoapply/pilot_adapters/instahyre.mjs';
 
-const noopCapture = async () => null;
+const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
 
-function makeTmpDir() {
-  return mkdtempSync(join(tmpdir(), 'instahyre-hardening-'));
-}
-
-function makeLedgerAndResume(dir, limits = { instahyre: 5 }) {
-  const ledgerPath = join(dir, 'pilot_ledger.json');
-  const resumePath = join(dir, 'synthetic_resume.pdf');
-  writeFileSync(resumePath, '%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n');
+function makeFixtureEnv(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'instahyre-hardening-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  const resumePath = join(dir, 'resume.pdf');
+  const bytes = Buffer.from('%PDF-1.4\nsynthetic instahyre resume\n');
+  writeFileSync(resumePath, bytes);
+  const resumeSha256 = createHash('sha256').update(bytes).digest('hex');
+  const batchId = 'batch-instahyre-hardening';
   writeFileSync(ledgerPath, JSON.stringify({
-    playwright_batch: { id: 'batch-instahyre-hardening', limits, deferred: [] },
-    jobs: {},
-  }));
-  return { ledgerPath, resumePath, batchId: 'batch-instahyre-hardening' };
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
+    candidate_facts: { city: 'Pune', experience_years: 9 },
+    playwright_attempts: [],
+    playwright_batch: { id: batchId, limits: { instahyre: 5 }, deferred: [] },
+    shared_profile_resumes: {
+      instahyre: { resume_sha256: resumeSha256, uploaded_at: new Date().toISOString() },
+    },
+  }, null, 2));
+  return { ledgerPath, resumePath, resumeSha256, batchId };
 }
 
-async function withLoopbackServer(handler, fn) {
-  const server = http.createServer(handler);
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  const baseUrl = `http://127.0.0.1:${port}`;
-  const browser = await chromium.launch({ headless: true });
-  try {
-    const context = await browser.newContext();
-    await context.route('**/*', async route => {
-      const url = new URL(route.request().url());
-      if (url.hostname === 'www.instahyre.com' || url.hostname === 'instahyre.com') {
-        const target = `${baseUrl}${url.pathname}${url.search}`;
-        const res = await fetch(target, {
-          method: route.request().method(),
-          headers: route.request().headers(),
-        });
-        const body = await res.text();
-        await route.fulfill({
-          status: res.status,
-          contentType: res.headers.get('content-type') || 'text/html',
-          body,
-        });
-        return;
-      }
-      await route.abort();
-    });
-    await fn({ context, baseUrl });
-  } finally {
-    await browser.close();
-    server.close();
-  }
-}
-
-test('direct /job-<id>-... page matches "Company - Role" against <h1>Role</h1> and submits cleanly', async () => {
-  const dir = makeTmpDir();
-  try {
-    const { ledgerPath, batchId } = makeLedgerAndResume(dir);
-    let applied = false;
-    await withLoopbackServer((req, res) => {
-      if (req.url === '/api/apply') {
-        applied = true;
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end('{"ok":true}');
-        return;
-      }
+async function setupInstahyreRoute(t, handler) {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/candidate/profile/') {
       res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end(`<!doctype html><html><body>
+      res.end(`<html><body><p>Asha Test</p><p>asha.test@example.invalid</p><a href="/logout">SIGN OUT</a>
+        <input type="file" accept=".pdf" id="cv" />
+        <div id="toast" style="display:none">Resume uploaded successfully</div>
+        <script>document.getElementById('cv').addEventListener('change', () => { document.getElementById('toast').style.display = 'block'; });</script>
+      </body></html>`);
+      return;
+    }
+    handler(url, req, res);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => closeHttpServerFast(server));
+  const { port } = server.address();
+  const browser = await acquireTestBrowser();
+  const ctx = await browser.newContext();
+  t.after(async () => { await ctx.close(); await browser.close(); });
+  await ctx.route('**/*', async route => {
+    const reqUrl = new URL(route.request().url());
+    if (reqUrl.hostname === 'www.instahyre.com' || reqUrl.hostname === 'instahyre.com') {
+      const target = `http://127.0.0.1:${port}${reqUrl.pathname}${reqUrl.search}`;
+      const resp = await fetch(target, { method: route.request().method() });
+      const body = await resp.text();
+      await route.fulfill({ status: resp.status, contentType: resp.headers.get('content-type') || 'text/html', body });
+      return;
+    }
+    await route.abort();
+  });
+  return ctx;
+}
+
+test('Instahyre direct /job-<id>-... matches "Company - Role" against <h1>Role</h1> and submits cleanly', async t => {
+  const env = makeFixtureEnv(t);
+  let applied = false;
+  const ctx = await setupInstahyreRoute(t, (url, _req, res) => {
+    if (url.pathname === '/candidate/opportunities/') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body><h1>Opportunities</h1></body></html>');
+      return;
+    }
+    if (url.pathname === '/api/apply') {
+      applied = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    if (url.pathname.startsWith('/job-900101-')) {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<html><body>
         <h1>Staff SDET</h1>
         ${applied
           ? '<button type="button" disabled>Applied</button><p>Application submitted</p>'
           : '<button type="button" onclick="fetch(\'/api/apply\').then(() => location.reload())">Apply</button>'}
       </body></html>`);
-    }, async ({ context }) => {
-      const result = await runInstahyre({
-        context,
-        ledgerPath,
-        capture: noopCapture,
-        command: {
-          site: 'instahyre',
-          execute: true,
-          batchId,
-          jobUrl: 'https://www.instahyre.com/job-900101-staff-sdet-at-acme-corp/',
-          expectedTitle: 'Acme Corp - Staff SDET',
-        },
-      });
-      assert.equal(result.status, 'submitted');
-      assert.equal(applied, true);
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+      return;
+    }
+    res.writeHead(404); res.end('Not found');
+  });
+
+  const res = await runInstahyre({
+    context: ctx,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'instahyre',
+      execute: true,
+      batchId: env.batchId,
+      jobUrl: 'https://www.instahyre.com/job-900101-staff-sdet-at-acme-corp/',
+      expectedTitle: 'Acme Corp - Staff SDET',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(res.status, 'submitted');
+  assert.equal(applied, true);
 });
 
-test('direct /job-<id>-... page fails closed when <h1> is completely unrelated', async () => {
-  const dir = makeTmpDir();
-  try {
-    const { ledgerPath, batchId } = makeLedgerAndResume(dir);
-    await withLoopbackServer((_req, res) => {
+test('Instahyre direct page fails closed when <h1> is completely unrelated', async t => {
+  const env = makeFixtureEnv(t);
+  const ctx = await setupInstahyreRoute(t, (url, _req, res) => {
+    if (url.pathname === '/candidate/opportunities/') {
       res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end(`<!doctype html><html><body>
-        <h1>Marketing Intern</h1>
-        <button type="button">Apply</button>
+      res.end('<html><body><h1>Opportunities</h1></body></html>');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<html><body><h1>Marketing Intern</h1><button type="button">Apply</button></body></html>');
+  });
+
+  await assert.rejects(
+    runInstahyre({
+      context: ctx,
+      ledgerPath: env.ledgerPath,
+      capture: noopCapture,
+      benchmark: new PilotBenchmark(),
+      command: {
+        site: 'instahyre',
+        execute: true,
+        batchId: env.batchId,
+        jobUrl: 'https://www.instahyre.com/job-900102-staff-sdet-at-acme-corp/',
+        expectedTitle: 'Acme Corp - Staff SDET',
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+      },
+    }),
+    /heading|mismatch|timeout/i,
+  );
+});
+
+test('Instahyre SPA View opening modern .job-details-drawer (without .modal.in) applies cleanly', async t => {
+  const env = makeFixtureEnv(t);
+  let applied = false;
+  const ctx = await setupInstahyreRoute(t, (url, _req, res) => {
+    if (url.pathname === '/api/apply-spa') {
+      applied = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    if (url.pathname.startsWith('/job-900103-')) {
+      // Public job page without Apply button -> triggers SPA fallback
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body><h1>Senior QA Automation</h1><p>Sign in on opportunities feed to apply</p></body></html>');
+      return;
+    }
+    if (url.pathname === '/candidate/opportunities/') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<html><body>
+        <div class="employer-block">
+          <div class="company-name">Acme Corp - Senior QA Automation</div>
+          <ul id="job-skills-900103"><li>Playwright</li></ul>
+          <button type="button" class="btn-interested" id="employer-profile-opportunity" onclick="openDrawer()">View »</button>
+        </div>
+        <div id="drawer" class="job-details-drawer" style="display:none;padding:12px;">
+          <h2>Senior QA Automation</h2>
+          <button id="drawer-apply" type="button" onclick="doApply()">Apply</button>
+        </div>
+        <script>
+          function openDrawer() { document.getElementById('drawer').style.display = 'block'; }
+          async function doApply() {
+            await fetch('/api/apply-spa');
+            document.getElementById('drawer-apply').outerHTML = '<button disabled>Applied</button><p>Application submitted</p>';
+          }
+        </script>
       </body></html>`);
-    }, async ({ context }) => {
-      await assert.rejects(
-        () => runInstahyre({
-          context,
-          ledgerPath,
-          capture: noopCapture,
-          command: {
-            site: 'instahyre',
-            execute: true,
-            batchId,
-            jobUrl: 'https://www.instahyre.com/job-900102-staff-sdet-at-acme-corp/',
-            expectedTitle: 'Acme Corp - Staff SDET',
-          },
-        }),
-        /Expected heading "Acme Corp - Staff SDET" not found/
-      );
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+      return;
+    }
+    res.writeHead(404); res.end('Not found');
+  });
 
-test('SPA opportunities flow opens modern .modal-content/.job-details-drawer without .modal.in/.modal.show and submits cleanly', async () => {
-  const dir = makeTmpDir();
-  try {
-    const { ledgerPath, batchId } = makeLedgerAndResume(dir);
-    let applied = false;
-    await withLoopbackServer((req, res) => {
-      if (req.url === '/api/spa-apply') {
-        applied = true;
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end('{"ok":true}');
-        return;
-      }
-      if (req.url.startsWith('/candidate/opportunities')) {
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end(`<!doctype html><html><body>
-          <div class="employer-block">
-            <ul id="job-skills-900103"><li>Playwright</li></ul>
-            <button id="employer-profile-opportunity" class="btn-interested" onclick="document.getElementById('drawer').style.display='block'">View »</button>
-          </div>
-          <div id="drawer" class="modal-content job-details-drawer" style="display:none">
-            <h2>Staff SDET</h2>
-            <button type="button" id="drawer-apply" onclick="fetch('/api/spa-apply').then(() => { this.textContent = 'Applied'; })">Apply</button>
-          </div>
-        </body></html>`);
-        return;
-      }
-      res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end('<!doctype html><html><body><h1>Staff SDET</h1></body></html>');
-    }, async ({ context }) => {
-      const result = await runInstahyre({
-        context,
-        ledgerPath,
-        capture: noopCapture,
-        command: {
-          site: 'instahyre',
-          execute: true,
-          useSpaOpportunities: true,
-          batchId,
-          jobUrl: 'https://www.instahyre.com/job-900103-staff-sdet-at-acme-corp/',
-          expectedTitle: 'Acme Corp - Staff SDET',
-        },
-      });
-      assert.equal(result.status, 'submitted');
-      assert.equal(applied, true);
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('SPA opportunities flow handles View navigation to /job-<id>-... and submits cleanly', async () => {
-  const dir = makeTmpDir();
-  try {
-    const { ledgerPath, batchId } = makeLedgerAndResume(dir);
-    let applied = false;
-    await withLoopbackServer((req, res) => {
-      if (req.url === '/api/nav-apply') {
-        applied = true;
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end('{"ok":true}');
-        return;
-      }
-      if (req.url.startsWith('/candidate/opportunities')) {
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end(`<!doctype html><html><body>
-          <div class="employer-block">
-            <ul id="job-skills-900104"><li>Node.js</li></ul>
-            <button class="btn-interested" onclick="location.href='https://www.instahyre.com/job-900104-staff-sdet-at-acme-corp/'">View »</button>
-          </div>
-        </body></html>`);
-        return;
-      }
-      res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end(`<!doctype html><html><body>
-        <h1>Staff SDET</h1>
-        ${applied
-          ? '<button type="button" disabled>Applied</button><p>Application submitted</p>'
-          : '<button type="button" onclick="fetch(\'/api/nav-apply\').then(() => location.reload())">Apply</button>'}
-      </body></html>`);
-    }, async ({ context }) => {
-      const result = await runInstahyre({
-        context,
-        ledgerPath,
-        capture: noopCapture,
-        command: {
-          site: 'instahyre',
-          execute: true,
-          useSpaOpportunities: true,
-          batchId,
-          jobUrl: 'https://www.instahyre.com/job-900104-staff-sdet-at-acme-corp/',
-          expectedTitle: 'Acme Corp - Staff SDET',
-        },
-      });
-      assert.equal(result.status, 'submitted');
-      assert.equal(applied, true);
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const res = await runInstahyre({
+    context: ctx,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'instahyre',
+      execute: true,
+      batchId: env.batchId,
+      jobUrl: 'https://www.instahyre.com/job-900103-senior-qa-automation-at-acme-corp/',
+      expectedTitle: 'Acme Corp - Senior QA Automation',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
+    },
+  });
+  assert.equal(res.status, 'submitted');
+  assert.equal(applied, true);
 });

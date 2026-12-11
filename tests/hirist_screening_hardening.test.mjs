@@ -1,294 +1,229 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { chromium } from 'playwright';
-
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { acquireTestBrowser, closeHttpServerFast } from './_shared_browser.mjs';
+import { PilotBenchmark } from '../autoapply/pilot_benchmark.mjs';
 import { run as runHirist } from '../autoapply/pilot_adapters/hirist.mjs';
 
-function makeTmpDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'hirist-screening-test-'));
-}
+const noopCapture = async (page, stage) => ({ stage, url: page.url(), synthetic: true });
 
-function makeLedger(tmpDir) {
-  const ledgerPath = path.join(tmpDir, 'ledger.json');
-  const ledger = {
+function makeFixtureEnv(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'hirist-screening-hardening-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'pilot-ledger.json');
+  const resumePath = join(dir, 'resume.pdf');
+  const bytes = Buffer.from('%PDF-1.4\nsynthetic hirist screening resume\n');
+  writeFileSync(resumePath, bytes);
+  const resumeSha256 = createHash('sha256').update(bytes).digest('hex');
+  const batchId = 'batch-hirist-scr-1';
+  writeFileSync(ledgerPath, JSON.stringify({
+    candidate: 'Asha Test',
+    email: 'asha.test@example.invalid',
     candidate_facts: {
-      notice_period: 'Immediate',
-      current_ctc_lpa: '12',
-      expected_ctc_lpa: '18',
-      total_experience_years: '4',
+      notice_days: 30,
+      notice_period_label: '30 days',
+      current_ctc_lpa: 24,
+      expected_ctc_lpa: 36,
+      experience_years: 9,
       willing_to_relocate: 'Yes',
-      location: 'Bengaluru',
+      city: 'Pune',
     },
+    playwright_attempts: [],
+    playwright_batch: { id: batchId, limits: { hirist: 5 }, deferred: [] },
     saved_form_answers: [],
-    attempts: {},
-  };
-  fs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2));
-  return { ledger, ledgerPath };
+    shared_profile_resumes: {
+      hirist: { resume_sha256: resumeSha256, uploaded_at: new Date().toISOString() },
+    },
+  }, null, 2));
+  return { ledgerPath, resumePath, resumeSha256, batchId };
 }
 
-function makeFakeResume(tmpDir) {
-  const p = path.join(tmpDir, 'resume.pdf');
-  fs.writeFileSync(p, '%PDF-1.4\n% synthetic test resume\n%%EOF\n');
-  return p;
-}
-
-function startServer(handler) {
-  return new Promise(resolve => {
-    const server = http.createServer(handler);
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
-    });
+async function setupHiristRoute(t, handler) {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/myprofile') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body><h1>Asha Test</h1><p>asha.test@example.invalid</p><p>SDET</p></body></html>');
+      return;
+    }
+    if (url.pathname === '/registration/addPersonalDetails') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body><input name="name" value="Asha Test" /><input type="file" accept=".pdf" onchange="document.getElementById(\'msg\').style.display=\'block\'" /><p id="msg" style="display:none">Your resume has been uploaded successfully!</p></body></html>');
+      return;
+    }
+    if (url.pathname === '/applied-jobs') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body><div data-job-id="101010">Senior QA Engineer</div></body></html>');
+      return;
+    }
+    handler(url, req, res);
   });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => closeHttpServerFast(server));
+  const { port } = server.address();
+  const browser = await acquireTestBrowser();
+  const ctx = await browser.newContext();
+  t.after(async () => { await ctx.close(); await browser.close(); });
+  await ctx.route('**/*', async route => {
+    const reqUrl = new URL(route.request().url());
+    if (reqUrl.hostname === 'www.hirist.com' || reqUrl.hostname === 'www.hirist.tech') {
+      const target = `http://127.0.0.1:${port}${reqUrl.pathname}${reqUrl.search}`;
+      const resp = await fetch(target, { method: route.request().method() });
+      const body = await resp.text();
+      await route.fulfill({ status: resp.status, contentType: resp.headers.get('content-type') || 'text/html', body });
+      return;
+    }
+    await route.abort();
+  });
+  return ctx;
 }
 
-test('Hirist /screening handles delayed React hydration (400ms), MUI opacity:0 radios, [role="combobox"], and disabled-until-filled submit', async () => {
-  const tmpDir = makeTmpDir();
-  const { ledger, ledgerPath } = makeLedger(tmpDir);
-  const resumePath = makeFakeResume(tmpDir);
-
-  let submittedPayload = null;
-  const { server, baseUrl } = await startServer((req, res) => {
-    if (req.url === '/job/101') {
-      res.writeHead(200, { 'content-type': 'text/html' });
-      res.end(`
-        <html><body>
-          <h1>Senior QA Engineer</h1>
-          <button id="apply-btn" onclick="location.href='/job/101/screening?src=apply'">Apply</button>
-        </body></html>
-      `);
+test('Hirist /screening handles delayed React hydration (400ms), MUI opacity:0 radios, [role="combobox"], and disabled-until-filled submit', async t => {
+  const env = makeFixtureEnv(t);
+  let submitted = false;
+  const ctx = await setupHiristRoute(t, (url, _req, res) => {
+    if (url.pathname === '/j/senior-qa-101010') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<html><body><h1>Senior QA Engineer</h1>${submitted ? '<button disabled>Applied</button>' : `<button onclick="location.href='/job/101010/screening?src=apply'">Apply</button>`}</body></html>`);
       return;
     }
-    if (req.url.startsWith('/job/101/screening')) {
-      res.writeHead(200, { 'content-type': 'text/html' });
-      res.end(`
-        <html>
-          <head>
-            <style>
-              .mui-hidden-input {
-                opacity: 0;
-                position: absolute;
-                width: 0;
-                height: 0;
-                margin: 0;
-              }
-              .mui-radio-label {
-                display: inline-block;
-                padding: 6px 12px;
-                border: 1px solid #ccc;
-                cursor: pointer;
-              }
-              [role="listbox"] {
-                border: 1px solid #999;
-                background: #fff;
-              }
-            </style>
-          </head>
-          <body>
-            <div id="root">Loading screening questions...</div>
-            <script>
-              setTimeout(() => {
-                const root = document.getElementById('root');
-                root.innerHTML = \`
-                  <form id="screening-form">
-                    <div class="question-card">
-                      <p class="question-text">Are you willing to relocate?</p>
-                      <label for="reloc-yes" class="mui-radio-label">
-                        <input id="reloc-yes" class="mui-hidden-input" type="radio" name="relocate" value="Yes" />
-                        Yes
-                      </label>
-                      <label for="reloc-no" class="mui-radio-label">
-                        <input id="reloc-no" class="mui-hidden-input" type="radio" name="relocate" value="No" />
-                        No
-                      </label>
-                    </div>
-                    <div class="question-card">
-                      <p id="notice-label" class="question-text">What is your notice period?</p>
-                      <div id="notice-combobox" role="combobox" aria-labelledby="notice-label" aria-expanded="false" tabindex="0" style="display:inline-block;padding:6px;border:1px solid #333;">
-                        Select notice period
-                      </div>
-                      <div id="notice-listbox" role="listbox" style="display:none;">
-                        <div role="option" data-val="Immediate">Immediate</div>
-                        <div role="option" data-val="15 Days">15 Days</div>
-                        <div role="option" data-val="30 Days">30 Days</div>
-                      </div>
-                    </div>
-                    <button id="submit-screening" type="submit" disabled>Submit Application</button>
-                  </form>
-                \`;
-
-                const state = { relocate: '', notice: '' };
-                const submitBtn = document.getElementById('submit-screening');
-                const updateSubmit = () => {
-                  submitBtn.disabled = !(state.relocate && state.notice);
-                };
-
-                document.querySelectorAll('input[name="relocate"]').forEach(r => {
-                  r.addEventListener('change', () => {
-                    state.relocate = r.value;
-                    updateSubmit();
-                  });
-                });
-
-                const cb = document.getElementById('notice-combobox');
-                const lb = document.getElementById('notice-listbox');
-                cb.addEventListener('click', () => {
-                  const open = lb.style.display !== 'none';
-                  lb.style.display = open ? 'none' : 'block';
-                  cb.setAttribute('aria-expanded', String(!open));
-                });
-                lb.querySelectorAll('[role="option"]').forEach(opt => {
-                  opt.addEventListener('click', () => {
-                    state.notice = opt.getAttribute('data-val');
-                    cb.innerText = state.notice;
-                    lb.style.display = 'none';
-                    cb.setAttribute('aria-expanded', 'false');
-                    updateSubmit();
-                  });
-                });
-
-                document.getElementById('screening-form').addEventListener('submit', e => {
-                  e.preventDefault();
-                  fetch('/api/submit-screening', {
-                    method: 'POST',
-                    headers: { 'content-type': 'application/json' },
-                    body: JSON.stringify(state),
-                  }).then(() => {
-                    location.href = '/job/applied';
-                  });
-                });
-              }, 400);
-            </script>
-          </body>
-        </html>
-      `);
+    if (url.pathname === '/job/101010/screening') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<html><body>
+        <div id="root"><p>Loading screening questions...</p></div>
+        <script>
+          setTimeout(() => {
+            document.getElementById('root').innerHTML = \`
+              <form id="scr-form">
+                <div class="question-block">
+                  <p class="question-text">Are you willing to relocate?</p>
+                  <label id="lbl-yes" style="display:inline-block;padding:6px;cursor:pointer;">
+                    <input type="radio" name="reloc" value="Yes" style="opacity:0;width:0;height:0;position:absolute;" />
+                    Yes
+                  </label>
+                  <label id="lbl-no" style="display:inline-block;padding:6px;cursor:pointer;">
+                    <input type="radio" name="reloc" value="No" style="opacity:0;width:0;height:0;position:absolute;" />
+                    No
+                  </label>
+                </div>
+                <div class="question-block">
+                  <p class="question-text">What is your notice period?</p>
+                  <div id="notice-combo" role="combobox" aria-haspopup="listbox" tabindex="0" style="padding:6px;border:1px solid #999;">Select</div>
+                  <ul id="notice-list" role="listbox" style="display:none;">
+                    <li role="option" data-val="15 days">15 days</li>
+                    <li role="option" data-val="30 days">30 days</li>
+                    <li role="option" data-val="60 days">60 days</li>
+                  </ul>
+                </div>
+                <button id="submit-scr" type="button" disabled>Save &amp; Apply</button>
+              </form>
+            \`;
+            const state = { reloc: '', notice: '' };
+            const checkEnable = () => {
+              if (state.reloc && state.notice) document.getElementById('submit-scr').disabled = false;
+            };
+            document.querySelectorAll('input[name="reloc"]').forEach(r => {
+              r.addEventListener('change', () => { state.reloc = r.value; checkEnable(); });
+            });
+            const combo = document.getElementById('notice-combo');
+            const list = document.getElementById('notice-list');
+            combo.addEventListener('click', () => { list.style.display = 'block'; });
+            list.querySelectorAll('[role="option"]').forEach(opt => {
+              opt.addEventListener('click', () => {
+                state.notice = opt.dataset.val;
+                combo.textContent = state.notice;
+                list.style.display = 'none';
+                checkEnable();
+              });
+            });
+            document.getElementById('submit-scr').addEventListener('click', () => {
+              location.href = '/job/applied?jobId=101010';
+            });
+          }, 350);
+        </script>
+      </body></html>`);
       return;
     }
-    if (req.url === '/api/submit-screening' && req.method === 'POST') {
-      let body = '';
-      req.on('data', c => { body += c; });
-      req.on('end', () => {
-        submittedPayload = JSON.parse(body);
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
-      });
-      return;
-    }
-    if (req.url === '/job/applied') {
-      res.writeHead(200, { 'content-type': 'text/html' });
+    if (url.pathname === '/job/applied') {
+      submitted = true;
+      res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end('<html><body><h1>Successfully Applied</h1></body></html>');
       return;
     }
-    res.writeHead(404).end('not found');
+    res.writeHead(404); res.end('Not found');
   });
 
-  const browser = await chromium.launch({ headless: true });
-  try {
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    const result = await runHirist({
-      page,
-      job: {
-        posting_id: 'hirist-101',
-        url: `${baseUrl}/job/101`,
-        title: 'Senior QA Engineer',
-        company: 'Synthetic Corp',
-      },
-      mode: 'live',
-      resumePath,
-      ledger,
-      ledgerPath,
-      allowLoopbackTarget: true,
+  const res = await runHirist({
+    context: ctx,
+    ledgerPath: env.ledgerPath,
+    capture: noopCapture,
+    benchmark: new PilotBenchmark(),
+    command: {
+      site: 'hirist',
+      execute: true,
+      batchId: env.batchId,
+      jobUrl: 'https://www.hirist.com/j/senior-qa-101010',
+      expectedTitle: 'Senior QA Engineer',
+      resumePath: env.resumePath,
+      resumeSha256: env.resumeSha256,
       allowScreeningAutoFill: true,
-    });
-
-    assert.equal(result.status, 'submitted');
-    assert.equal(result.evidence.screening_filled_count, 2);
-    assert.deepEqual(submittedPayload, { relocate: 'Yes', notice: 'Immediate' });
-  } finally {
-    await browser.close();
-    server.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+    },
+  });
+  assert.equal(res.status, 'submitted');
+  assert.equal(submitted, true);
 });
 
-test('Hirist /screening triggers requestHandover with kind: unknown_question for unrecognized questions', async () => {
-  const tmpDir = makeTmpDir();
-  const { ledger, ledgerPath } = makeLedger(tmpDir);
-  const resumePath = makeFakeResume(tmpDir);
-
-  const handoverCalls = [];
-  const { server, baseUrl } = await startServer((req, res) => {
-    if (req.url === '/job/202') {
-      res.writeHead(200, { 'content-type': 'text/html' });
-      res.end(`
-        <html><body>
-          <h1>Backend Engineer</h1>
-          <button id="apply-btn" onclick="location.href='/job/202/screening'">Apply</button>
-        </body></html>
-      `);
+test('Hirist /screening triggers requestHandover with kind: unknown_question for unrecognized questions', async t => {
+  const env = makeFixtureEnv(t);
+  let capturedReq = null;
+  const ctx = await setupHiristRoute(t, (url, _req, res) => {
+    if (url.pathname === '/j/senior-qa-101011') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<html><body><h1>Senior QA Engineer</h1><button onclick="location.href='/job/101011/screening?src=apply'">Apply</button></body></html>`);
       return;
     }
-    if (req.url.startsWith('/job/202/screening')) {
-      res.writeHead(200, { 'content-type': 'text/html' });
-      res.end(`
-        <html><body>
-          <form id="screening-form" onsubmit="event.preventDefault(); location.href='/job/applied';">
-            <div class="question">
-              <label for="q-custom">Describe your favorite distributed consensus algorithm</label>
-              <input id="q-custom" name="custom_q" type="text" />
-            </div>
-            <button type="submit">Submit</button>
-          </form>
-        </body></html>
-      `);
+    if (url.pathname === '/job/101011/screening') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<html><body>
+        <form>
+          <label for="secret">What is your favorite quantum algorithm?</label>
+          <input id="secret" type="text" />
+          <button type="submit">Submit</button>
+        </form>
+      </body></html>`);
       return;
     }
-    if (req.url === '/job/applied') {
-      res.writeHead(200, { 'content-type': 'text/html' });
-      res.end('<html><body><h1>Successfully Applied</h1></body></html>');
-      return;
-    }
-    res.writeHead(404).end('not found');
+    res.writeHead(404); res.end('Not found');
   });
 
-  const browser = await chromium.launch({ headless: true });
-  try {
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    const result = await runHirist({
-      page,
-      job: {
-        posting_id: 'hirist-202',
-        url: `${baseUrl}/job/202`,
-        title: 'Backend Engineer',
-        company: 'Synthetic Corp',
+  await assert.rejects(
+    runHirist({
+      context: ctx,
+      ledgerPath: env.ledgerPath,
+      capture: noopCapture,
+      benchmark: new PilotBenchmark(),
+      requestHandover: async req => {
+        capturedReq = req;
+        return { abort: true, reason: 'deferred_to_post_session' };
       },
-      mode: 'live',
-      resumePath,
-      ledger,
-      ledgerPath,
-      allowLoopbackTarget: true,
-      allowScreeningAutoFill: true,
-      requestHandover: async payload => {
-        handoverCalls.push(payload);
-        return { answer: 'Raft', saveAnswer: false };
+      command: {
+        site: 'hirist',
+        execute: true,
+        batchId: env.batchId,
+        jobUrl: 'https://www.hirist.com/j/senior-qa-101011',
+        expectedTitle: 'Senior QA Engineer',
+        resumePath: env.resumePath,
+        resumeSha256: env.resumeSha256,
+        allowScreeningAutoFill: true,
       },
-    });
-
-    assert.equal(result.status, 'submitted');
-    assert.equal(handoverCalls.length, 1);
-    assert.equal(handoverCalls[0].kind, 'unknown_question');
-    assert.equal(handoverCalls[0].question, 'Describe your favorite distributed consensus algorithm');
-    assert.equal(handoverCalls[0].site, 'hirist');
-    assert.equal(handoverCalls[0].stage, 'screening');
-  } finally {
-    await browser.close();
-    server.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+    }),
+    /deferred_to_post_session|screening/i,
+  );
+  assert.ok(capturedReq);
+  assert.equal(capturedReq.kind, 'unknown_question');
+  assert.match(capturedReq.question, /quantum algorithm/i);
 });

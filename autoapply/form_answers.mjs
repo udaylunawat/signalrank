@@ -55,13 +55,6 @@ const OPTION_NEGATION_RE = /\b(?:not|no|non|never|outside|without|unable|cannot|
 export function matchOptionValue(rawValue, optionLabels) {
   if (!Array.isArray(optionLabels) || optionLabels.length === 0) return null;
   const normalizedOptions = optionLabels.map(opt => normalizeSpaces(opt)).filter(Boolean);
-
-  const det = resolveExtendedDeterministicFact(questionText, facts);
-  if (det) {
-    const detLower = det.toLowerCase();
-    const exact = normalizedOptions.find(o => o.toLowerCase() === detLower);
-    if (exact) return [exact];
-  }
   if (normalizedOptions.length === 0) return null;
   const cleaned = normalizeSpaces(rawValue);
   const low = cleaned.toLowerCase();
@@ -1026,6 +1019,13 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
       facts.highest_degree) {
     const hit = matchOptionValue(facts.highest_degree, normalizedOptions)
       || normalizedOptions.find(o => /\bbachelor|b\.?\s*e\.?\b|b\.?\s*tech\b/i.test(o));
+    if (hit) return [hit];
+  }
+
+  // Fallback: exact case-insensitive match against deterministic fact (e.g. Nationality -> Indian, F2F -> Yes/No)
+  const detFallback = resolveExtendedDeterministicFact(questionText, facts);
+  if (detFallback) {
+    const hit = matchOptionValue(detFallback, normalizedOptions);
     if (hit) return [hit];
   }
 

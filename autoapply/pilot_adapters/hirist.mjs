@@ -394,10 +394,20 @@ async function completeHiristScreeningForm({
             if (await lblLoc.count() > 0) {
               await lblLoc.click({ timeout: 2000 }).catch(() => {});
             }
+          } else {
+            await r.evaluate(el => {
+              const lbl = el.closest('label');
+              if (lbl) lbl.click();
+            }).catch(() => {});
           }
           const isChecked = await r.isChecked().catch(() => false);
           if (!isChecked) {
-            await r.check({ force: true });
+            await r.check({ force: true, timeout: 2000 }).catch(async () => {
+              await r.evaluate(el => {
+                el.checked = true;
+                el.click();
+              });
+            });
           }
           await r.evaluate(el => {
             for (const type of ['input', 'change', 'blur']) el.dispatchEvent(new Event(type, { bubbles: true }));
