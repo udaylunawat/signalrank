@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
+import { totalmem } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -374,7 +375,12 @@ export function formatHumanOutput(cmd, payload) {
     const okCount = results.filter(r => r.ok && !r.filtered_out).length;
     const filteredCount = results.filter(r => r.filtered_out).length;
     const errCount = results.filter(r => !r.ok).length;
-    lines.push(`✓ ${cmd} finished: ${okCount} ok, ${filteredCount} filtered_out, ${errCount} error`);
+    const pausedQaCount = Number(payload.paused_qa_count ?? 0) || 0;
+    const postSessionCount = Array.isArray(payload.post_session_questions) ? payload.post_session_questions.length : 0;
+    lines.push(`✓ ${cmd} finished: ${okCount} ok, ${filteredCount} filtered_out, ${pausedQaCount} paused_qa, ${errCount} error`);
+    if (postSessionCount > 0 || pausedQaCount > 0) {
+      lines.push(`  post_session_questions: ${postSessionCount} | next: ${payload.next_step_hint || 'apply.mjs learn pending --interactive --pilot-dir <dir> && apply.mjs go --resume-paused-qa'}`);
+    }
     return `${lines.join('\n')}\n`;
   }
   return `${JSON.stringify(payload, null, 2)}\n`;
@@ -898,6 +904,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
         limit,
         ledger,
         includePreflightReady: execute,
+        includePausedQa: Boolean(flags['resume-paused-qa']),
       }).map(item => {
         try { extraHosts.push(new URL(item.url).hostname.toLowerCase()); } catch {}
         return { ...item, fromQueue: true };
@@ -938,15 +945,45 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       env,
     });
     const ndjson = Boolean(flags.ndjson);
+    const lowMemory = Boolean(flags['low-memory']) || (totalmem() <= 8.5 * 1024 ** 3);
+    const qaMode = flags['qa-mode'] === 'interactive'
+      ? 'interactive'
+      : ((flags['qa-mode'] === 'post_session' || targets.length > 1 || discoverSites.length > 0) ? 'post_session' : 'interactive');
+    const freshnessWindows = typeof flags['freshness-windows'] === 'string'
+      ? flags['freshness-windows'].split(',').map(s => Number.parseInt(s.trim(), 10)).filter(n => Number.isFinite(n) && n > 0)
+      : undefined;
     const results = [];
     const unknownQuestionsCollected = [];
+    const pausedQaKeys = new Set();
     let externalPortalHops = 0;
     let totalSimplifyFilled = 0;
     let totalAutoapplyFilled = 0;
     const noopCapture = async (page, stage) => ({ stage, url: page.url() });
-    const requestHandover = dashboardUrl
+    const baseRequestHandover = dashboardUrl
       ? createHandoverRequester(Number(flags['handover-timeout-ms'] ?? 120000), { dashboardUrl })
       : undefined;
+    const makeTargetRequestHandover = (target) => {
+      if (qaMode !== 'post_session') return baseRequestHandover;
+      return async (req) => {
+        if (req?.kind === 'unknown_question') {
+          const qText = String(req.question || req.message || req.label || 'Unknown question').trim();
+          const qItem = {
+            site: req.site || target.site,
+            question: qText,
+            control_type: req.control_type || req.controlType || 'text',
+            ...(Array.isArray(req.options) && req.options.length ? { options: req.options } : {}),
+            job_key: target.key,
+          };
+          unknownQuestionsCollected.push(qItem);
+          pausedQaKeys.add(target.key);
+          if (target.fromQueue) {
+            updateQueueItemStatus(queuePath, target.key, 'paused_qa', { note: 'deferred_to_post_session' });
+          }
+          return { abort: true, reason: 'deferred_to_post_session' };
+        }
+        return baseRequestHandover ? baseRequestHandover(req) : undefined;
+      };
+    };
 
     try {
       if (discoverSites.length > 0) {
@@ -975,6 +1012,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               ledgerPath,
               limit: discoverLimit,
               nativeOnly: !includeExternalRedirects,
+              ...(freshnessWindows?.length ? { freshnessWindows } : {}),
             });
             const jobs = Array.isArray(report?.jobs) ? report.jobs : (Array.isArray(report) ? report : []);
             appendQueueItems(queuePath, jobs.map(j => ({
@@ -1012,6 +1050,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
             limit,
             ledger,
             includePreflightReady: execute,
+            includePausedQa: Boolean(flags['resume-paused-qa']),
           }).map(item => ({ ...item, fromQueue: true }));
         }
         if (targets.length === 0) {
@@ -1049,7 +1088,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
             capture: noopCapture,
             benchmark,
             cdpBridge: session.bridge ?? null,
-            requestHandover,
+            requestHandover: makeTargetRequestHandover(target),
             onQueueHop: target.fromQueue
               ? (hop) => {
                 try {
@@ -1106,10 +1145,13 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
           const okEntry = redactForStdout({ key: target.key, site: target.site, ok: true, result: out });
           results.push(okEntry);
           if (ndjson) process.stdout.write(`${JSON.stringify(okEntry)}\n`);
-          if (target.fromQueue && !out?.chained_external_portal) {
-            const nextStatus = execute
-              ? (out?.status === 'submitted' ? 'submitted' : (out?.status || 'completed'))
-              : (out?.status === 'assisted_queue' ? 'assisted_queue' : 'preflight_ready');
+          if (target.fromQueue && !out?.chained_external_portal && !pausedQaKeys.has(target.key)) {
+            const nextStatus = out?.reason === 'deferred_to_post_session'
+              ? 'paused_qa'
+              : (execute
+                ? (out?.status === 'submitted' ? 'submitted' : (out?.status || 'completed'))
+                : (out?.status === 'assisted_queue' ? 'assisted_queue' : 'preflight_ready'));
+            if (nextStatus === 'paused_qa') pausedQaKeys.add(target.key);
             updateQueueItemStatus(queuePath, target.key, nextStatus, {
               note: out?.status ?? 'ok',
               extra: {
@@ -1179,7 +1221,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
         siteGroups.get(laneKey).push(target);
       }
 
-      if (siteGroups.size > 1 && !flags.sequential) {
+      if (siteGroups.size > 1 && !flags.sequential && !lowMemory) {
         await Promise.all(
           Array.from(siteGroups.values()).map(async (laneTargets) => {
             for (const target of laneTargets) {
@@ -1196,10 +1238,22 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       await session.close().catch(() => {});
     }
 
+    const seenQuestions = new Set();
+    const postSessionQuestions = [];
+    for (const q of unknownQuestionsCollected) {
+      const norm = `${String(q?.site || 'all').toLowerCase()}::${String(q?.question || '').trim().toLowerCase()}`;
+      if (!seenQuestions.has(norm)) {
+        seenQuestions.add(norm);
+        postSessionQuestions.push(q);
+      }
+    }
+    const pausedQaCount = pausedQaKeys.size;
     const summaryPayload = {
       command: cmd,
       mode: session.mode,
       execute,
+      low_memory: lowMemory,
+      qa_mode: qaMode,
       batchId: execute ? batchId : null,
       simplify_first: simplifyFirst,
       allow_external_redirect: allowExternalRedirect,
@@ -1209,8 +1263,10 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
         autoapply_filled_fields: totalAutoapplyFilled,
       },
       unknown_questions: unknownQuestionsCollected,
-      ...(unknownQuestionsCollected.length > 0 ? {
-        next_step_hint: `Answer unknown questions once via \`apply.mjs learn pending --pilot-dir ${pilotDir}\` + \`apply.mjs learn batch --pilot-dir ${pilotDir} --file answers.json\`, then re-run.`,
+      post_session_questions: postSessionQuestions,
+      paused_qa_count: pausedQaCount,
+      ...((postSessionQuestions.length > 0 || pausedQaCount > 0) ? {
+        next_step_hint: `apply.mjs learn pending --interactive --pilot-dir ${pilotDir} (then re-run with --resume-paused-qa)`,
       } : {}),
       results,
     };
@@ -1277,13 +1333,21 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
         const answersToSave = [];
         try {
           for (const q of pending) {
-            const ans = String((await promptFn(q)) ?? '').trim();
+            const rawResp = await promptFn(q);
+            const ans = rawResp && typeof rawResp === 'object'
+              ? String(rawResp.answer ?? '').trim()
+              : String(rawResp ?? '').trim();
+            const scope = rawResp && typeof rawResp === 'object' && rawResp.scope === 'job_specific'
+              ? 'job_specific'
+              : 'reusable';
             if (ans) {
               answersToSave.push({
                 site: q.site || 'all',
                 question: q.question,
                 controlType: q.control_type || 'text',
                 answer: ans,
+                scope,
+                job_key: q.job_key ?? null,
                 source: 'skill_cli_learn_interactive',
               });
             }

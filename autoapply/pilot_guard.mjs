@@ -1109,6 +1109,26 @@ export function updateCandidatePreferences(ledgerPath, {
   }));
 }
 
+const CURRENT_CTC_QUESTION_RE = /\b(?:current|present|existing)\b.*\b(?:ctc|salary|package)\b|\bcctc\b/i;
+const EXPECTED_CTC_QUESTION_RE = /\b(?:expected|desired|target)\b.*\b(?:ctc|salary|package)\b|\bectc\b/i;
+
+function maybeBackfillCtcFact(ledger, question, values, scope) {
+  if (scope === 'job_specific') return;
+  const raw = String(values?.[0] ?? '').replace(/,/g, '').trim();
+  if (!raw) return;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 1 || num > 300) return;
+  if (!ledger.candidate_facts || typeof ledger.candidate_facts !== 'object' || Array.isArray(ledger.candidate_facts)) {
+    ledger.candidate_facts = {};
+  }
+  const isEmpty = v => v === null || v === undefined || v === '';
+  if (CURRENT_CTC_QUESTION_RE.test(question) && isEmpty(ledger.candidate_facts.current_ctc_lpa)) {
+    ledger.candidate_facts.current_ctc_lpa = num;
+  } else if (EXPECTED_CTC_QUESTION_RE.test(question) && isEmpty(ledger.candidate_facts.expected_ctc_lpa)) {
+    ledger.candidate_facts.expected_ctc_lpa = num;
+  }
+}
+
 export function upsertSavedFormAnswer(ledgerPath, {
   id,
   question,
@@ -1117,6 +1137,9 @@ export function upsertSavedFormAnswer(ledgerPath, {
   site = 'all',
   controlType = 'any',
   source = 'manual',
+  scope = 'reusable',
+  job_key = null,
+  jobKey = null,
   now = new Date().toISOString(),
 } = {}) {
   const trimmedQuestion = typeof question === 'string' ? question.trim() : '';
@@ -1132,6 +1155,9 @@ export function upsertSavedFormAnswer(ledgerPath, {
 
   const normalized_question = normalizeQuestionKey(trimmedQuestion);
   const normalizedSource = typeof source === 'string' && source.trim() ? source.trim() : 'manual';
+  const normalizedScope = scope === 'job_specific' ? 'job_specific' : 'reusable';
+  const rawJobKey = job_key ?? jobKey;
+  const normalizedJobKey = typeof rawJobKey === 'string' && rawJobKey.trim() ? rawJobKey.trim() : null;
 
   return mutate(ledgerPath, ledger => {
     if (!Array.isArray(ledger.saved_form_answers)) ledger.saved_form_answers = [];
@@ -1145,6 +1171,7 @@ export function upsertSavedFormAnswer(ledgerPath, {
       existing = list.find(item =>
         item &&
         item.site === site &&
+        (normalizedScope === 'job_specific' ? item.scope === 'job_specific' && (item.job_key ?? null) === normalizedJobKey : item.scope !== 'job_specific') &&
         (normalized_question
           ? item.normalized_question === normalized_question
           : String(item.question ?? '').trim().toLowerCase() === trimmedQuestion.toLowerCase()),
@@ -1160,11 +1187,14 @@ export function upsertSavedFormAnswer(ledgerPath, {
         site,
         control_type: controlType,
         source: normalizedSource,
+        scope: normalizedScope,
+        job_key: normalizedJobKey,
         use_count: Number.isFinite(existing.use_count) ? existing.use_count : 0,
         created_at: existing.created_at ?? now,
         updated_at: now,
         last_used_at: existing.last_used_at ?? null,
       });
+      maybeBackfillCtcFact(ledger, trimmedQuestion, normalizedValues, normalizedScope);
       if (Array.isArray(ledger.pending_unknown_questions) && normalized_question) {
         ledger.pending_unknown_questions = ledger.pending_unknown_questions.filter(
           q => !q || q.normalized_question !== normalized_question,
@@ -1182,12 +1212,15 @@ export function upsertSavedFormAnswer(ledgerPath, {
       site,
       control_type: controlType,
       source: normalizedSource,
+      scope: normalizedScope,
+      job_key: normalizedJobKey,
       use_count: 0,
       created_at: now,
       updated_at: now,
       last_used_at: null,
     };
     list.push(entry);
+    maybeBackfillCtcFact(ledger, trimmedQuestion, normalizedValues, normalizedScope);
     if (Array.isArray(ledger.pending_unknown_questions) && normalized_question) {
       ledger.pending_unknown_questions = ledger.pending_unknown_questions.filter(
         q => !q || q.normalized_question !== normalized_question,
@@ -2108,6 +2141,9 @@ export function upsertSavedFormAnswersBatch(ledgerPath, entries = [], { now = ne
     const rawControl = String(raw?.controlType ?? raw?.control_type ?? 'any').trim().toLowerCase();
     const controlType = rawControl === 'textarea' ? 'text' : (ALLOWED_QA_CONTROL_TYPES.has(rawControl) ? rawControl : 'any');
     const source = typeof raw?.source === 'string' && raw.source.trim() ? raw.source.trim() : 'batch_learn';
+    const scope = raw?.scope === 'job_specific' ? 'job_specific' : 'reusable';
+    const rawJobKey = raw?.job_key ?? raw?.jobKey ?? null;
+    const jobKey = typeof rawJobKey === 'string' && rawJobKey.trim() ? rawJobKey.trim() : null;
     return {
       trimmedQuestion,
       normalized_question: normalizeQuestionKey(trimmedQuestion),
@@ -2115,6 +2151,8 @@ export function upsertSavedFormAnswersBatch(ledgerPath, entries = [], { now = ne
       site,
       controlType,
       source,
+      scope,
+      jobKey,
     };
   });
 
@@ -2129,6 +2167,7 @@ export function upsertSavedFormAnswersBatch(ledgerPath, entries = [], { now = ne
       const existing = list.find(e =>
         e &&
         e.site === item.site &&
+        (item.scope === 'job_specific' ? e.scope === 'job_specific' && (e.job_key ?? null) === item.jobKey : e.scope !== 'job_specific') &&
         (item.normalized_question
           ? e.normalized_question === item.normalized_question
           : String(e.question ?? '').trim().toLowerCase() === item.trimmedQuestion.toLowerCase()),
@@ -2142,8 +2181,11 @@ export function upsertSavedFormAnswersBatch(ledgerPath, entries = [], { now = ne
           site: item.site,
           control_type: item.controlType,
           source: item.source,
+          scope: item.scope,
+          job_key: item.jobKey,
           updated_at: now,
         });
+        maybeBackfillCtcFact(ledger, item.trimmedQuestion, item.normalizedValues, item.scope);
         upserted.push({ ...existing, values: [...existing.values] });
       } else {
         const created = {
@@ -2155,12 +2197,15 @@ export function upsertSavedFormAnswersBatch(ledgerPath, entries = [], { now = ne
           site: item.site,
           control_type: item.controlType,
           source: item.source,
+          scope: item.scope,
+          job_key: item.jobKey,
           use_count: 0,
           created_at: now,
           updated_at: now,
           last_used_at: null,
         };
         list.push(created);
+        maybeBackfillCtcFact(ledger, item.trimmedQuestion, item.normalizedValues, item.scope);
         upserted.push({ ...created, values: [...created.values] });
       }
     }
