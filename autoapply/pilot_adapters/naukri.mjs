@@ -705,7 +705,7 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
 
     if (!selectedValues && typeof handoverCtx.requestHandover === 'function') {
       const reply = await handoverCtx.requestHandover({
-        kind: 'unknown_question',
+        kind: 'form_question',
         site: 'naukri',
         attemptId: handoverCtx.attemptId,
         posting_id: handoverCtx.postingId,
