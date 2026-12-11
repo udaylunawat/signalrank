@@ -988,7 +988,15 @@ export function matchesJobFilters(job, filters = {}) {
   const virtualRe = /\b(?:virtual|online|remote|video|telephonic|phone|zoom|teams|google\s*meet)\s*(?:interview|round|drive|mode)?\b/i;
   const hasF2f = f2fRe.test(combinedText);
   if (filters.exclude_f2f_interviews === true && hasF2f) {
-    return { allowed: false, reason: 'f2f_interview_excluded' };
+    const allowedF2fCities = Array.isArray(filters.allowed_f2f_cities) ? filters.allowed_f2f_cities : [];
+    const f2fCityScope = locationText || combinedText;
+    const inAllowedF2fCity = allowedF2fCities.some(rawCity => {
+      const city = normalizeSpaces(rawCity).toLowerCase();
+      return city && getWordBoundaryRegex(city).test(f2fCityScope);
+    });
+    if (!inAllowedF2fCity) {
+      return { allowed: false, reason: 'f2f_interview_excluded' };
+    }
   }
 
   // Optional unknown interview mode flagging

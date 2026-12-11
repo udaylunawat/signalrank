@@ -137,6 +137,20 @@ test('matchesJobFilters enforces F2F interview exclusion and optional unknown in
     matchesJobFilters({ title: 'SDET', bodySnippet: 'Virtual interview via Zoom' }, f2fFilters).allowed,
     true,
   );
+  // allowed_f2f_cities permits F2F in explicitly allowed cities (e.g. Pune, Nagpur) while rejecting others
+  const cityF2fFilters = { exclude_f2f_interviews: true, allowed_f2f_cities: ['Pune', 'Nagpur'] };
+  assert.equal(
+    matchesJobFilters({ title: 'SDET', location: 'Pune', bodySnippet: 'Face to face interview on Saturday' }, cityF2fFilters).allowed,
+    true,
+  );
+  assert.equal(
+    matchesJobFilters({ title: 'SDET', location: 'Nagpur', bodySnippet: 'Walk-in interview drive' }, cityF2fFilters).allowed,
+    true,
+  );
+  assert.deepEqual(
+    matchesJobFilters({ title: 'SDET', location: 'Bengaluru', bodySnippet: 'Face to face interview in Bengaluru' }, cityF2fFilters),
+    { allowed: false, reason: 'f2f_interview_excluded' },
+  );
 
   assert.deepEqual(
     matchesJobFilters({ title: 'SDET', bodySnippet: 'Playwright automation role' }, { flag_unknown_interview_mode: true }),
