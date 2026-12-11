@@ -55,6 +55,13 @@ const OPTION_NEGATION_RE = /\b(?:not|no|non|never|outside|without|unable|cannot|
 export function matchOptionValue(rawValue, optionLabels) {
   if (!Array.isArray(optionLabels) || optionLabels.length === 0) return null;
   const normalizedOptions = optionLabels.map(opt => normalizeSpaces(opt)).filter(Boolean);
+
+  const det = resolveExtendedDeterministicFact(questionText, facts);
+  if (det) {
+    const detLower = det.toLowerCase();
+    const exact = normalizedOptions.find(o => o.toLowerCase() === detLower);
+    if (exact) return [exact];
+  }
   if (normalizedOptions.length === 0) return null;
   const cleaned = normalizeSpaces(rawValue);
   const low = cleaned.toLowerCase();
@@ -707,6 +714,58 @@ export function resolveExtendedDeterministicFact(questionText, facts = {}) {
     return String(facts.linkedin_url);
   }
 
+  // Nationality
+  if (/^nationality\b|\bwhat\s+is\s+your\s+nationality\b/i.test(q) &&
+      String(facts.country || '').trim().toLowerCase() === 'india') {
+    return 'Indian';
+  }
+
+  // F2F / walk-in / in-person interview availability by city
+  if ((facts.exclude_f2f_interviews === true || Array.isArray(facts.allowed_f2f_cities)) &&
+      /\b(?:f2f|face[\s-]*to[\s-]*face|walk[\s-]*in|in[\s-]*person)\b/i.test(q) &&
+      /\b(?:interview|available|attend|able\s+to|round|l[12])\b/i.test(q)) {
+    const mentionedCities = extractMentionedCities(q);
+    if (mentionedCities.length > 0) {
+      const allowedF2f = new Set(
+        (Array.isArray(facts.allowed_f2f_cities) ? facts.allowed_f2f_cities : [])
+          .map(canonicalCityName)
+          .filter(Boolean),
+      );
+      if (mentionedCities.some(c => allowedF2f.has(c))) return 'Yes';
+      if (facts.exclude_f2f_interviews === true) return 'No';
+    }
+  }
+
+  // QA/SDET skill synonyms (strictly bounded to known skill_experience_years; never fabricate for unrelated skills)
+  if (facts.skill_experience_years && typeof facts.skill_experience_years === 'object' &&
+      /\b(?:experience|years?|yrs?|worked\s+(?:with|on|in)|proficiency|how\s+long)\b/i.test(q)) {
+    const skills = Object.fromEntries(
+      Object.entries(facts.skill_experience_years).map(([k, v]) => [normalizeSpaces(k).toLowerCase(), v]),
+    );
+    const pickFirst = (...keys) => {
+      for (const k of keys) {
+        if (skills[k] != null && String(skills[k]).trim() !== '') return String(skills[k]);
+      }
+      return null;
+    };
+    if (/\b(?:github|gitlab|bitbucket)\b/i.test(q)) {
+      const val = pickFirst('git');
+      if (val != null) return val;
+    }
+    if (/\b(?:test\s+automation\s+framework|automation\s+framework|verification\s+and\s+validation|v\s*&\s*v|regression\s+testing|sanity\s+testing|smoke\s+testing|integration\s+testing)\b/i.test(q)) {
+      const val = pickFirst('automation', 'qa', 'testing');
+      if (val != null) return val;
+    }
+    if (/\b(?:database\s+testing|db\s+testing|mysql|postgresql)\b/i.test(q)) {
+      const val = pickFirst('sql');
+      if (val != null) return val;
+    }
+    if (/\b(?:api\s+testing|rest\s+api)\b/i.test(q)) {
+      const val = pickFirst('api', 'rest assured');
+      if (val != null) return val;
+    }
+  }
+
   // Current country of residence
   if (/\b(?:country\s+of\s+residence|current\s+country|which\s+country|residing\s+in\s+which\s+country)\b|^country\b/i.test(q) &&
       !/citizen|passport|visa|sponsor/i.test(q) && facts.country) {
@@ -886,6 +945,13 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
   const q = normalizeSpaces(questionText).toLowerCase();
   if (!q || !Array.isArray(optionLabels) || optionLabels.length === 0) return null;
   const normalizedOptions = optionLabels.map(opt => normalizeSpaces(opt)).filter(Boolean);
+
+  const det = resolveExtendedDeterministicFact(questionText, facts);
+  if (det) {
+    const detLower = det.toLowerCase();
+    const exact = normalizedOptions.find(o => o.toLowerCase() === detLower);
+    if (exact) return [exact];
+  }
 
   // Yes/No for serving notice or shift flexibility
   const hasYes = normalizedOptions.find(o => /^yes$/i.test(o));

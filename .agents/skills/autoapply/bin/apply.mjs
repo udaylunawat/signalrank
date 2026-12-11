@@ -977,20 +977,53 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     const baseRequestHandover = dashboardUrl
       ? createHandoverRequester(Number(flags['handover-timeout-ms'] ?? 120000), { dashboardUrl })
       : undefined;
+    const DEFERRED_QA_KINDS = new Set([
+      'unknown_question',
+      'form_question',
+      'chatbot_question',
+      'screening_question',
+      'ats_field',
+      'questionnaire',
+    ]);
     const makeTargetRequestHandover = (target) => {
       if (qaMode !== 'post_session') return baseRequestHandover;
       return async (req) => {
-        if (req?.kind === 'unknown_question') {
-          const qText = String(req.question || req.message || req.label || 'Unknown question').trim();
+        if (DEFERRED_QA_KINDS.has(req?.kind)) {
+          const qText = String(req.question || req.questionText || req.label || req.message || 'Unknown question').trim();
+          const controlType = req.control_type || req.controlType || 'text';
+          const options = Array.isArray(req.options) && req.options.length ? req.options : undefined;
           const qItem = {
             site: req.site || target.site,
             question: qText,
-            control_type: req.control_type || req.controlType || 'text',
-            ...(Array.isArray(req.options) && req.options.length ? { options: req.options } : {}),
+            control_type: controlType,
+            ...(options ? { options } : {}),
             job_key: target.key,
           };
           unknownQuestionsCollected.push(qItem);
           pausedQaKeys.add(target.key);
+          try {
+            const ledgerData = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+            if (!Array.isArray(ledgerData.pending_unknown_questions)) {
+              ledgerData.pending_unknown_questions = [];
+            }
+            const normQ = qText.toLowerCase().replace(/\s+/g, ' ').trim();
+            const already = ledgerData.pending_unknown_questions.some(
+              p => String(p.question || '').toLowerCase().replace(/\s+/g, ' ').trim() === normQ && p.site === qItem.site,
+            );
+            if (!already) {
+              ledgerData.pending_unknown_questions.push({
+                site: qItem.site,
+                question: qText,
+                control_type: controlType,
+                ...(options ? { options } : {}),
+                job_key: target.key,
+                recorded_at: new Date().toISOString(),
+              });
+              writeFileSync(ledgerPath, `${JSON.stringify(ledgerData, null, 2)}\n`, 'utf8');
+            }
+          } catch {
+            // Non-fatal if ledger write fails; post_session_questions[] still captures it
+          }
           if (target.fromQueue) {
             updateQueueItemStatus(queuePath, target.key, 'paused_qa', { note: 'deferred_to_post_session' });
           }
@@ -1236,37 +1269,50 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
             }
           }
           const errMsg = String(err?.message ?? err);
-          const isFilteredOut = /Job skipped by suitability filter/i.test(errMsg);
-          const isNaukriDailyCap = target.site === 'naukri' && /403009|daily application limit reached/i.test(errMsg);
-          const isBatchLimit = !isFilteredOut && /batch limit was consumed|rate cap.*exceeded|daily application limit reached|403009/i.test(errMsg);
+          const isPausedQa = pausedQaKeys.has(target.key) || /deferred_to_post_session/i.test(errMsg);
+          const isFilteredOut = !isPausedQa && /Job skipped by suitability filter/i.test(errMsg);
+          const isNaukriDailyCap = !isPausedQa && target.site === 'naukri' && /403009|daily application limit reached/i.test(errMsg);
+          const isBatchLimit = !isPausedQa && !isFilteredOut && /batch limit was consumed|rate cap.*exceeded|daily application limit reached|403009/i.test(errMsg);
           if (isNaukriDailyCap) {
             naukriNativeDailyCapped = true;
           }
-          const errEntry = redactForStdout(isFilteredOut
+          if (isPausedQa) pausedQaKeys.add(target.key);
+          const errEntry = redactForStdout(isPausedQa
             ? {
                 key: target.key,
                 site: target.site,
                 ok: true,
-                filtered_out: true,
-                status: 'filtered_out',
-                filter_reason: errMsg,
-              }
-            : {
-                key: target.key,
-                site: target.site,
-                ok: false,
+                status: 'paused_qa',
+                reason: 'deferred_to_post_session',
                 error: errMsg,
-                captured_fixture: capturedFixtureDir,
-              });
+              }
+            : (isFilteredOut
+              ? {
+                  key: target.key,
+                  site: target.site,
+                  ok: true,
+                  filtered_out: true,
+                  status: 'filtered_out',
+                  filter_reason: errMsg,
+                }
+              : {
+                  key: target.key,
+                  site: target.site,
+                  ok: false,
+                  error: errMsg,
+                  captured_fixture: capturedFixtureDir,
+                }));
           results.push(errEntry);
           if (ndjson) process.stdout.write(`${JSON.stringify(errEntry)}\n`);
-          if (target.fromQueue && isNaukriDailyCap) {
+          if (target.fromQueue && isPausedQa) {
+            updateQueueItemStatus(queuePath, target.key, 'paused_qa', { note: 'deferred_to_post_session' });
+          } else if (target.fromQueue && isNaukriDailyCap) {
             updateQueueItemStatus(queuePath, target.key, 'paused_daily_limit', { note: errMsg.slice(0, 180) });
           } else if (target.fromQueue && !isBatchLimit) {
             updateQueueItemStatus(queuePath, target.key, isFilteredOut ? 'filtered_out' : 'failed', { note: errMsg.slice(0, 180) });
           }
           completedTargets += 1;
-          const label = isFilteredOut ? 'filtered_out' : (isNaukriDailyCap ? 'paused_daily_limit' : (isBatchLimit ? 'batch_limit_reached' : 'error'));
+          const label = isPausedQa ? 'paused_qa' : (isFilteredOut ? 'filtered_out' : (isNaukriDailyCap ? 'paused_daily_limit' : (isBatchLimit ? 'batch_limit_reached' : 'error')));
           process.stderr.write(`[go] (${completedTargets}/${totalTargets}) ${target.site} ${target.key} -> ${label} (simplify=0, autoapply=0)\n`);
           if (isBatchLimit && !isNaukriDailyCap) return 'stop_lane';
         }

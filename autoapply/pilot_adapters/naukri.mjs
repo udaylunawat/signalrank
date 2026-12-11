@@ -576,6 +576,46 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
     trace.push(stepLog);
 
     if (controlType === 'none') {
+      const thankYouRe = /thank\s+you\s+for\s+your\s+responses|responses\s+(?:have\s+been\s+)?(?:saved|recorded|submitted)|thank\s+you\s+for\s+applying/i;
+      if (thankYouRe.test(drawerText)) {
+        stepLog.note = 'thank_you_terminal_wait';
+        const deadline = Date.now() + 8000;
+        while (Date.now() < deadline) {
+          if (/\/myapply\/saveApply/i.test(page.url())) {
+            trace.push({ round, outcome: 'confirmed_save_apply_after_thank_you' });
+            return 'confirmed_text';
+          }
+          const bodyNow = normalize(await page.locator('body').innerText().catch(() => ''));
+          if (/\bapplied to\s*["“]|you have successfully applied|applied successfully|application submitted/i.test(bodyNow)) {
+            trace.push({ round, outcome: 'confirmed_text_after_thank_you' });
+            return 'confirmed_text';
+          }
+          const appliedNow = page.locator('#already-applied, .already-applied, button, [role="button"]')
+            .filter({ hasText: /^(?:already )?applied$/i }).filter({ visible: true });
+          if (await appliedNow.count() > 0) {
+            trace.push({ round, outcome: 'applied_button_after_thank_you' });
+            return 'applied_button';
+          }
+          const drawerVisible = await drawer.count() > 0 && await drawer.isVisible().catch(() => false);
+          if (!drawerVisible) {
+            trace.push({ round, outcome: 'confirmed_drawer_closed_after_thank_you' });
+            return 'confirmed_text';
+          }
+          await page.waitForTimeout(250);
+        }
+        const finalControls = await inspectDrawerControls(drawer).catch(() => null);
+        const finalHasInputs = finalControls && (
+          finalControls.checkboxes.length > 0 ||
+          finalControls.radios.length > 0 ||
+          finalControls.chips.length > 0 ||
+          finalControls.textInputs.length > 0
+        );
+        const finalDrawerText = normalize(await drawer.innerText().catch(() => ''));
+        if (!finalHasInputs && thankYouRe.test(finalDrawerText)) {
+          trace.push({ round, outcome: 'confirmed_thank_you_persisted' });
+          return 'confirmed_text';
+        }
+      }
       stepLog.note = 'no_controls_wait';
       noControlWaits += 1;
       if (noControlWaits >= 4) {
@@ -665,12 +705,13 @@ export async function tryHandleChatbot(page, facts, trace = [], handoverCtx = {}
 
     if (!selectedValues && typeof handoverCtx.requestHandover === 'function') {
       const reply = await handoverCtx.requestHandover({
-        kind: 'form_question',
+        kind: 'unknown_question',
         site: 'naukri',
         attemptId: handoverCtx.attemptId,
         posting_id: handoverCtx.postingId,
         jobUrl: handoverCtx.jobUrl,
         round,
+        question: questionText,
         questionText,
         controlType,
         options: optionLabels,
@@ -1358,7 +1399,12 @@ export async function run({
       }
       if (outcome === 'questionnaire_opened') {
         const chatTrace = [];
-        const chatOutcome = await tryHandleChatbot(page, ledger.candidate_facts, chatTrace, {
+        const chatFacts = {
+          ...(ledger.candidate_facts || {}),
+          ...(ledger.job_filters?.exclude_f2f_interviews != null ? { exclude_f2f_interviews: ledger.job_filters.exclude_f2f_interviews } : {}),
+          ...(Array.isArray(ledger.job_filters?.allowed_f2f_cities) ? { allowed_f2f_cities: ledger.job_filters.allowed_f2f_cities } : {}),
+        };
+        const chatOutcome = await tryHandleChatbot(page, chatFacts, chatTrace, {
           attemptId: attempt.id,
           postingId: job.posting_id,
           jobUrl: job.url,
