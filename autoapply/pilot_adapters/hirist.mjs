@@ -7,6 +7,7 @@ import {
 } from '../pilot_guard.mjs';
 import {
   findSavedFormAnswer,
+  resolveCtcTextAnswer,
   resolveExtendedDeterministicFact,
   resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
@@ -45,12 +46,8 @@ function resolveScreeningFact(questionText, facts = {}) {
   if (!q || !facts || typeof facts !== 'object') return null;
   const extended = resolveExtendedDeterministicFact(questionText, facts);
   if (extended != null) return extended;
-  if ((/\b(?:current|present|existing)\s+(?:\w+\s+){0,2}(?:ctc|salary|compensation|package)\b/i.test(q) || /\bcctc\b/i.test(q)) && facts.current_ctc_lpa != null) {
-    return String(facts.current_ctc_lpa);
-  }
-  if ((/\b(?:expected|desired)\s+(?:\w+\s+){0,2}(?:ctc|salary|compensation|package)\b/i.test(q) || /\bectc\b/i.test(q)) && facts.expected_ctc_lpa != null) {
-    return String(facts.expected_ctc_lpa);
-  }
+  const ctcAnswer = resolveCtcTextAnswer(questionText, facts);
+  if (ctcAnswer != null) return ctcAnswer;
   if (/\bnotice\s*period\b|\bhow\s*soon\s*can\s*you\s*join\b|\bserving\s*notice\b/i.test(q)) {
     if (/\bdays\b/i.test(q) && facts.notice_days != null) return String(facts.notice_days);
     if (facts.notice_period_label) return String(facts.notice_period_label);
@@ -250,13 +247,17 @@ async function completeHiristScreeningForm({
         }
         answer = controlType === 'text' ? provided[0] : provided;
         if (reply?.saveAnswer !== false && !/\b(?:password|otp|aadhaar|pan\s*card|consent|agree)\b/i.test(ctrl.questionText)) {
-          upsertSavedFormAnswer(ledgerPath, {
+          const saved = upsertSavedFormAnswer(ledgerPath, {
             site: 'hirist',
             questionText: ctrl.questionText,
             controlType,
             values: provided,
             source: 'handover',
           });
+          if (!Array.isArray(ledger.saved_form_answers)) ledger.saved_form_answers = [];
+          const idx = ledger.saved_form_answers.findIndex(item => item?.id === saved.id);
+          if (idx >= 0) ledger.saved_form_answers[idx] = saved;
+          else ledger.saved_form_answers.push(saved);
         }
       } else {
         throw Error(`unknown_screening_question:${ctrl.questionText}`);

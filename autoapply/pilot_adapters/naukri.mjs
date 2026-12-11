@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import {
-  findSavedFormAnswer, hasPastInterviewDate, resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
+  findSavedFormAnswer, hasPastInterviewDate, resolveCtcTextAnswer, resolveExtendedDeterministicFact, resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
 import { classifyObservedPage } from '../naukri.mjs';
 import {
@@ -139,12 +139,8 @@ export async function resolveDeterministicFact(questionText, facts = {}) {
   if (/\b(?:salary|ctc|compensation|package)\b.*\bnegotiable\b|\bnegotiable\b.*\b(?:salary|ctc|compensation|package)\b/i.test(q) && facts.ctc_negotiable) {
     return String(facts.ctc_negotiable);
   }
-  if ((/\b(?:current|present|existing)\s+(?:\w+\s+){0,2}(?:ctc|salary|compensation|package)\b/i.test(q) || /\bcctc\b/i.test(q)) && facts.current_ctc_lpa != null) {
-    return String(facts.current_ctc_lpa);
-  }
-  if ((/\b(?:expected|desired)\s+(?:\w+\s+){0,2}(?:ctc|salary|compensation|package)\b/i.test(q) || /\bectc\b/i.test(q)) && facts.expected_ctc_lpa != null) {
-    return String(facts.expected_ctc_lpa);
-  }
+  const ctcAnswer = resolveCtcTextAnswer(questionText, facts);
+  if (ctcAnswer != null) return ctcAnswer;
   if (/\bnotice\s*period\b|\bhow\s*soon\s*can\s*you\s*join\b|\bserving\s*notice\b/i.test(q)) {
     if (/\bnegotiable|buyout|buy\s*out|early\b/i.test(q) && facts.notice_negotiable) {
       return String(facts.notice_negotiable);

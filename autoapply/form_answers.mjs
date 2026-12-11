@@ -389,6 +389,7 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
   site = 'all',
   controlType = 'text',
   optionLabels = [],
+  jobKey = null,
 } = {}) {
   if (!Array.isArray(savedAnswers) || savedAnswers.length === 0) return null;
   const normalizedTarget = normalizeQuestionKey(questionText);
@@ -399,10 +400,15 @@ export function findSavedFormAnswer(savedAnswers, questionText, {
   const targetControl = normalizeControlType(controlType);
   const idx = getSavedAnswersIndex(savedAnswers);
 
-  const isEligible = item => (
-    (item.siteLower === 'all' || item.siteLower === siteLower) &&
-    (item.control === 'any' || item.control === targetControl)
-  );
+  const isEligible = item => {
+    if (item.entry?.scope === 'job_specific') {
+      if (!jobKey || item.entry.job_key !== jobKey) return false;
+    }
+    return (
+      (item.siteLower === 'all' || item.siteLower === siteLower) &&
+      (item.control === 'any' || item.control === targetControl)
+    );
+  };
 
   const tryMatchItem = (item, matchType) => {
     if (targetControl === 'text') {
@@ -542,9 +548,94 @@ const NON_CURRENT_CTC_RE = /\b(?:expected|desired|target)\b/i;
 const NON_LPA_UNIT_RE = /%|\b(?:percent(?:age)?|usd|eur|gbp|monthly|per\s*month|hourly|per\s*hour)\b|[$€£]/i;
 const YES_NO_CTC_RE = /\b(?:do\s+you\s+have|is\s+there|are\s+you|does\s+your)\b/i;
 
+function parseCtcNumber(val) {
+  if (val == null) return null;
+  if (typeof val === 'number') return Number.isFinite(val) && val >= 0 ? val : null;
+  const s = String(val).trim();
+  if (!s) return null;
+  const m = /^\s*(\d+(?:\.\d+)?)\s*(?:lpa|lacs?|lakhs?|l)?\s*$/i.exec(s);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+export function resolveCtcFacts(facts = {}) {
+  if (!facts || typeof facts !== 'object') return { currentLpa: null, expectedLpa: null };
+  const currentLpa = parseCtcNumber(facts.current_ctc_lpa) ?? parseCtcNumber(facts.current_salary_lpa);
+  const expectedLpa = parseCtcNumber(facts.expected_ctc_lpa) ?? parseCtcNumber(facts.desired_salary_lpa);
+  return { currentLpa, expectedLpa };
+}
+
+export function classifyCtcQuestion(questionText) {
+  const q = normalizeSpaces(questionText).toLowerCase();
+  if (!q || NON_LPA_UNIT_RE.test(q) || YES_NO_CTC_RE.test(q)) return null;
+  if (/\b(?:expected|desired|target)\s+(?:\w+\s+){0,4}(?:ctc|salary|compensation|package|pay)\b/i.test(q) || /\bectc\b/i.test(q)) {
+    return 'expected';
+  }
+  if (/\b(?:current|present|existing)\s+(?:\w+\s+){0,4}(?:ctc|salary|compensation|package|pay)\b/i.test(q) || /\bcctc\b/i.test(q)) {
+    return 'current';
+  }
+  if (!NON_CURRENT_CTC_RE.test(q) &&
+      !/\b(?:negotiable|variable|bonus|incentive|fixed|base)\b/i.test(q) &&
+      /\b(?:ctc|annual\s+ctc|take[\s-]*home(?:\s+salary)?|in[\s-]*hand(?:\s+salary)?)\b/i.test(q)) {
+    return 'current';
+  }
+  return null;
+}
+
+export function resolveCtcTextAnswer(questionText, facts = {}) {
+  const kind = classifyCtcQuestion(questionText);
+  if (!kind) return null;
+  const { currentLpa, expectedLpa } = resolveCtcFacts(facts);
+  if (kind === 'current' && currentLpa != null) return String(currentLpa);
+  if (kind === 'expected' && expectedLpa != null) return String(expectedLpa);
+  return null;
+}
+
+function parseCtcOptionRange(label) {
+  const s = normalizeSpaces(label).toLowerCase();
+  if (!s) return null;
+  const range = /(\d+(?:\.\d+)?)\s*(?:lpa|lacs?|lakhs?|l)?\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*(?:lpa|lacs?|lakhs?|l)?/i.exec(s);
+  if (range) {
+    const min = Number(range[1]);
+    const max = Number(range[2]);
+    if (Number.isFinite(min) && Number.isFinite(max) && min <= max) return { min, max };
+  }
+  const above = /\b(?:above|over|more\s+than|greater\s+than)\s*(\d+(?:\.\d+)?)\b|(\d+(?:\.\d+)?)\s*\+|>\s*=?\s*(\d+(?:\.\d+)?)/i.exec(s);
+  if (above) {
+    const min = Number(above[1] ?? above[2] ?? above[3]);
+    if (Number.isFinite(min)) return { min, max: Infinity };
+  }
+  const below = /\b(?:below|under|less\s+than|up\s*to|upto)\s*(\d+(?:\.\d+)?)\b|<\s*=?\s*(\d+(?:\.\d+)?)/i.exec(s);
+  if (below) {
+    const max = Number(below[1] ?? below[2]);
+    if (Number.isFinite(max)) return { min: 0, max };
+  }
+  const single = /^\s*(\d+(?:\.\d+)?)\s*(?:lpa|lacs?|lakhs?|l)?\s*$/i.exec(s);
+  if (single) {
+    const val = Number(single[1]);
+    if (Number.isFinite(val)) return { min: val, max: val };
+  }
+  return null;
+}
+
 export function resolveExtendedDeterministicFact(questionText, facts = {}) {
   const q = normalizeSpaces(questionText).toLowerCase();
   if (!q || !facts || typeof facts !== 'object') return null;
+
+  // Excluded skills or explicit 0-year skill experience must never fabricate positive experience
+  if (Array.isArray(facts.excluded_skills)) {
+    for (const rawSkill of facts.excluded_skills) {
+      const skill = normalizeSpaces(rawSkill).toLowerCase();
+      if (skill && getWordBoundaryRegex(skill).test(q)) return '0';
+    }
+  }
+  if (facts.skill_experience_years && typeof facts.skill_experience_years === 'object') {
+    for (const [rawSkill, yrs] of Object.entries(facts.skill_experience_years)) {
+      const skill = normalizeSpaces(rawSkill).toLowerCase();
+      if (skill && Number(yrs) === 0 && getWordBoundaryRegex(skill).test(q)) return '0';
+    }
+  }
 
   const isLpaNumericCurrentCtc = !NON_CURRENT_CTC_RE.test(q) && !NON_LPA_UNIT_RE.test(q) && !YES_NO_CTC_RE.test(q);
 
@@ -655,6 +746,29 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
   if (/\b(?:work\s*mode|work\s*arrangement|remote|hybrid|onsite|work\s*from\s*office)\b/i.test(q) && facts.work_mode) {
     const match = matchOptionValue(facts.work_mode, normalizedOptions);
     if (match) return [match];
+  }
+
+  // CTC / salary dropdown & radio bucket matching
+  const ctcKind = classifyCtcQuestion(q);
+  if (ctcKind) {
+    const { currentLpa, expectedLpa } = resolveCtcFacts(facts);
+    const targetLpa = ctcKind === 'current' ? currentLpa : expectedLpa;
+    if (targetLpa != null) {
+      let bestOpt = null;
+      let bestSpan = Infinity;
+      for (const opt of normalizedOptions) {
+        const range = parseCtcOptionRange(opt);
+        if (!range) continue;
+        if (targetLpa >= range.min && targetLpa <= range.max) {
+          const span = range.max - range.min;
+          if (bestOpt === null || span < bestSpan) {
+            bestSpan = span;
+            bestOpt = opt;
+          }
+        }
+      }
+      if (bestOpt) return [bestOpt];
+    }
   }
 
   return null;
@@ -847,6 +961,52 @@ export function matchesJobFilters(job, filters = {}) {
   // Past-dated walk-in / virtual interview drive check
   if (filters.skip_past_interview_dates === true && hasPastInterviewDate(`${title} ${bodySnippet}`)) {
     return { allowed: false, reason: 'past_dated_interview_drive' };
+  }
+
+  // Excluded required skills guardrail (candidate-scoped)
+  if (Array.isArray(filters.excluded_required_skills)) {
+    for (const rawSkill of filters.excluded_required_skills) {
+      const skill = normalizeSpaces(rawSkill).toLowerCase();
+      if (!skill) continue;
+      const skillRe = getWordBoundaryRegex(skill);
+      if (title && skillRe.test(title)) {
+        return { allowed: false, reason: `missing_required_skill:${skill}` };
+      }
+      if (bodySnippet && skillRe.test(bodySnippet)) {
+        const escaped = skill.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const negatedRe = new RegExp(`\\b(?:not\\s+required|no\\s+${escaped}|good\\s+to\\s+have|nice\\s+to\\s+have|optional|preferred|plus)\\b`, 'i');
+        if (!negatedRe.test(bodySnippet)) {
+          return { allowed: false, reason: `missing_required_skill:${skill}` };
+        }
+      }
+    }
+  }
+
+  // F2F / walk-in / in-person interview exclusion (candidate-scoped)
+  const combinedText = `${title} ${bodySnippet}`;
+  const f2fRe = /\b(?:face[\s-]*to[\s-]*face|f2f|in[\s-]*person\s+interview|walk[\s-]*in\s+(?:drive|interview)|offline\s+interview|onsite\s+interview\s+mandatory)\b/i;
+  const virtualRe = /\b(?:virtual|online|remote|video|telephonic|phone|zoom|teams|google\s*meet)\s*(?:interview|round|drive|mode)?\b/i;
+  const hasF2f = f2fRe.test(combinedText);
+  if (filters.exclude_f2f_interviews === true && hasF2f) {
+    return { allowed: false, reason: 'f2f_interview_excluded' };
+  }
+
+  // Optional unknown interview mode flagging
+  if (filters.flag_unknown_interview_mode === true && !hasF2f && !virtualRe.test(combinedText)) {
+    if (filters.strict_interview_mode === true) {
+      return {
+        allowed: false,
+        reason: 'interview_mode_unknown',
+        interview_mode: 'unknown',
+        needs_review_reason: 'interview_mode_unknown',
+      };
+    }
+    return {
+      allowed: true,
+      reason: null,
+      interview_mode: 'unknown',
+      needs_review_reason: 'interview_mode_unknown',
+    };
   }
 
   return { allowed: true, reason: null };
