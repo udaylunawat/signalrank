@@ -174,7 +174,7 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
   const isOptionControl = ['select', 'combobox', 'radio', 'toggle', 'checkbox'].includes(field.type);
 
   // Core ATS identity fields (explicitly deterministic)
-  if (/\bfirst\s*name\b|\bfirst_name\b|\bgiven\s*name\b/i.test(combined) && atsFacts.first_name) {
+  if (/\bfirst\s*name\b|\bfirst_name\b|\bgiven\s*name\b/i.test(combined) && !/\bpreferred\b/i.test(label) && atsFacts.first_name) {
     return { value: atsFacts.first_name, source: 'deterministic_ats:first_name' };
   }
   if (/\blast\s*name\b|\blast_name\b|\bsurname\b|\bfamily\s*name\b/i.test(combined) && atsFacts.last_name) {
@@ -915,8 +915,32 @@ export async function fillAtsFieldsSimplifyFirst({
   let simplifyFilledCount = 0;
   let autoapplyFilledCount = 0;
 
+  const PLACEHOLDER_IDENTITY_RE = /^(?:user|candidate|applicant|first|last|firstname|lastname|first\s*name|last\s*name|name|surname|unknown|n\/a|na|none|null|undefined|placeholder|example|demo|admin|guest|-+)$/i;
+  const isCoreIdentityField = (field) => {
+    const label = normalize(field.label).toLowerCase();
+    const nameAttr = normalize(field.nameAttr).toLowerCase();
+    const idAttr = normalize(field.idAttr).toLowerCase();
+    const combined = `${label} ${nameAttr} ${idAttr}`;
+    if (/\bfirst\s*name\b|\bfirst_name\b|\bgiven\s*name\b/i.test(combined) && !/\bpreferred\b/i.test(label)) {
+      return Boolean(atsFacts.first_name);
+    }
+    if (/\blast\s*name\b|\blast_name\b|\bsurname\b|\bfamily\s*name\b/i.test(combined)) {
+      return Boolean(atsFacts.last_name);
+    }
+    if ((/^(?:full\s*)?name\b/.test(label) || /(?:^|\b)(?:full_name|candidate_name|applicant_name)(?:\b|$)/i.test(nameAttr) || nameAttr === 'name') &&
+        !/company|employer|school|university|college|org|preferred/i.test(combined)) {
+      return Boolean(atsFacts.full_name);
+    }
+    return false;
+  };
+
   for (const field of fields) {
     if (isFieldValidlyFilledBySimplify(field, simplifyPass)) {
+      // Reject garbage/placeholder pre-fills (e.g. Simplify/parser writing Last Name = "User") so AutoApply repairs them.
+      const currentVal = normalize(field.currentValue ?? field.value ?? '');
+      if (isCoreIdentityField(field) && PLACEHOLDER_IDENTITY_RE.test(currentVal)) {
+        continue;
+      }
       simplifyHandledIds.add(field.fieldId);
       simplifyFilledCount += 1;
       filledSummary.push({

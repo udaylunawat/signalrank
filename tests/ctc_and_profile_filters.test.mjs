@@ -174,3 +174,58 @@ test('matchesJobFilters enforces F2F interview exclusion and optional unknown in
     },
   );
 });
+
+test('resolveExtendedOptionSelection derives city-aware relocation and application source deterministically', () => {
+  const facts = {
+    city: 'Pune',
+    country: 'India',
+    willing_to_relocate: 'Yes',
+    relocation_cities: ['Pune', 'Mumbai', 'Bengaluru', 'Hyderabad', 'Nagpur'],
+    highest_degree: "Bachelor's Degree",
+    experience_years: 9,
+  };
+  assert.deepEqual(
+    resolveExtendedOptionSelection(
+      'This role is based in Bangalore. Which of the following describes you?',
+      ['I currently live in Bangalore', 'I am willing to relocate to Bangalore', 'I am not willing to relocate'],
+      facts,
+    ),
+    ['I am willing to relocate to Bangalore'],
+  );
+  assert.deepEqual(
+    resolveExtendedOptionSelection(
+      'This role is based in Pune. Which of the following describes you?',
+      ['I currently live in Pune', 'I am willing to relocate to Pune', 'I am not willing to relocate'],
+      facts,
+    ),
+    ['I currently live in Pune'],
+  );
+  assert.deepEqual(
+    resolveExtendedOptionSelection(
+      'This role is based in Chennai. Which of the following describes you?',
+      ['I currently live in Chennai', 'I am willing to relocate to Chennai', 'I am not willing to relocate'],
+      facts,
+    ),
+    ['I am not willing to relocate'],
+  );
+  assert.deepEqual(
+    resolveExtendedOptionSelection(
+      'How did you learn about this job?',
+      ['Employee Referral', 'Company Career Site', 'LinkedIn', 'Other'],
+      facts,
+    ),
+    ['Company Career Site'],
+  );
+  assert.equal(
+    resolveExtendedDeterministicFact('How did you learn about this job?', facts),
+    'Company Career Site',
+  );
+  assert.equal(
+    resolveExtendedDeterministicFact('Employee referral name', facts),
+    null,
+  );
+  assert.deepEqual(
+    resolveExtendedOptionSelection('Fresher/Experience :', ['Fresher', 'Experienced'], facts),
+    ['Experienced'],
+  );
+});

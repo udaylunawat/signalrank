@@ -707,6 +707,169 @@ export function resolveExtendedDeterministicFact(questionText, facts = {}) {
     return String(facts.linkedin_url);
   }
 
+  // Current country of residence
+  if (/\b(?:country\s+of\s+residence|current\s+country|which\s+country|residing\s+in\s+which\s+country)\b|^country\b/i.test(q) &&
+      !/citizen|passport|visa|sponsor/i.test(q) && facts.country) {
+    return String(facts.country);
+  }
+
+  // Current or most recent employer
+  if (/\b(?:current\s+or\s+most\s+recent\s+employer|who\s+is\s+your\s+current\s+employer|most\s+recent\s+company|current\s+employer)\b/i.test(q) &&
+      facts.current_company) {
+    return String(facts.current_company);
+  }
+
+  // Highest degree / qualification
+  if (/\b(?:highest\s+(?:level\s+of\s+)?(?:education|degree|qualification)|^degree$)\b/i.test(q) &&
+      facts.highest_degree) {
+    return String(facts.highest_degree);
+  }
+
+  // Fresher vs Experienced
+  if (/\bfresher\b.*\bexperienc|\bexperienc.*\bfresher\b/i.test(q) &&
+      Number.isFinite(Number(facts.experience_years))) {
+    return Number(facts.experience_years) >= 1 ? 'Experienced' : 'Fresher';
+  }
+
+  // Application source ("How did you learn/hear about this job?") — strictly exclude referrer name fields
+  if (/\b(?:how\s+did\s+you\s+(?:hear|learn|find\s+out)|where\s+did\s+you\s+(?:hear|learn|find|see)|how\s+you\s+(?:heard|learned)|application\s+source|job\s+source)\b/i.test(q) &&
+      !/\b(?:referr(?:er|ed|al)\s*(?:name|email|id)|who\s+referred|employee\s+name)\b/i.test(q)) {
+    return String(facts.default_application_source || 'Company Career Site');
+  }
+
+  return null;
+}
+
+const CITY_CANONICAL_ALIASES = new Map([
+  ['bengaluru', 'bengaluru'], ['bangalore', 'bengaluru'], ['blr', 'bengaluru'],
+  ['pune', 'pune'],
+  ['mumbai', 'mumbai'], ['bombay', 'mumbai'], ['navi mumbai', 'mumbai'],
+  ['hyderabad', 'hyderabad'], ['hyd', 'hyderabad'],
+  ['nagpur', 'nagpur'],
+  ['gurugram', 'gurugram'], ['gurgaon', 'gurugram'],
+  ['delhi', 'delhi'], ['new delhi', 'delhi'], ['ncr', 'delhi'], ['delhi ncr', 'delhi'],
+  ['noida', 'noida'],
+  ['chennai', 'chennai'], ['madras', 'chennai'],
+  ['kolkata', 'kolkata'], ['calcutta', 'kolkata'],
+  ['ahmedabad', 'ahmedabad'],
+  ['jaipur', 'jaipur'],
+  ['indore', 'indore'],
+  ['kochi', 'kochi'], ['cochin', 'kochi'],
+  ['chandigarh', 'chandigarh'],
+]);
+
+function canonicalCityName(raw) {
+  const s = normalizeSpaces(raw).toLowerCase();
+  if (!s) return null;
+  return CITY_CANONICAL_ALIASES.get(s) ?? s;
+}
+
+function extractMentionedCities(text) {
+  const s = normalizeSpaces(text).toLowerCase();
+  if (!s) return [];
+  const found = new Set();
+  for (const [alias, canon] of CITY_CANONICAL_ALIASES.entries()) {
+    if (alias.length < 3) continue;
+    if (getWordBoundaryRegex(alias).test(s)) found.add(canon);
+  }
+  return [...found];
+}
+
+function resolveCityRelocationOption(q, normalizedOptions, facts) {
+  const currentCity = canonicalCityName(facts.city);
+  if (!currentCity) return null;
+  const isLocationStatusQuestion =
+    /\b(?:based\s+in|located\s+in|live\s+in|living\s+in|reside\s+in|relocat|office\s+in|work\s+(?:from|in)\s+our|describes\s+you|hybrid.*office|onsite.*office)\b/i.test(q) ||
+    normalizedOptions.some(o => /\b(?:relocat|currently\s+live|currently\s+based|already\s+based|located\s+in)\b/i.test(o));
+  if (!isLocationStatusQuestion) return null;
+
+  const qCities = extractMentionedCities(q);
+  const optCities = qCities.length === 0 ? extractMentionedCities(normalizedOptions.join(' ')) : [];
+  const targetCities = qCities.length > 0 ? qCities : optCities;
+  if (targetCities.length === 0) return null;
+
+  const allowedCitiesRaw = [
+    ...(Array.isArray(facts.relocation_cities) ? facts.relocation_cities : []),
+    ...(Array.isArray(facts.preferred_locations) ? facts.preferred_locations : []),
+  ];
+  const allowedCities = new Set(allowedCitiesRaw.map(canonicalCityName).filter(Boolean));
+  const willingYn = parseExplicitYesNo(facts.willing_to_relocate);
+  const isLocal = targetCities.includes(currentCity);
+  const isRelocationAllowed = willingYn === 'yes' && (allowedCities.size === 0 || targetCities.some(c => allowedCities.has(c)));
+  const isExplicitlyDisallowed = willingYn === 'no' || (allowedCities.size > 0 && !isLocal && !targetCities.some(c => allowedCities.has(c)));
+
+  const hasYes = normalizedOptions.find(o => /^yes\b/i.test(o));
+  const hasNo = normalizedOptions.find(o => /^no\b/i.test(o));
+
+  if (isLocal) {
+    const localOpt = normalizedOptions.find(o =>
+      /\b(?:currently\s+(?:live|based|located|reside)|already\s+(?:live|based|located|reside)|i\s+live\s+in|local\s+to|yes,?\s*i\s+(?:live|am\s+based|am\s+located))\b/i.test(o) &&
+      !/\b(?:not\b|relocat)/i.test(o),
+    );
+    if (localOpt) return [localOpt];
+    if (hasYes && /\b(?:do\s+you\s+(?:currently\s+)?(?:live|reside|stay)|are\s+you\s+(?:currently\s+)?(?:based|located)|suitable\s+for\s+you|comfortable|open\s+to)\b/i.test(q)) {
+      return [hasYes];
+    }
+    return null;
+  }
+
+  if (isRelocationAllowed) {
+    const relocOpt = normalizedOptions.find(o =>
+      /\b(?:willing\s+to\s+relocate|open\s+to\s+relocat|plan(?:ning)?\s+to\s+relocate|ready\s+to\s+relocate|can\s+relocate|happy\s+to\s+relocate|relocat)\b/i.test(o) &&
+      !/\b(?:not\s+willing|unable|cannot|can't|don't|do\s+not|no,?\s*i|unwilling)\b/i.test(o),
+    );
+    if (relocOpt) return [relocOpt];
+    if (hasYes && /\b(?:relocat|open\s+to\s+moving|willing\s+to\s+move)\b/i.test(q)) return [hasYes];
+    if (hasNo && normalizedOptions.length === 2 && /\b(?:do\s+you\s+currently\s+(?:live|reside|stay)|are\s+you\s+currently\s+(?:based|located))\b/i.test(q) && !/\brelocat/i.test(q)) {
+      return [hasNo];
+    }
+    return null;
+  }
+
+  if (isExplicitlyDisallowed) {
+    const negOpt = normalizedOptions.find(o =>
+      /\b(?:not\s+willing|unable\s+to\s+relocate|cannot\s+relocate|can't\s+relocate|unwilling|neither)\b/i.test(o),
+    );
+    if (negOpt) return [negOpt];
+    if (hasNo && normalizedOptions.length === 2) return [hasNo];
+  }
+  return null;
+}
+
+function resolveApplicationSourceOption(q, normalizedOptions, facts) {
+  if (!/\b(?:how\s+did\s+you\s+(?:hear|learn|find\s+out)|where\s+did\s+you\s+(?:hear|learn|find|see)|how\s+you\s+(?:heard|learned)|application\s+source|job\s+source)\b/i.test(q)) {
+    return null;
+  }
+  if (/\b(?:referr(?:er|ed|al)\s*(?:name|email|id)|who\s+referred|employee\s+name)\b/i.test(q)) {
+    return null;
+  }
+  const preferredOrder = [
+    facts.default_application_source,
+    'Company Career Site',
+    'Careers Page',
+    'Company Website',
+    'Career Site',
+    'Job Board',
+    'Online Job Board',
+    'Job Portal',
+    'LinkedIn',
+    'Direct',
+    'Other',
+  ].filter(Boolean);
+  for (const pref of preferredOrder) {
+    const hit = matchOptionValue(pref, normalizedOptions);
+    if (hit) return [hit];
+  }
+  const regexOrder = [
+    /\b(?:career\s*site|careers?\s*page|company\s*website|direct\s*apply)\b/i,
+    /\b(?:job\s*board|job\s*portal|online\s*search)\b/i,
+    /\blinkedin\b/i,
+    /\bother\b/i,
+  ];
+  for (const re of regexOrder) {
+    const hit = normalizedOptions.find(o => re.test(o));
+    if (hit) return [hit];
+  }
   return null;
 }
 
@@ -769,6 +932,35 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
       }
       if (bestOpt) return [bestOpt];
     }
+  }
+
+  // City-aware relocation / location-status matching (e.g. "This role is based in Bangalore. Which of the following describes you?")
+  const cityRelocHit = resolveCityRelocationOption(q, normalizedOptions, facts);
+  if (cityRelocHit) return cityRelocHit;
+
+  // Application source matching (e.g. "How did you learn about this job?")
+  const appSourceHit = resolveApplicationSourceOption(q, normalizedOptions, facts);
+  if (appSourceHit) return appSourceHit;
+
+  // Fresher vs Experienced option matching
+  if (/\bfresher\b.*\bexperienc|\bexperienc.*\bfresher\b/i.test(q) &&
+      Number.isFinite(Number(facts.experience_years))) {
+    const target = Number(facts.experience_years) >= 1 ? 'Experienced' : 'Fresher';
+    const hit = matchOptionValue(target, normalizedOptions);
+    if (hit) return [hit];
+  }
+
+  // Country & Degree option matching
+  if (/\b(?:country\s+of\s+residence|current\s+country|which\s+country)\b|^country\b/i.test(q) &&
+      !/citizen|passport|visa|sponsor/i.test(q) && facts.country) {
+    const hit = matchOptionValue(facts.country, normalizedOptions);
+    if (hit) return [hit];
+  }
+  if (/\b(?:highest\s+(?:level\s+of\s+)?(?:education|degree|qualification)|^degree$)\b/i.test(q) &&
+      facts.highest_degree) {
+    const hit = matchOptionValue(facts.highest_degree, normalizedOptions)
+      || normalizedOptions.find(o => /\bbachelor|b\.?\s*e\.?\b|b\.?\s*tech\b/i.test(o));
+    if (hit) return [hit];
   }
 
   return null;
