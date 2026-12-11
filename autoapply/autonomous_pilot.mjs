@@ -1117,13 +1117,19 @@ export async function discoverPortalJobs({
       }
       if (site === 'cutshort' && !searchUrl && Array.isArray(queries) && queries.length > 0) {
         const seniorCutshortFeeds = [
+          'https://cutshort.io/profile/all-jobs',
+          'https://cutshort.io/jobs/sdet-jobs',
+          'https://cutshort.io/jobs/automation-testing-jobs',
+          'https://cutshort.io/jobs/qa-automation-jobs',
+          'https://cutshort.io/jobs/playwright-jobs',
+          'https://cutshort.io/jobs/selenium-jobs',
           'https://cutshort.io/jobs/lead-qa-jobs',
-          'https://cutshort.io/jobs/qa-manager-jobs',
           'https://cutshort.io/jobs/senior-sdet-jobs',
           'https://cutshort.io/jobs/qa-architect-jobs',
+          'https://cutshort.io/jobs/qa-manager-jobs',
         ];
         for (const extra of seniorCutshortFeeds) {
-          if (feedUrlsToScan.length >= 6) break;
+          if (feedUrlsToScan.length >= 12) break;
           if (!feedUrlsToScan.includes(extra)) feedUrlsToScan.push(extra);
         }
       }
