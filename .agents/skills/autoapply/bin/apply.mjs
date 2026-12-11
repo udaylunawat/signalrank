@@ -30,6 +30,7 @@ import {
   pickNextJobs,
   readQueue,
   recordQueueRedirectHop,
+  requeueNonBlockedFailed,
   summarizeQueue,
   updateQueueItemStatus,
 } from '../scripts/queue.mjs';
@@ -871,6 +872,17 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       : [];
     const { resumePath, resumeSha256 } = resolveResumeSpec(pilotDir, flags, ledger);
 
+    const requeueFailed = Boolean(flags['requeue-failed']);
+    if (requeueFailed && typeof flags.url !== 'string') {
+      const reqRes = requeueNonBlockedFailed(queuePath, {
+        ledger,
+        site: typeof flags.site === 'string' ? flags.site : null,
+      });
+      if (reqRes.requeued > 0 || reqRes.skipped_blocked > 0) {
+        process.stderr.write(`[${cmd}] requeue-failed: requeued=${reqRes.requeued}, skipped_blocked=${reqRes.skipped_blocked}\n`);
+      }
+    }
+
     let targets = [];
     const extraHosts = [];
     if (typeof flags.url === 'string') {
@@ -956,6 +968,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     const unknownQuestionsCollected = [];
     const pausedQaKeys = new Set();
     let externalPortalHops = 0;
+    let naukriNativeDailyCapped = false;
+    const humanGatesNeeded = [];
     let totalSimplifyFilled = 0;
     let totalAutoapplyFilled = 0;
     const noopCapture = async (page, stage) => ({ stage, url: page.url() });
@@ -1023,7 +1037,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               score: j.score ?? 0,
               source: `discover:${dSite}`,
               external_redirect: Boolean(j.external_redirect),
-            })), { ledger });
+            })), { ledger, requeueFailed });
             let diag = '';
             if (report && typeof report === 'object') {
               diag = ` (links=${report.links_found ?? report.total_observed ?? report.total_links ?? '?'}, seen=${report.skipped_seen ?? '?'}, filtered=${report.skipped_filtered ?? '?'})`;
@@ -1035,6 +1049,25 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
                   if (report.observed_json) {
                     diag += ` json=${JSON.stringify(report.observed_json || []).slice(0, 120)}`;
                   }
+                }
+                const diagStr = String(report.diagnostic || '');
+                const finalUrl = String(report.final_url || report.feed_url || '');
+                const isHumanGate = /conflicting_accounts|no_api_or_dom_jobs|cf-mitigated|cloudflare|captcha|login_required/i.test(diagStr)
+                  || /login|signin|conflicting_accounts/i.test(finalUrl);
+                if (isHumanGate) {
+                  const reason = diagStr || 'login_required';
+                  const action = /conflicting_accounts/i.test(reason + finalUrl)
+                    ? 'Resolve conflicting accounts in browser and re-run'
+                    : (/cf-mitigated|cloudflare|no_api_or_dom_jobs|captcha/i.test(reason)
+                      ? 'Complete Cloudflare/CAPTCHA verification in browser and re-run'
+                      : 'Sign in to portal in browser and re-run');
+                  humanGatesNeeded.push({
+                    site: dSite,
+                    reason,
+                    url: finalUrl || null,
+                    action,
+                  });
+                  process.stderr.write(`[go] awaiting_human_gate on ${dSite}: reason=${reason} url=${finalUrl || '?'}\n`);
                 }
               }
             }
@@ -1058,6 +1091,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
             status: 'idle',
             reason: 'no_eligible_jobs',
             discovered_sites: discoverSites,
+            ...(humanGatesNeeded.length > 0 ? { human_gates_needed: humanGatesNeeded } : {}),
             results: [],
           }, null, 2)}\n`);
           return 0;
@@ -1068,6 +1102,23 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       let completedTargets = 0;
       const nonBlockingAssisted = flags['blocking-assisted'] ? false : (targets.length > 1);
       const runOneTarget = async (target) => {
+        if (naukriNativeDailyCapped && target.site === 'naukri' && !target.external_redirect) {
+          if (target.fromQueue) {
+            updateQueueItemStatus(queuePath, target.key, 'paused_daily_limit', { note: 'naukri_403009_native_daily_cap' });
+          }
+          const pausedEntry = redactForStdout({
+            key: target.key,
+            site: target.site,
+            ok: true,
+            status: 'paused_daily_limit',
+            reason: 'naukri_403009_native_daily_cap',
+          });
+          results.push(pausedEntry);
+          if (ndjson) process.stdout.write(`${JSON.stringify(pausedEntry)}\n`);
+          completedTargets += 1;
+          process.stderr.write(`[go] (${completedTargets}/${totalTargets}) ${target.site} ${target.key} -> paused_daily_limit (native)\n`);
+          return 'continue';
+        }
         const benchmark = new PilotBenchmark();
         let expectedTitle = target.title;
         if (!expectedTitle && isGo && !execute) {
@@ -1184,7 +1235,11 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
           }
           const errMsg = String(err?.message ?? err);
           const isFilteredOut = /Job skipped by suitability filter/i.test(errMsg);
+          const isNaukriDailyCap = target.site === 'naukri' && /403009|daily application limit reached/i.test(errMsg);
           const isBatchLimit = !isFilteredOut && /batch limit was consumed|rate cap.*exceeded|daily application limit reached|403009/i.test(errMsg);
+          if (isNaukriDailyCap) {
+            naukriNativeDailyCapped = true;
+          }
           const errEntry = redactForStdout(isFilteredOut
             ? {
                 key: target.key,
@@ -1203,13 +1258,15 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               });
           results.push(errEntry);
           if (ndjson) process.stdout.write(`${JSON.stringify(errEntry)}\n`);
-          if (target.fromQueue && !isBatchLimit) {
+          if (target.fromQueue && isNaukriDailyCap) {
+            updateQueueItemStatus(queuePath, target.key, 'paused_daily_limit', { note: errMsg.slice(0, 180) });
+          } else if (target.fromQueue && !isBatchLimit) {
             updateQueueItemStatus(queuePath, target.key, isFilteredOut ? 'filtered_out' : 'failed', { note: errMsg.slice(0, 180) });
           }
           completedTargets += 1;
-          const label = isFilteredOut ? 'filtered_out' : (isBatchLimit ? 'batch_limit_reached' : 'error');
+          const label = isFilteredOut ? 'filtered_out' : (isNaukriDailyCap ? 'paused_daily_limit' : (isBatchLimit ? 'batch_limit_reached' : 'error'));
           process.stderr.write(`[go] (${completedTargets}/${totalTargets}) ${target.site} ${target.key} -> ${label} (simplify=0, autoapply=0)\n`);
-          if (isBatchLimit) return 'stop_lane';
+          if (isBatchLimit && !isNaukriDailyCap) return 'stop_lane';
         }
         return 'continue';
       };
@@ -1268,6 +1325,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
       ...((postSessionQuestions.length > 0 || pausedQaCount > 0) ? {
         next_step_hint: `apply.mjs learn pending --interactive --pilot-dir ${pilotDir} (then re-run with --resume-paused-qa)`,
       } : {}),
+      ...(humanGatesNeeded.length > 0 ? { human_gates_needed: humanGatesNeeded } : {}),
       results,
     };
     if (!ndjson) {

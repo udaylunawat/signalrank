@@ -128,12 +128,18 @@ export function writeQueueAtomic(queuePath, items) {
   return abs;
 }
 
-export function appendQueueItems(queuePath, rawItems, { ledger = null, now = new Date().toISOString(), allowLoopback = false } = {}) {
+export function appendQueueItems(queuePath, rawItems, {
+  ledger = null,
+  now = new Date().toISOString(),
+  allowLoopback = false,
+  requeueFailed = false,
+} = {}) {
   const existing = readQueue(queuePath);
   const byKey = new Map(existing.map(item => [item.key, item]));
   const blockedKeys = ledger ? getBlockedAttemptKeys(ledger) : null;
   const added = [];
   const skipped = [];
+  const requeued = [];
 
   for (const raw of rawItems) {
     const item = normalizeQueueItem(raw, { now, allowLoopback });
@@ -142,7 +148,15 @@ export function appendQueueItems(queuePath, rawItems, { ledger = null, now = new
       continue;
     }
     if (byKey.has(item.key)) {
-      skipped.push({ key: item.key, reason: 'duplicate_in_queue' });
+      const prev = byKey.get(item.key);
+      if (requeueFailed && prev.status === 'failed') {
+        prev.status = 'queued';
+        prev.updated_at = now;
+        prev.note = 'requeued_on_discover';
+        requeued.push(prev);
+      } else {
+        skipped.push({ key: item.key, reason: 'duplicate_in_queue' });
+      }
       continue;
     }
     byKey.set(item.key, item);
@@ -151,7 +165,46 @@ export function appendQueueItems(queuePath, rawItems, { ledger = null, now = new
   }
 
   writeQueueAtomic(queuePath, existing);
-  return { added, skipped, total: existing.length };
+  return { added, skipped, requeued, total: existing.length };
+}
+
+export function requeueNonBlockedFailed(queuePath, {
+  ledger = null,
+  site = null,
+  olderThanMs = 0,
+  nowMs = Date.now(),
+} = {}) {
+  const items = readQueue(queuePath);
+  const blockedKeys = ledger ? getBlockedAttemptKeys(ledger) : null;
+  const nowIso = new Date(nowMs).toISOString();
+  let requeued = 0;
+  let skipped_blocked = 0;
+  const keys = [];
+
+  for (const item of items) {
+    if (item.status !== 'failed') continue;
+    if (site && item.site !== site) continue;
+    if (blockedKeys && (blockedKeys.has(item.key) || (item.source_key && blockedKeys.has(item.source_key)))) {
+      skipped_blocked += 1;
+      continue;
+    }
+    if (olderThanMs > 0) {
+      const updatedMs = item.updated_at ? Date.parse(item.updated_at) : 0;
+      if (!Number.isFinite(updatedMs) || (nowMs - updatedMs) < olderThanMs) {
+        continue;
+      }
+    }
+    item.status = 'queued';
+    item.updated_at = nowIso;
+    item.note = 'requeued_non_blocked_failed';
+    requeued += 1;
+    keys.push(item.key);
+  }
+
+  if (requeued > 0) {
+    writeQueueAtomic(queuePath, items);
+  }
+  return { requeued, skipped_blocked, keys };
 }
 
 export function updateQueueItemStatus(queuePath, key, status, {
