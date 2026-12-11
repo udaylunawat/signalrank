@@ -107,6 +107,26 @@ async function completeHiristScreeningForm({
   attempt,
   requestHandover,
 }) {
+  await page.waitForFunction(() => {
+    const url = new URL(window.location.href);
+    if (url.pathname === '/job/applied') return true;
+    const text = document.body?.innerText || '';
+    if (/successfully applied|application(?: has been)? submitted|you have applied/i.test(text)) return true;
+    if (document.querySelector('input:not([type="hidden"]), textarea, select, [role="radiogroup"], [role="combobox"], [role="radio"], [aria-haspopup="listbox"]')) {
+      return true;
+    }
+    const includeRe = /submit|apply|save\s*(?:&|and)\s*(?:apply|submit|continue)|confirm|proceed|continue|send|finish/i;
+    const excludeRe = /\b(?:cancel|back|close|login|sign\s*in)\b/i;
+    for (const el of document.querySelectorAll('button[type="submit"], input[type="submit"], button, [role="button"], a')) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const label = (el.tagName === 'INPUT' ? (el.value || el.getAttribute('value') || '') : (el.innerText || el.textContent || '')).replace(/\s+/g, ' ').trim();
+      if (!label || excludeRe.test(label)) continue;
+      if (includeRe.test(label)) return true;
+    }
+    return false;
+  }, null, { timeout: 8000 }).catch(() => null);
+
   const controls = await page.evaluate(() => {
     const isVisible = el => {
       if (!el) return false;
@@ -115,8 +135,28 @@ async function completeHiristScreeningForm({
       const rect = el.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0;
     };
+    const isControlVisible = el => {
+      if (isVisible(el)) return true;
+      const tag = el.tagName?.toLowerCase();
+      const type = (el.getAttribute('type') || '').toLowerCase();
+      if (tag === 'input' && (type === 'radio' || type === 'checkbox')) {
+        if (el.id) {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (isVisible(lbl)) return true;
+        }
+        const parentLabel = el.closest('label');
+        if (isVisible(parentLabel)) return true;
+        if (isVisible(el.parentElement)) return true;
+      }
+      return false;
+    };
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const labelFor = el => {
+      const labelledBy = el.getAttribute('aria-labelledby');
+      if (labelledBy) {
+        const parts = labelledBy.split(/\s+/).map(id => norm(document.getElementById(id)?.innerText)).filter(Boolean);
+        if (parts.length) return parts.join(' ');
+      }
       if (el.id) {
         const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
         if (lbl && norm(lbl.innerText)) return norm(lbl.innerText);
@@ -125,17 +165,24 @@ async function completeHiristScreeningForm({
       if (parentLabel && norm(parentLabel.innerText)) return norm(parentLabel.innerText);
       const aria = el.getAttribute('aria-label');
       if (aria && norm(aria)) return norm(aria);
-      const container = el.closest('fieldset, .question, .form-group, [data-question], div');
+      const container = el.closest('fieldset, .question, [class*="question" i], .form-group, [data-question], div');
       if (container) {
-        const qEl = container.querySelector('legend, label, p, h3, h4, .question-text');
+        const qEl = container.querySelector('legend, label, p, h1, h2, h3, h4, h5, .question-text, .question-label, [class*="question" i]');
         if (qEl && qEl !== el && !qEl.contains(el) && norm(qEl.innerText)) return norm(qEl.innerText);
+      }
+      let prev = el.previousElementSibling;
+      while (prev) {
+        if (/^(?:H[1-6]|P|LABEL|SPAN|DIV)$/.test(prev.tagName) && norm(prev.innerText)) {
+          return norm(prev.innerText);
+        }
+        prev = prev.previousElementSibling;
       }
       return norm(el.getAttribute('placeholder') || el.name || '');
     };
 
     const items = [];
     const seenRadios = new Set();
-    const allInputs = [...document.querySelectorAll('input, textarea, select')].filter(isVisible);
+    const allInputs = [...document.querySelectorAll('input, textarea, select')].filter(isControlVisible);
     for (const el of allInputs) {
       const tag = el.tagName.toLowerCase();
       const type = (el.getAttribute('type') || (tag === 'textarea' ? 'textarea' : tag)).toLowerCase();
@@ -145,11 +192,11 @@ async function completeHiristScreeningForm({
         if (seenRadios.has(key)) continue;
         seenRadios.add(key);
         const group = el.name
-          ? [...document.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)].filter(isVisible)
+          ? [...document.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)].filter(isControlVisible)
           : [el];
-        const fieldset = el.closest('fieldset, .question, .form-group, [data-question], div');
-        const qEl = fieldset?.querySelector('legend, p, h3, h4, .question-text, .question-label');
-        const questionText = norm(qEl?.innerText || fieldset?.getAttribute('aria-label') || el.name || '');
+        const fieldset = el.closest('fieldset, .question, [class*="question" i], .form-group, [data-question], div');
+        const qEl = fieldset?.querySelector('legend, p, h1, h2, h3, h4, h5, .question-text, .question-label, [class*="question" i]');
+        const questionText = norm(qEl?.innerText || fieldset?.getAttribute('aria-label') || labelFor(el) || el.name || '');
         const options = group.map((r, idx) => {
           const rLabel = (r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`)?.innerText)
             || r.closest('label')?.innerText
@@ -201,6 +248,44 @@ async function completeHiristScreeningForm({
         });
       }
     }
+
+    for (const rg of document.querySelectorAll('[role="radiogroup"]')) {
+      if (!isVisible(rg)) continue;
+      if (rg.querySelector('input[type="radio"]')) continue;
+      const radios = [...rg.querySelectorAll('[role="radio"]')].filter(isVisible);
+      if (radios.length === 0) continue;
+      const questionText = labelFor(rg);
+      const options = radios.map((r, idx) => ({
+        label: norm(r.innerText || r.getAttribute('aria-label') || `Option ${idx + 1}`),
+        checked: r.getAttribute('aria-checked') === 'true',
+      }));
+      items.push({
+        kind: 'aria_radiogroup',
+        id: rg.id || '',
+        questionText,
+        filled: options.some(o => o.checked),
+        options: options.map(o => o.label),
+      });
+    }
+
+    let comboboxIdx = 0;
+    for (const cb of document.querySelectorAll('[role="combobox"], [aria-haspopup="listbox"]')) {
+      if (!isVisible(cb)) continue;
+      if (cb.tagName.toLowerCase() === 'select') continue;
+      const questionText = labelFor(cb);
+      const currentText = norm(cb.value ?? cb.innerText ?? '');
+      const filled = Boolean(currentText && !/^(?:select|choose|--)/i.test(currentText));
+      items.push({
+        kind: 'combobox',
+        id: cb.id || '',
+        comboboxIndex: comboboxIdx,
+        questionText,
+        filled,
+        options: [],
+      });
+      comboboxIdx += 1;
+    }
+
     return items;
   });
 
@@ -296,12 +381,24 @@ async function completeHiristScreeningForm({
       let clicked = false;
       for (let i = 0; i < count; i += 1) {
         const r = radioGroup.nth(i);
-        const rText = await r.evaluate(el => {
+        const { rText, labelId } = await r.evaluate(el => {
           const lbl = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : el.closest('label');
-          return (lbl?.innerText || el.value || '').replace(/\s+/g, ' ').trim();
+          return {
+            rText: (lbl?.innerText || el.value || '').replace(/\s+/g, ' ').trim(),
+            labelId: el.id || '',
+          };
         });
         if (rText.toLowerCase() === targetLabel.toLowerCase()) {
-          await r.check();
+          if (labelId) {
+            const lblLoc = page.locator(`label[for="${labelId}"]`).filter({ visible: true }).first();
+            if (await lblLoc.count() > 0) {
+              await lblLoc.click({ timeout: 2000 }).catch(() => {});
+            }
+          }
+          const isChecked = await r.isChecked().catch(() => false);
+          if (!isChecked) {
+            await r.check({ force: true });
+          }
           await r.evaluate(el => {
             for (const type of ['input', 'change', 'blur']) el.dispatchEvent(new Event(type, { bubbles: true }));
           }).catch(() => {});
@@ -310,17 +407,65 @@ async function completeHiristScreeningForm({
         }
       }
       if (!clicked) {
-        const fallbackRadio = page.getByLabel(targetLabel, { exact: false }).filter({ visible: true }).first();
-        await fallbackRadio.check();
+        const fallbackRadio = page.getByLabel(targetLabel, { exact: false }).first();
+        await fallbackRadio.check({ force: true });
         await fallbackRadio.evaluate(el => {
           for (const type of ['input', 'change', 'blur']) el.dispatchEvent(new Event(type, { bubbles: true }));
         }).catch(() => {});
       }
       filledCount += 1;
+    } else if (ctrl.kind === 'aria_radiogroup') {
+      const targetLabel = Array.isArray(answer) ? answer[0] : String(answer);
+      const rg = ctrl.id ? page.locator(`#${ctrl.id}`) : page.locator('[role="radiogroup"]').first();
+      const radios = rg.locator('[role="radio"]');
+      const count = await radios.count();
+      for (let i = 0; i < count; i += 1) {
+        const r = radios.nth(i);
+        const rText = (await r.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+        if (rText.toLowerCase() === targetLabel.toLowerCase()) {
+          await r.click({ timeout: 2000 });
+          break;
+        }
+      }
+      filledCount += 1;
+    } else if (ctrl.kind === 'combobox') {
+      const targetLabel = Array.isArray(answer) ? answer[0] : String(answer);
+      const cb = ctrl.id
+        ? page.locator(`#${ctrl.id}`)
+        : page.locator('[role="combobox"], [aria-haspopup="listbox"]').nth(ctrl.comboboxIndex ?? 0);
+      await cb.click({ timeout: 2500 });
+      await page.locator('[role="option"]').first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => {});
+      const options = page.locator('[role="option"]');
+      const optCount = await options.count();
+      let picked = false;
+      for (let i = 0; i < optCount; i += 1) {
+        const opt = options.nth(i);
+        const text = (await opt.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+        if (text.toLowerCase() === targetLabel.toLowerCase()) {
+          await opt.click({ timeout: 2000 });
+          picked = true;
+          break;
+        }
+      }
+      if (!picked) {
+        for (let i = 0; i < optCount; i += 1) {
+          const opt = options.nth(i);
+          const text = (await opt.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+          if (text.toLowerCase().includes(targetLabel.toLowerCase())) {
+            await opt.click({ timeout: 2000 });
+            picked = true;
+            break;
+          }
+        }
+      }
+      if (await page.locator('[role="option"]').first().isVisible().catch(() => false)) {
+        await page.keyboard.press('Escape').catch(() => {});
+      }
+      filledCount += 1;
     } else if (ctrl.kind === 'checkbox') {
       const selector = ctrl.id ? `#${ctrl.id}` : ctrl.name ? `input[type="checkbox"][name="${ctrl.name}"]` : 'input[type="checkbox"]';
-      const loc = page.locator(selector).filter({ visible: true }).first();
-      await loc.check();
+      const loc = page.locator(selector).first();
+      await loc.check({ force: true });
       await loc.evaluate(el => {
         for (const type of ['input', 'change', 'blur']) el.dispatchEvent(new Event(type, { bubbles: true }));
       }).catch(() => {});
@@ -347,7 +492,7 @@ async function completeHiristScreeningForm({
       if (/^(?:already )?applied$/i.test(label) || includeRe.test(label)) return true;
     }
     return false;
-  }, null, { timeout: 3000 }).catch(() => null);
+  }, null, { timeout: 5000 }).catch(() => null);
 
   const isAlreadyApplied = () => page.evaluate(() => {
     const url = new URL(window.location.href);
@@ -407,6 +552,23 @@ async function completeHiristScreeningForm({
   const fallbackBtn = page.locator('button[type="submit"], input[type="submit"]').filter({ visible: true }).first();
   if (await fallbackBtn.count() === 0) {
     if (await isAlreadyApplied()) return filledCount;
+    const hasDisabledSubmit = await page.evaluate(() => {
+      const includeRe = /submit|apply|save\s*(?:&|and)\s*(?:apply|submit|continue)|confirm|proceed|continue|send|finish/i;
+      const excludeRe = /\b(?:cancel|back|close|login|sign\s*in)\b/i;
+      for (const el of document.querySelectorAll('button[type="submit"], input[type="submit"], button, [role="button"], a')) {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (!(el.disabled || el.getAttribute('aria-disabled') === 'true')) continue;
+        const label = (el.tagName === 'INPUT' ? (el.value || el.getAttribute('value') || '') : (el.innerText || el.textContent || '')).replace(/\s+/g, ' ').trim();
+        if (!label || excludeRe.test(label)) continue;
+        if (includeRe.test(label)) return true;
+      }
+      return false;
+    }).catch(() => false);
+    if (hasDisabledSubmit) {
+      const unfilled = controls.filter(c => !c.filled).map(c => c.questionText).filter(Boolean);
+      throw Error(`hirist_screening_submit_disabled:unfilled=${unfilled.join('|') || 'unknown'}`);
+    }
     throw Error('hirist_screening_submit_button_missing');
   }
   await fallbackBtn.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => {});
