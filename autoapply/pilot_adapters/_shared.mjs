@@ -521,8 +521,13 @@ export async function assertPageJobSuitability(page, {
   try {
     extracted = await page.evaluate(({ titleHint, siteName }) => {
       const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-      const modal = document.querySelector('.modal.in, .modal.show, [role="dialog"], #job-details-modal, #candidate-opportunity-modal');
-      const root = modal && modal.getBoundingClientRect().height > 100 ? modal : document.body;
+      const modal = [...document.querySelectorAll('.modal.in, .modal.show, [role="dialog"], #job-details-modal, #candidate-opportunity-modal, .modal-content, [class*="job-details" i], [class*="opportunity-detail" i]')]
+        .find(el => {
+          const r = el.getBoundingClientRect();
+          const st = getComputedStyle(el);
+          return r.height > 100 && r.width > 100 && st.display !== 'none' && st.visibility !== 'hidden';
+        });
+      const root = modal || document.body;
       const h1 = root?.querySelector('h1, h2');
       const fullText = norm(root?.innerText ?? '');
       const title = norm(h1?.innerText) || titleHint || '';

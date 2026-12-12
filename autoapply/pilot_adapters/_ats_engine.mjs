@@ -208,7 +208,7 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
   if (/\b(?:college|university|school|alma\s*mater)\b/i.test(combined) && atsFacts.college) {
     return { value: atsFacts.college, source: 'deterministic_ats:college' };
   }
-  if (/\b(?:sponsor(?:ship)?|visa\s*sponsor(?:ship)?|require\s*.*sponsor)\b/i.test(label) && atsFacts.requires_sponsorship) {
+  if (/\b(?:sponsor(?:ship)?|visa(?:\s*sponsor(?:ship)?)?|work\s*permit|right\s+to\s+work\s+support|require\s*.*sponsor)\b/i.test(label) && atsFacts.requires_sponsorship) {
     if (isOptionControl) {
       const opt = matchBestOption(field.options, atsFacts.requires_sponsorship);
       if (opt) return { value: opt, source: 'deterministic_ats:requires_sponsorship' };
@@ -216,7 +216,7 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
       return { value: atsFacts.requires_sponsorship, source: 'deterministic_ats:requires_sponsorship' };
     }
   }
-  if (/\b(?:authorized\s+to\s+work|work\s+authorization|legally\s+authorized|eligible\s+to\s+work)\b/i.test(label) && atsFacts.work_authorization) {
+  if (/\b(?:authorized\s+to\s+work|work\s+authorization|legally\s+authorized|eligible\s+to\s+work|legal\s+right\s+to\s+work)\b/i.test(label) && atsFacts.work_authorization) {
     if (isOptionControl) {
       const isNegatedAuth = /\b(?:not\s+authori[sz]ed|unauthori[sz]ed|no\s+work\s+authori[sz]ation)\b/i.test(atsFacts.work_authorization);
       const opt = matchBestOption(field.options, atsFacts.work_authorization)
@@ -226,6 +226,15 @@ export async function resolveAtsDeterministicField(field, atsFacts) {
       if (opt) return { value: opt, source: 'deterministic_ats:work_authorization' };
     } else {
       return { value: atsFacts.work_authorization, source: 'deterministic_ats:work_authorization' };
+    }
+  }
+  if (/\b(?:at\s+least\s+18|18\s+years?\s+(?:of\s+age|old)|over\s+(?:the\s+age\s+of\s+)?18|legal\s+(?:working\s+)?age)\b/i.test(label) &&
+      Number.isFinite(Number(atsFacts.experience_years)) && Number(atsFacts.experience_years) >= 1) {
+    if (isOptionControl) {
+      const opt = matchYesNoOption(field.options, 'Yes');
+      if (opt) return { value: opt, source: 'deterministic_ats:adult_age_18' };
+    } else {
+      return { value: 'Yes', source: 'deterministic_ats:adult_age_18' };
     }
   }
   if (/\b(?:location|current\s*city|city\s*of\s*residence|where\s*are\s*you\s*based)\b/i.test(label) &&

@@ -289,8 +289,10 @@ export async function run({
         const combined = `${text} ${inputs}`;
         const exactMatch = combined.includes(name) && combined.toLowerCase().includes(email.toLowerCase());
         if (exactMatch) return true;
-        if (allowMixed && firstName && combined.toLowerCase().includes(firstName.toLowerCase()) && /SIGN OUT/i.test(text)) {
-          return true;
+        if (allowMixed && location.pathname.startsWith('/candidate/') && text.length > 120 && !/login|sign[-_]?in|otp/i.test(location.pathname)) {
+          if ((firstName && combined.toLowerCase().includes(firstName.toLowerCase())) || /sign\s*out|my\s*profile|resume|opportunities/i.test(text)) {
+            return true;
+          }
         }
         return false;
       }, {
