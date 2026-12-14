@@ -7,15 +7,22 @@ import {
   resolveExtendedDeterministicFact,
   resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
+import {
+  lookupCrystallizedRule,
+  resolveFieldsWithProgressiveCrystallization,
+} from '../crystallizer.mjs';
 import { mapUnfamiliar } from '../generic_autofill.mjs';
 import { computeFactKeysHash } from '../openrouter_cache.mjs';
 import {
   claimPilotAttempt,
+  demoteCrystallizedRule,
   isAttemptKeyBlocked,
+  recordCrystallizationOutcome,
   recordOpenRouterMappingHitsBatch,
   recordSavedFormAnswerUsesBatch,
   updatePilotAttempt,
   upsertAssistedAtsQueueItems,
+  upsertCrystallizedRule,
   upsertOpenRouterMapping,
   upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
@@ -27,6 +34,7 @@ import {
 } from '../simplify_copilot.mjs';
 import { classifyAtsDestination } from './hiringcafe.mjs';
 import { resolveDeterministicFact, resolveOptionSelection } from './naukri.mjs';
+import { prepareTailoredResumeForJob } from '../resume_tailor.mjs';
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
@@ -641,17 +649,20 @@ export async function fillSingleAtsField(page, field, value, { deferExtensionRac
   const valStr = normalize(value);
 
   if (field.type === 'text' || field.type === 'textarea') {
-    await locator.first().fill(valStr);
+    const fillVal = (field.type === 'text' && field.inputType === 'number')
+      ? (valStr.replace(/(?<=\d),(?=\d)/g, '').match(/-?\d+(?:\.\d+)?/)?.[0] ?? valStr)
+      : valStr;
+    await locator.first().fill(fillVal);
     let readback = normalize(await locator.first().inputValue());
-    if (readback !== valStr) {
+    if (readback !== fillVal) {
       if (deferExtensionRace) {
         // An async browser extension overlay may have overwritten the field mid-fill;
         // defer repair & fail-closed verification to verifyAndRepairFilledFields.
-        return valStr;
+        return fillVal;
       }
-      await locator.first().fill(valStr);
+      await locator.first().fill(fillVal);
       readback = normalize(await locator.first().inputValue());
-      if (readback !== valStr) {
+      if (readback !== fillVal) {
         throw Error(`ATS field readback mismatch on "${field.label}"`);
       }
     }
@@ -692,22 +703,76 @@ export async function fillSingleAtsField(page, field, value, { deferExtensionRac
   }
 
   if (field.type === 'combobox') {
-    const options = field.options.length > 0 ? field.options : await openComboboxAndReadOptions(page, locator.first());
+    const trigger = locator.first();
+    const optionSel = '[role="option"], .select__option, [class*="select__option"], [data-automation-id="promptOption"], [role="listbox"] li';
+    const options = field.options.length > 0 ? field.options : await openComboboxAndReadOptions(page, trigger);
     const match = matchBestOption(options, valStr) || valStr;
     // Ensure menu is open, then click exact-matching option (never substring match)
     const exactRe = new RegExp(`^\\s*${match.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i');
-    const optLoc = page.locator('[role="option"], .select__option, [class*="select__option"]').filter({ hasText: exactRe }).first();
+    const optLoc = page.locator(optionSel).filter({ hasText: exactRe }).first();
     if (!await optLoc.isVisible().catch(() => false)) {
-      await locator.first().click({ force: true });
-      await optLoc.waitFor({ state: 'visible', timeout: 300 }).catch(() => null);
+      await trigger.click({ force: true });
+      await page.locator(optionSel).first().waitFor({ state: 'visible', timeout: 600 }).catch(() => null);
     }
     if (await optLoc.isVisible().catch(() => false)) {
       await optLoc.click();
-    } else {
-      await locator.first().fill(match);
-      await page.keyboard.press('Enter');
+      return match;
     }
-    return match;
+
+    // Async typeahead fallback: try full value, trailing comma-segment (e.g. "PRPCOE, Amravati University" -> "Amravati University"),
+    // and "Other" for curated school/institution catalogs before failing.
+    const queryAttempts = [valStr];
+    const commaParts = valStr.split(',').map(p => p.trim()).filter(Boolean);
+    if (commaParts.length >= 2) {
+      const trailing = commaParts[commaParts.length - 1];
+      if (trailing && !queryAttempts.includes(trailing)) queryAttempts.push(trailing);
+    }
+    if (/\b(?:school|college|university|institution)\b/i.test(field.label || '') && !queryAttempts.some(q => /^other$/i.test(q))) {
+      queryAttempts.push('Other');
+    }
+
+    for (const query of queryAttempts) {
+      await trigger.fill(query).catch(() => null);
+      await page.locator(optionSel).locator('visible=true').first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => null);
+      const visibleOpts = await page.locator(optionSel).evaluateAll(els =>
+        els
+          .filter(el => {
+            const st = getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+          })
+          .map(el => String(el.textContent ?? '').replace(/\s+/g, ' ').trim())
+          .filter(Boolean),
+      ).catch(() => []);
+      if (visibleOpts.length > 0) {
+        const lowerQuery = query.toLowerCase();
+        const chosenText = matchBestOption(visibleOpts, query) ||
+          visibleOpts.find(t => t.toLowerCase().startsWith(lowerQuery)) ||
+          visibleOpts.find(t => t.toLowerCase().includes(lowerQuery)) ||
+          null;
+        if (chosenText) {
+          const chosenRe = new RegExp(`^\\s*${chosenText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i');
+          const chosenLoc = page.locator(optionSel).locator('visible=true').filter({ hasText: chosenRe }).first();
+          if (await chosenLoc.isVisible().catch(() => false)) {
+            await chosenLoc.click();
+            await page.waitForTimeout(35);
+            return chosenText;
+          }
+        }
+      }
+    }
+
+    // Fallback: press Enter only if the input itself holds a committed non-placeholder value
+    await trigger.fill(match).catch(() => null);
+    await page.keyboard.press('Enter').catch(() => null);
+    const committedVal = normalize(await trigger.inputValue().catch(() => ''));
+    if (committedVal && !/^(?:select(?:\.{3})?|choose|--)$/i.test(committedVal)) {
+      return committedVal;
+    }
+    // Leave combobox clean (no half-typed uncommitted text) before failing
+    await trigger.fill('').catch(() => null);
+    await page.keyboard.press('Escape').catch(() => null);
+    throw Error(`ATS typeahead failed to commit option "${valStr}" on "${field.label}"`);
   }
 
   if (field.type === 'radio') {
@@ -749,7 +814,7 @@ export async function fillSingleAtsField(page, field, value, { deferExtensionRac
   throw Error(`Unsupported ATS control type: ${field.type}`);
 }
 
-const READBACK_INTEGRITY_TYPES = new Set(['text', 'textarea', 'select', 'radio', 'checkbox']);
+const READBACK_INTEGRITY_TYPES = new Set(['text', 'textarea', 'select', 'combobox', 'radio', 'checkbox']);
 
 async function detectExtensionOverlay(page) {
   return page.evaluate(() => Boolean(
@@ -768,6 +833,31 @@ async function readBackFieldMatches(page, field, expectedValue) {
   if (field.type === 'select') {
     const selected = normalize(await locator.first().locator('option:checked').innerText());
     return selected.toLowerCase() === valStr.toLowerCase();
+  }
+  if (field.type === 'combobox') {
+    return locator.first().evaluate((el, expected) => {
+      const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+      const container = el.closest('.select__control, [class*="select__control" i], [class*="select-container" i], [class*="combobox" i]') || el.parentElement;
+      const singleVal = norm(container?.querySelector('.select__single-value, [class*="single-value" i], [class*="singleValue" i]')?.textContent || '');
+      const multiVal = [...(container?.querySelectorAll('[class*="multi-value__label" i], [class*="multiValue" i]') || [])]
+        .map(c => norm(c.textContent))
+        .filter(Boolean)
+        .join(', ');
+      let rawActual = singleVal || multiVal;
+      if (!rawActual) {
+        const placeholderEl = container?.querySelector('.select__placeholder, [class*="placeholder" i]');
+        if (placeholderEl) {
+          const st = getComputedStyle(placeholderEl);
+          const r = placeholderEl.getBoundingClientRect();
+          if (st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0) return false;
+        }
+        rawActual = el.tagName === 'BUTTON' ? norm(el.textContent || '') : norm(el.value || '');
+      }
+      if (!rawActual || /^(?:select(?:\.{3})?|choose|--)$/i.test(rawActual)) return false;
+      const a = rawActual.toLowerCase();
+      const e = expected.toLowerCase();
+      return a === e || a.includes(e) || e.includes(a);
+    }, valStr).catch(() => false);
   }
   if (field.type === 'radio') {
     const allRadios = await locator.all();
@@ -812,6 +902,40 @@ async function batchCheckReadbackMismatches(page, records) {
         const opt = el?.selectedOptions?.[0];
         const selected = norm(opt?.innerText || opt?.textContent || '');
         if (!el || selected.toLowerCase() !== item.expectedValue.toLowerCase()) mismatches.push(item.idx);
+      } else if (item.type === 'combobox') {
+        const el = document.querySelector(sel);
+        if (!el) {
+          mismatches.push(item.idx);
+          continue;
+        }
+        const container = el.closest('.select__control, [class*="select__control" i], [class*="select-container" i], [class*="combobox" i]') || el.parentElement;
+        const singleVal = norm(container?.querySelector('.select__single-value, [class*="single-value" i], [class*="singleValue" i]')?.textContent || '');
+        const multiVal = [...(container?.querySelectorAll('[class*="multi-value__label" i], [class*="multiValue" i]') || [])]
+          .map(c => norm(c.textContent))
+          .filter(Boolean)
+          .join(', ');
+        let rawActual = singleVal || multiVal;
+        if (!rawActual) {
+          const placeholderEl = container?.querySelector('.select__placeholder, [class*="placeholder" i]');
+          if (placeholderEl) {
+            const st = getComputedStyle(placeholderEl);
+            const r = placeholderEl.getBoundingClientRect();
+            if (st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0) {
+              mismatches.push(item.idx);
+              continue;
+            }
+          }
+          rawActual = el.tagName === 'BUTTON' ? norm(el.textContent || '') : norm(el.value || '');
+        }
+        if (!rawActual || /^(?:select(?:\.{3})?|choose|--)$/i.test(rawActual)) {
+          mismatches.push(item.idx);
+          continue;
+        }
+        const actualLower = rawActual.toLowerCase();
+        const expectedLower = item.expectedValue.toLowerCase();
+        if (actualLower !== expectedLower && !actualLower.includes(expectedLower) && !expectedLower.includes(actualLower)) {
+          mismatches.push(item.idx);
+        }
       } else if (item.type === 'radio') {
         const radios = document.querySelectorAll(sel);
         let ok = false;
@@ -851,25 +975,91 @@ async function verifyAndRepairFilledFields(page, filledRecords) {
   }
 }
 
-async function uploadIsolatedResume(page, resume, { resumeSelector = ['input[type="file"]'] } = {}) {
-  const fileInput = await resolveFirstMatchingLocator(page, resumeSelector);
+async function uploadIsolatedResume(page, resume, { resumeSelector = ['input[type="file"]'], timeout = 5000 } = {}) {
+  const selectorList = Array.isArray(resumeSelector) ? resumeSelector : [resumeSelector];
+  const fileInput = await resolveFirstMatchingLocator(page, selectorList);
   await fileInput.waitFor({ state: 'attached', timeout: 15000 });
-  await fileInput.setInputFiles(resume.path);
 
   const expectedName = basename(resume.path);
-  const readback = await fileInput.evaluate(el => {
-    const file = el.files?.[0];
-    return file ? { name: file.name, size: file.size } : null;
-  });
-  if (!readback || readback.name !== expectedName || readback.size !== resume.buffer.length) {
-    throw Error(`ATS resume upload readback mismatch (expected ${expectedName} ${resume.buffer.length}B)`);
+  const preUploadDom = await page.evaluate((name) => {
+    const isVis = (el) => Boolean(el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
+    const baseNoExt = name.replace(/\.[^.]+$/, '');
+    const isGeneric = /^(?:resume|cv|document|file|upload)$/i.test(baseNoExt);
+    const bodyText = (document.body?.innerText || '').toLowerCase();
+    const pillSel = 'button[aria-label*="remove" i], button[aria-label*="delete" i], [data-testid*="remove" i], .uploaded-file, [class*="uploaded-file" i], [class*="file-pill" i]';
+    return {
+      hadExactName: bodyText.includes(name.toLowerCase()),
+      hadBaseNoExt: !isGeneric && baseNoExt.length >= 4 && bodyText.includes(baseNoExt.toLowerCase()),
+      visiblePills: [...document.querySelectorAll(pillSel)].filter(isVis).length,
+    };
+  }, expectedName).catch(() => ({ hadExactName: false, hadBaseNoExt: false, visiblePills: 0 }));
+
+  await fileInput.setInputFiles(resume.path);
+
+  let readback = null;
+  let detachedAfterUpload = false;
+  if ((await fileInput.count().catch(() => 0)) === 0) {
+    detachedAfterUpload = true;
+  } else {
+    try {
+      readback = await fileInput.evaluate(el => {
+        const file = el.files?.[0];
+        return file ? { name: file.name, size: file.size } : null;
+      }, undefined, { timeout: 1500 });
+    } catch (err) {
+      if (/timeout|detached|not attached|Execution context was destroyed/i.test(String(err?.message || err || ''))) {
+        detachedAfterUpload = true;
+      } else {
+        throw err;
+      }
+    }
   }
-  return {
-    fileName: readback.name,
-    bytes: readback.size,
-    sha256: resume.sha256,
-    shared_profile_asset: false,
-  };
+
+  if (readback && readback.name === expectedName && readback.size === resume.buffer.length) {
+    return {
+      fileName: readback.name,
+      bytes: readback.size,
+      sha256: resume.sha256,
+      shared_profile_asset: false,
+      readback_mode: 'input_files',
+    };
+  }
+
+  // Handle Greenhouse / React async S3 uploads where <input type="file"> unmounts or resets after upload
+  if (detachedAfterUpload || readback === null) {
+    const domConfirmed = await page.waitForFunction(
+      ({ name, size, pre, selectors }) => {
+        const isVis = (el) => Boolean(el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
+        for (const sel of selectors) {
+          try {
+            const inp = document.querySelector(sel);
+            const f = inp?.files?.[0];
+            if (f?.name === name && f.size === size) return true;
+          } catch {}
+        }
+        const baseNoExt = name.replace(/\.[^.]+$/, '');
+        const isGeneric = /^(?:resume|cv|document|file|upload)$/i.test(baseNoExt);
+        const bodyText = (document.body?.innerText || '').toLowerCase();
+        if (!pre.hadExactName && bodyText.includes(name.toLowerCase())) return true;
+        if (!isGeneric && baseNoExt.length >= 4 && !pre.hadBaseNoExt && bodyText.includes(baseNoExt.toLowerCase())) return true;
+        const pillSel = 'button[aria-label*="remove" i], button[aria-label*="delete" i], [data-testid*="remove" i], .uploaded-file, [class*="uploaded-file" i], [class*="file-pill" i]';
+        return [...document.querySelectorAll(pillSel)].filter(isVis).length > pre.visiblePills;
+      },
+      { name: expectedName, size: resume.buffer.length, pre: preUploadDom, selectors: selectorList },
+      { timeout, polling: 100 },
+    ).then(() => true).catch(() => false);
+    if (domConfirmed) {
+      return {
+        fileName: expectedName,
+        bytes: resume.buffer.length,
+        sha256: resume.sha256,
+        shared_profile_asset: false,
+        readback_mode: 'dom_filename_after_unmount',
+      };
+    }
+  }
+
+  throw Error(`ATS resume upload readback mismatch (expected ${expectedName} ${resume.buffer.length}B)`);
 }
 
 const TIER2_ASSISTED_ATS = new Set([
@@ -1049,11 +1239,36 @@ export async function fillAtsFieldsSimplifyFirst({
     unresolvedForOpenRouter.push(field);
   }
 
+  // Tier 2.5: Zero-token crystallized rules (Type 1) before OpenRouter cache / LLM
+  const crystallizedRules = Array.isArray(ledger.crystallized_rules) ? ledger.crystallized_rules : [];
+  const remainingAfterCrystallized = [];
+  for (const field of unresolvedForOpenRouter) {
+    if (crystallizedRules.length > 0) {
+      const crystHit = lookupCrystallizedRule(crystallizedRules, field, {
+        site,
+        atsFacts,
+        options: field.options,
+      });
+      if (crystHit?.resolvedValue) {
+        pendingResolutions.set(field.fieldId, {
+          value: crystHit.resolvedValue,
+          source: `crystallized_rule:${crystHit.rule?.id || 'type1'}`,
+          crystallizedRuleId: crystHit.rule?.id || null,
+        });
+        if (ledgerPath) {
+          try { recordCrystallizationOutcome(ledgerPath, { site, tier: 'type1', ruleId: crystHit.rule?.id || null }); } catch {}
+        }
+        continue;
+      }
+    }
+    remainingAfterCrystallized.push(field);
+  }
+
   // Tier 3: Zero-PII OpenRouter Semantic Cache (works offline when cached, or calls OpenRouter if key provided)
-  if (unresolvedForOpenRouter.length > 0 && Object.keys(openRouterRegistry).length > 0) {
+  if (remainingAfterCrystallized.length > 0 && Object.keys(openRouterRegistry).length > 0) {
     const cacheEntries = Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [];
     const mapped = await mapUnfamiliar(
-      unresolvedForOpenRouter.map(f => ({
+      remainingAfterCrystallized.map(f => ({
         id: f.fieldId,
         label: f.label,
         type: f.type === 'combobox' || f.type === 'toggle' ? 'select' : f.type,
@@ -1061,7 +1276,7 @@ export async function fillAtsFieldsSimplifyFirst({
       })),
       openRouterRegistry,
       {
-        key: command.openRouterKey ?? process.env.OPENROUTER_API_KEY ?? '',
+        key: command.openRouterApiKey ?? command.openRouterKey ?? process.env.OPENROUTER_API_KEY ?? '',
         fetcher: command.openRouterFetcher,
         modelId: command.openRouterModelId,
         statePath: command.openRouterStatePath ?? (ledgerPath ? join(dirname(ledgerPath), 'openrouter-cooldown.json') : undefined),
@@ -1088,7 +1303,7 @@ export async function fillAtsFieldsSimplifyFirst({
     );
 
     if (mapped?.status === 'passed' && mapped.mapping) {
-      for (const field of unresolvedForOpenRouter) {
+      for (const field of remainingAfterCrystallized) {
         const factId = mapped.mapping[field.fieldId];
         if (factId && Object.hasOwn(openRouterRegistry, factId)) {
           const rawVal = openRouterRegistry[factId];
@@ -1104,6 +1319,53 @@ export async function fillAtsFieldsSimplifyFirst({
         }
       }
     }
+  }
+
+  // Tier 3.5: Progressive OpenRouter Crystallization for still-unresolved option/fact fields (grounded, shadow-mode aware)
+  const stillUnresolved = remainingAfterCrystallized.filter(f => !pendingResolutions.has(f.fieldId));
+  const effectiveOpenRouterKey = command.openRouterApiKey ?? command.openRouterKey ?? process.env.OPENROUTER_API_KEY ?? '';
+  if (stillUnresolved.length > 0 && (effectiveOpenRouterKey || typeof command.openRouterFetcher === 'function') && command.progressiveCrystallization !== false) {
+    try {
+      const crystRes = await resolveFieldsWithProgressiveCrystallization({
+        fields: stillUnresolved.map(f => ({ ...f, id: f.fieldId || f.id })),
+        atsFacts,
+        site,
+        jobContext: { title: command.expectedTitle },
+        crystallizedRules,
+        openRouterMappings: Array.isArray(ledger.openrouter_fact_map_cache) ? ledger.openrouter_fact_map_cache : [],
+        apiKey: effectiveOpenRouterKey,
+        ...(typeof command.openRouterFetcher === 'function' ? { fetcher: command.openRouterFetcher } : {}),
+        ...(command.openRouterEndpoint ? { endpoint: command.openRouterEndpoint } : {}),
+        onCacheHit: (hit, field) => {
+          if (hit?.id) pendingOpenRouterHits.push({ id: hit.id, alias: field?.label });
+        },
+        onCacheUpsert: (entry) => {
+          if (ledgerPath) upsertOpenRouterMapping(ledgerPath, entry);
+        },
+        onRulePromote: (rule) => {
+          if (!ledgerPath) return;
+          upsertCrystallizedRule(ledgerPath, rule);
+          try { recordCrystallizationOutcome(ledgerPath, { site, promoted: true }); } catch {}
+        },
+        onShadowOutcome: ({ ruleId, agreed }) => {
+          if (ledgerPath) {
+            try { recordCrystallizationOutcome(ledgerPath, { site, ruleId, agreed }); } catch {}
+          }
+        },
+      });
+      if (crystRes?.resolutions && typeof crystRes.resolutions === 'object') {
+        for (const field of stillUnresolved) {
+          const hit = crystRes.resolutions[field.fieldId];
+          if (hit?.value) {
+            pendingResolutions.set(field.fieldId, {
+              value: hit.value,
+              source: hit.source || 'crystallizer',
+              crystallizedRuleId: hit.ruleId || null,
+            });
+          }
+        }
+      }
+    } catch {}
   }
 
   if (ledgerPath && pendingSavedAnswerUses.length > 0) {
@@ -1180,9 +1442,21 @@ export async function fillAtsFieldsSimplifyFirst({
       res = { value: normalize(provided), source: 'handover' };
     }
 
-    const written = fillControl === fillSingleAtsField
-      ? await fillSingleAtsField(page, field, res.value, { deferExtensionRace })
-      : await fillControl(page, field, res.value);
+    let written;
+    try {
+      written = fillControl === fillSingleAtsField
+        ? await fillSingleAtsField(page, field, res.value, { deferExtensionRace })
+        : await fillControl(page, field, res.value);
+    } catch (fillErr) {
+      if (!field.required) {
+        const failedLoc = page.locator(`[data-autoapply-field="${field.fieldId}"]`).first();
+        await failedLoc.fill('').catch(() => null);
+        await page.keyboard.press('Escape').catch(() => null);
+        skippedOptional.push({ ...(step != null ? { step } : {}), label: field.label, reason: 'optional_fill_failed' });
+        continue;
+      }
+      throw fillErr;
+    }
     autoapplyFilledCount += 1;
     filledRecords.push({ field, expectedValue: written });
     filledSummary.push({
@@ -1232,7 +1506,7 @@ export async function runTier1AtsApplication({
   }
 
   const { ledger, job } = validatePilotRun(ledgerPath, site, command);
-  const resume = reviewedResume(command);
+  const baseResume = reviewedResume(command);
   const { atsFacts, openRouterRegistry } = buildAtsFacts(ledger);
 
   const ownsPage = !existingPage;
@@ -1324,6 +1598,18 @@ export async function runTier1AtsApplication({
       command,
     });
 
+    // 4b. JD-tailored resume generation (falls back cleanly to baseResume if JD/profile unavailable)
+    const { resume, tailored_resume: tailoredResumeMeta } = await prepareTailoredResumeForJob({
+      page,
+      site,
+      jobKey: job.key,
+      jobTitle: command.expectedTitle,
+      ledgerPath,
+      ledger,
+      command,
+      baseResume,
+    });
+
     // Dry-run preflight stops before modifying any form control or uploading
     if (command.execute !== true) {
       const [fields, simplifyCheck] = await Promise.all([
@@ -1343,6 +1629,7 @@ export async function runTier1AtsApplication({
         fields_detected: fields.length,
         resume_input_detected: fileCount > 0,
         shared_profile_asset: false,
+        tailored_resume: tailoredResumeMeta,
         pre_gate_triggered: preGate.triggered,
         simplify_detected: simplifyCheck.detected,
         simplify_ready: simplifyCheck.ready,
@@ -1417,6 +1704,7 @@ export async function runTier1AtsApplication({
         expectedTitle: command.expectedTitle,
         resumeFileName: resumeUpload?.fileName || basename(resume.path),
         resumeSha256: resumeUpload?.sha256 || resume.sha256,
+        tailoredResume: tailoredResumeMeta,
         filledFields: filledSummary,
         skippedOptional,
         extensionOverlayDetected,
@@ -1439,6 +1727,7 @@ export async function runTier1AtsApplication({
           filled_fields: filledSummary,
           skipped_optional: skippedOptional,
           resume_upload: resumeUpload,
+          tailored_resume: tailoredResumeMeta,
         };
       }
       // Upload isolated resume ONLY after explicit approval, then repair any auto-parser overwrite
@@ -1545,6 +1834,7 @@ export async function runTier1AtsApplication({
         simplify: simplifyReport,
         autoapply: autoapplyReport,
         resume_upload: resumeUpload,
+        tailored_resume: tailoredResumeMeta,
         shared_profile_asset: false,
         filled_fields: filledSummary,
         skipped_optional: skippedOptional,
@@ -1572,6 +1862,7 @@ export async function runTier1AtsApplication({
         simplify: simplifyReport,
         autoapply: autoapplyReport,
         resume_upload: resumeUpload,
+        tailored_resume: tailoredResumeMeta,
         filled_fields: filledSummary,
         skipped_optional: skippedOptional,
         confirmation,
@@ -1592,6 +1883,7 @@ export async function runTier1AtsApplication({
         simplify: simplifyReport,
         autoapply: autoapplyReport,
         resume_upload: resumeUpload,
+        tailored_resume: tailoredResumeMeta,
         shared_profile_asset: false,
         filled_fields: filledSummary,
         skipped_optional: skippedOptional,
@@ -1806,6 +2098,19 @@ export async function runExternalPortalAutofill({
       });
     }
 
+    // Prepare JD-tailored resume PDF for assisted review (Tier-2 never auto-uploads before user review)
+    const baseResume = command?.resumePath ? (() => { try { return reviewedResume(command); } catch { return null; } })() : null;
+    const { tailored_resume: tailoredResumeMeta } = await prepareTailoredResumeForJob({
+      page,
+      site,
+      jobKey: sourceKey || key,
+      jobTitle: command.expectedTitle || '',
+      ledgerPath,
+      ledger,
+      command,
+      baseResume,
+    });
+
     // Dry-run preflight
     if (command.execute !== true) {
       const [fields, simplifyCheck] = await Promise.all([
@@ -1912,6 +2217,7 @@ export async function runExternalPortalAutofill({
         extensionOverlayDetected,
         simplify: simplifyReport,
         autoapply: autoapplyReport,
+        tailoredResume: tailoredResumeMeta,
         reason: 'External company portal pre-filled (draft/assisted-only); manual review & submission required.',
         instructions: 'Review the pre-filled form in Chrome, attach resume if needed, and submit manually.',
       });
@@ -1934,6 +2240,7 @@ export async function runExternalPortalAutofill({
           skipped_optional: skippedOptional,
           unresolved_required: unresolvedRequired,
           resume_upload: null,
+          tailored_resume: tailoredResumeMeta,
         };
       }
     }
@@ -1964,7 +2271,7 @@ export async function runExternalPortalAutofill({
   }
 }
 
-export async function defaultConfirmSubmission(page, { submitHttpStatus = null, waitMs = 3000 } = {}) {
+export async function defaultConfirmSubmission(page, { submitHttpStatus = null, waitMs = 6000 } = {}) {
   const readSnapshot = async () => page.evaluate(() => {
     const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
     const isVisible = el => {
@@ -1985,7 +2292,7 @@ export async function defaultConfirmSubmission(page, { submitHttpStatus = null, 
     return {
       url: location.href,
       pathname: location.pathname || '/',
-      text: norm(document.body?.innerText || '').slice(0, 1500),
+      text: norm(document.body?.innerText || '').slice(0, 6000),
       validationError: errorTexts[0] || (hasInvalidInput ? 'invalid_form_field' : null),
     };
   }).catch(() => ({ url: page.url(), pathname: '', text: '', validationError: null }));
@@ -2015,7 +2322,7 @@ export async function defaultConfirmSubmission(page, { submitHttpStatus = null, 
         observed_url: snapshot.url,
       };
     }
-    const textConfirmed = /\b(?:thank\s+you\s+for\s+applying|application\s+(?:has\s+been\s+)?(?:submitted|received)|we\s+have\s+received\s+your\s+application|successfully\s+submitted|successfully\s+applied)\b/i.test(snapshot.text);
+    const textConfirmed = /\b(?:(?:thank\s+you|thanks?)\s+for\s+applying|application\s+(?:(?:has\s+been|was)\s+)?(?:successfully\s+)?(?:submitted|received)|we(?:'ve|\s+have)\s+received\s+your\s+application|successfully\s+submitted|successfully\s+applied)\b/i.test(snapshot.text);
     const urlConfirmed = /\/(?:confirmation|thanks|thank-you|submitted)\b/i.test(snapshot.pathname);
     if (textConfirmed || urlConfirmed) {
       return {
@@ -2046,8 +2353,8 @@ export async function defaultConfirmSubmission(page, { submitHttpStatus = null, 
         return r.width > 0 && r.height > 0;
       };
       if (/\/(?:confirmation|thanks|thank-you|submitted)\b/i.test(location.pathname || '/')) return true;
-      const text = norm(document.body?.innerText || '').slice(0, 1500);
-      if (/\b(?:thank\s+you\s+for\s+applying|application\s+(?:has\s+been\s+)?(?:submitted|received)|we\s+have\s+received\s+your\s+application|successfully\s+submitted|successfully\s+applied)\b/i.test(text)) return true;
+      const text = norm(document.body?.innerText || '').slice(0, 6000);
+      if (/\b(?:(?:thank\s+you|thanks?)\s+for\s+applying|application\s+(?:(?:has\s+been|was)\s+)?(?:successfully\s+)?(?:submitted|received)|we(?:'ve|\s+have)\s+received\s+your\s+application|successfully\s+submitted|successfully\s+applied)\b/i.test(text)) return true;
       const errEls = document.querySelectorAll('[role="alert"], .error, .field-error, .form-error, .invalid-feedback, [aria-invalid="true"]');
       for (const el of errEls) {
         if (isVisible(el)) return true;

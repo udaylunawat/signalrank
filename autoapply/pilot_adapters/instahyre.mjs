@@ -2,6 +2,7 @@ import { basename } from 'node:path';
 import {
   canonicalJob, claimPilotAttempt, hashProfileIdentity, recordSharedProfileResumeUpload, updatePilotAttempt,
 } from '../pilot_guard.mjs';
+import { prepareTailoredResumeForJob } from '../resume_tailor.mjs';
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
@@ -225,7 +226,7 @@ export async function run({
   rateGovernor = null,
 }) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'instahyre', command);
-  const resume = reviewedResume(command);
+  let resume = reviewedResume(command);
   const ownPage = !reusedPage;
   const page = reusedPage ?? await context.newPage();
   if (ownPage) page.setDefaultTimeout(15000);
@@ -356,6 +357,19 @@ export async function run({
     evidence.suitability = await assertPageJobSuitability(page, {
       site: 'instahyre', expectedTitle: command.expectedTitle, ledger, command,
     });
+    const tailoredOutcome = await prepareTailoredResumeForJob({
+      page,
+      site: 'instahyre',
+      jobKey: job.key,
+      jobTitle: command.expectedTitle,
+      ledgerPath,
+      ledger,
+      command,
+      baseResume: resume,
+    });
+    resume = tailoredOutcome.resume;
+    evidence.tailored_resume = tailoredOutcome.tailored_resume;
+    evidence.resume_sha256 = resume.sha256;
     evidence.job_capture = await capture(page, 'instahyre-job-preflight');
 
     if (verifiedControl?.mode === 'external_redirect') {

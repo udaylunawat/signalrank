@@ -1,4 +1,8 @@
-import { basename } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import {
+  createCredentialVault,
+  generateStrongAtsPassword,
+} from '../credential_vault.mjs';
 import {
   claimPilotAttempt,
   updatePilotAttempt,
@@ -15,9 +19,11 @@ import {
   isExplicitDraftApproval,
   matchBestOption,
 } from './_ats_engine.mjs';
+import { prepareTailoredResumeForJob } from '../resume_tailor.mjs';
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
+  detectHumanGate,
   normalize,
   pauseForHumanGate,
   reviewedResume,
@@ -63,20 +69,84 @@ function resolveWorkdaySpecificFact(field, atsFacts) {
   return null;
 }
 
-async function isWorkdaySignInWall(page) {
+async function detectWorkdayAccountWall(page) {
   return page.evaluate(() => {
     const isVisible = el => Boolean(
       el && el.getClientRects().length > 0 &&
       getComputedStyle(el).visibility !== 'hidden' &&
       getComputedStyle(el).display !== 'none',
     );
+    const pathname = location.pathname || '/';
+    const bodyText = (document.body?.innerText || '').slice(0, 4000);
+
+    const hasOtpInput = [...document.querySelectorAll(
+      'input[name*="otp" i], input[autocomplete="one-time-code"], [data-automation-id*="verification" i] input',
+    )].some(isVisible);
+    const hasOtpText = /\b(verify\s+your\s+email|verification\s+code|one-time\s+passcode|enter\s+the\s+code)\b/i.test(bodyText);
+    if (hasOtpInput || hasOtpText) {
+      return { detected: true, wallType: 'email_otp' };
+    }
+
+    const hasCreateAccount = [...document.querySelectorAll(
+      '[data-automation-id="createAccountSubmitButton"], [data-automation-id="createAccountHeading"], form[action*="createAccount" i]',
+    )].some(isVisible) || /\/createAccount\b/i.test(pathname);
+    if (hasCreateAccount) {
+      return { detected: true, wallType: 'create_account' };
+    }
+
     const hasPassword = [...document.querySelectorAll('input[type="password"]')].some(isVisible);
     const hasSignInBlock = [...document.querySelectorAll(
-      '[data-automation-id="signInContent"], [data-automation-id="createAccountLink"], [data-automation-id="signInSubmitButton"]',
+      '[data-automation-id="signInContent"], [data-automation-id="createAccountLink"], [data-automation-id="signInSubmitButton"], [data-automation-id="SignInWithEmailButton"]',
     )].some(isVisible);
-    const pathname = location.pathname || '/';
-    return hasPassword || hasSignInBlock || /\/(?:login|signIn|createAccount)\b/i.test(pathname);
-  }).catch(() => false);
+    if (hasPassword || hasSignInBlock || /\/(?:login|signIn)\b/i.test(pathname)) {
+      return { detected: true, wallType: 'sign_in' };
+    }
+
+    return { detected: false, wallType: null };
+  }).catch(() => ({ detected: false, wallType: null }));
+}
+
+async function waitForWorkdayAuthTransition(page, currentWallType, { timeoutMs = 8000, preBodyText = '' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const errorRe = /already\s+(?:exists|registered)|invalid\s+(?:email|password|credentials)|password\s+must/i;
+  const hadPreError = errorRe.test(preBodyText);
+  while (Date.now() < deadline) {
+    const wall = await detectWorkdayAccountWall(page).catch(() => ({ detected: false, wallType: null }));
+    if (!wall.detected || wall.wallType !== currentWallType) {
+      return wall;
+    }
+    const hasError = await page.evaluate((skipStaticBody) => {
+      const errEls = [...document.querySelectorAll('[data-automation-id="errorMessage"], [role="alert"]')];
+      for (const el of errEls) {
+        if (el.getClientRects().length > 0) {
+          const st = getComputedStyle(el);
+          if (st.visibility !== 'hidden' && st.display !== 'none' && (el.textContent || '').trim().length > 0) {
+            return true;
+          }
+        }
+      }
+      if (skipStaticBody) return false;
+      const bodyText = (document.body?.innerText || '').slice(0, 4000);
+      return /already\s+(?:exists|registered)|invalid\s+(?:email|password|credentials)|password\s+must/i.test(bodyText);
+    }, hadPreError).catch(() => false);
+    if (hasError) return wall;
+    await page.waitForTimeout(150);
+  }
+  return detectWorkdayAccountWall(page).catch(() => ({ detected: false, wallType: null }));
+}
+
+async function trustedClickLocator(page, locator) {
+  await locator.scrollIntoViewIfNeeded().catch(() => null);
+  try {
+    await locator.click({ force: true });
+  } catch {
+    await locator.evaluate(el => el.click());
+  }
+}
+
+async function isWorkdaySignInWall(page) {
+  const wall = await detectWorkdayAccountWall(page);
+  return wall.detected;
 }
 
 async function fillWorkdayControl(page, field, value) {
@@ -145,7 +215,7 @@ export async function run({
   }
 
   const { ledger, job } = validatePilotRun(ledgerPath, site, command);
-  const resume = reviewedResume(command);
+  const baseResume = reviewedResume(command);
   const { atsFacts, openRouterRegistry } = buildAtsFacts(ledger);
 
   const ownsPage = !existingPage;
@@ -183,25 +253,184 @@ export async function run({
       command,
     });
 
-    // Click Apply & "Autofill with Resume" entry if on the Workday job overview
+    const { resume, tailored_resume: tailoredResumeMeta } = await prepareTailoredResumeForJob({
+      page,
+      site,
+      jobKey: job.key,
+      jobTitle: command.expectedTitle,
+      ledgerPath,
+      ledger,
+      command,
+      baseResume,
+    });
+
+    // Click Apply & "Autofill with Resume" / "Apply Manually" entry if on the Workday job overview
     const applyBtn = page.locator('[data-automation-id="adventureButton"], a:has-text("Apply"), button:has-text("Apply")').first();
     if (await applyBtn.isVisible().catch(() => false)) {
       await applyBtn.click();
       await page.locator(
-        '[data-automation-id="autofillWithResume"], [data-automation-id="applyManually"], [data-automation-id="signInContent"], input[type="password"]',
+        '[data-automation-id="autofillWithResume"], [data-automation-id="applyManually"], [data-automation-id="SignInWithEmailButton"], [data-automation-id="signInContent"], input[type="password"]',
       ).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
     }
-    const autofillBtn = page.locator('[data-automation-id="autofillWithResume"], button:has-text("Autofill with Resume")').first();
+    const autofillBtn = page.locator(
+      '[data-automation-id="autofillWithResume"], a:has-text("Autofill with Resume"), button:has-text("Autofill with Resume"), [data-automation-id="applyManually"], a:has-text("Apply Manually"), button:has-text("Apply Manually")',
+    ).first();
     if (await autofillBtn.isVisible().catch(() => false)) {
       await autofillBtn.click();
       await page.locator(
-        '[data-automation-id="signInContent"], input[type="password"], input[data-automation-id="file-upload-input-ref"], [data-automation-id="bottom-navigation-next-button"]',
+        '[data-automation-id="SignInWithEmailButton"], [data-automation-id="signInContent"], input[type="password"], input[data-automation-id="file-upload-input-ref"], [data-automation-id="bottom-navigation-next-button"]',
       ).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
     }
 
-    // Mandatory human-in-the-loop Sign-In / Account-Creation gate (NEVER auto-register or fill passwords!)
+    // Opt-in vault sign-in & account creation (bypassing Workday click_filter decoys); otherwise human handover
     const allowAccountCreation = command.allowAccountCreation === true;
-    if (await isWorkdaySignInWall(page)) {
+    const allowVaultSignIn = command.allowVaultSignIn === true || Boolean(command.credentialVault);
+    let accountCreated = false;
+    let autoSignedIn = false;
+    let credentialStored = false;
+    let vaultInstance = command.credentialVault || null;
+    const getVault = () => {
+      if (!vaultInstance) {
+        const vaultDir = command.vaultDir || (ledgerPath ? join(dirname(ledgerPath), 'vault') : undefined);
+        vaultInstance = createCredentialVault({ vaultDir });
+      }
+      return vaultInstance;
+    };
+
+    for (let wallAttempt = 0; wallAttempt < 4; wallAttempt += 1) {
+      const accountWall = await detectWorkdayAccountWall(page);
+      if (!accountWall.detected) break;
+
+      if (accountWall.wallType === 'sign_in' && (allowAccountCreation || allowVaultSignIn)) {
+        const nonLoginGate = await detectHumanGate(page, { site });
+        if (nonLoginGate && nonLoginGate.kind !== 'login') {
+          await pauseForHumanGate(page, {
+            site,
+            stage: 'workday_signin',
+            jobUrl: command.jobUrl,
+            requestHandover,
+            rateGovernor,
+          });
+        }
+        const signInWithEmailBtn = page.locator('[data-automation-id="SignInWithEmailButton"]:visible, button:has-text("Sign in with email"):visible').first();
+        if (await signInWithEmailBtn.isVisible().catch(() => false)) {
+          await signInWithEmailBtn.click({ force: true });
+          await page.locator(
+            '[data-automation-id="email"], [data-automation-id="createAccountLink"], input[type="email"], input[type="password"]',
+          ).first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
+        }
+        const candidateEmail = normalize(atsFacts.email || '');
+        if (candidateEmail) {
+          const vault = getVault();
+          const existingCred = await vault.get(page.url(), candidateEmail).catch(() => null);
+          if (existingCred?.password) {
+            const emailInput = page.locator('input[data-automation-id="email"]:visible, input[type="email"]:visible').first();
+            const pwInput = page.locator('input[data-automation-id="password"]:visible, input[type="password"]:visible').first();
+            if (await emailInput.isVisible().catch(() => false)) await emailInput.fill(candidateEmail);
+            if (await pwInput.isVisible().catch(() => false)) await pwInput.fill(existingCred.password);
+            const signInBtn = page.locator(
+              '[data-automation-id="signInSubmitButton"]:visible, button[type="submit"]:visible, button:has-text("Sign In"):visible',
+            ).first();
+            if (await signInBtn.isVisible().catch(() => false)) {
+              const preBodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
+              await trustedClickLocator(page, signInBtn);
+              await waitForWorkdayAuthTransition(page, accountWall.wallType, { preBodyText });
+            }
+            const afterSignIn = await detectWorkdayAccountWall(page);
+            if (!afterSignIn.detected) {
+              autoSignedIn = true;
+              break;
+            }
+            if (afterSignIn.wallType === 'email_otp') {
+              autoSignedIn = true;
+              continue;
+            }
+          } else if (allowAccountCreation) {
+            const createLink = page.locator(
+              '[data-automation-id="createAccountLink"]:visible, button:has-text("Create Account"):visible, a:has-text("Create Account"):visible',
+            ).first();
+            if (await createLink.isVisible().catch(() => false)) {
+              await trustedClickLocator(page, createLink);
+              await page.locator(
+                '[data-automation-id="createAccountSubmitButton"], [data-automation-id="createAccountHeading"], [data-automation-id="verifyPassword"]',
+              ).first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
+              continue;
+            }
+          }
+        }
+      } else if (accountWall.wallType === 'create_account' && allowAccountCreation) {
+        const nonLoginGate = await detectHumanGate(page, { site });
+        if (nonLoginGate && nonLoginGate.kind !== 'login') {
+          await pauseForHumanGate(page, {
+            site,
+            stage: 'workday_create_account',
+            jobUrl: command.jobUrl,
+            requestHandover,
+            rateGovernor,
+          });
+        }
+        const candidateEmail = normalize(atsFacts.email || '');
+        if (candidateEmail) {
+          const vault = getVault();
+          const existingCred = await vault.get(page.url(), candidateEmail).catch(() => null);
+          const password = existingCred?.password || generateStrongAtsPassword();
+          if (existingCred?.password) credentialStored = true;
+
+          const emailInput = page.locator('[data-automation-id="email"]:visible, input[type="email"]:visible').first();
+          if (await emailInput.isVisible().catch(() => false)) await emailInput.fill(candidateEmail);
+          const pwInputs = page.locator('[data-automation-id="password"]:visible, input[name="password"]:visible, input[type="password"]:visible');
+          if (await pwInputs.first().isVisible().catch(() => false)) await pwInputs.first().fill(password);
+          const verifyInput = page.locator('[data-automation-id="verifyPassword"]:visible, input[name*="verify" i]:visible, input[name*="confirm" i]:visible').first();
+          if (await verifyInput.isVisible().catch(() => false)) {
+            await verifyInput.fill(password);
+          } else if ((await pwInputs.count()) > 1) {
+            await pwInputs.nth(1).fill(password);
+          }
+          const termsCheckbox = page.locator('[data-automation-id="createAccountCheckbox"]:visible, input[type="checkbox"]:visible').first();
+          if (await termsCheckbox.isVisible().catch(() => false) && !(await termsCheckbox.isChecked().catch(() => false))) {
+            await termsCheckbox.check({ force: true });
+          }
+
+          const createBtn = page.locator(
+            '[data-automation-id="createAccountSubmitButton"]:visible, button[type="submit"]:visible, [role="button"]:has-text("Create Account"):visible, button:has-text("Create Account"):visible',
+          ).first();
+          if (await createBtn.isVisible().catch(() => false)) {
+            const preBodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
+            await trustedClickLocator(page, createBtn);
+            await waitForWorkdayAuthTransition(page, accountWall.wallType, { preBodyText });
+          }
+
+          const bodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
+          if (/already\s+(?:exists|registered)/i.test(bodyText) && existingCred?.password) {
+            const signInLink = page.locator(
+              '[data-automation-id="signInLink"]:visible, button:has-text("Sign In"):visible, a:has-text("Sign In"):visible',
+            ).first();
+            if (await signInLink.isVisible().catch(() => false)) {
+              await signInLink.click({ force: true });
+              continue;
+            }
+          } else {
+            const afterCreate = await detectWorkdayAccountWall(page);
+            if (!afterCreate.detected) {
+              if (!existingCred?.password) {
+                await vault.set(page.url(), candidateEmail, password, { loginUrl: page.url() });
+                credentialStored = true;
+              }
+              accountCreated = true;
+              break;
+            }
+            if (afterCreate.wallType === 'email_otp') {
+              if (!existingCred?.password) {
+                await vault.set(page.url(), candidateEmail, password, { loginUrl: page.url() });
+                credentialStored = true;
+              }
+              accountCreated = true;
+              continue;
+            }
+          }
+        }
+      }
+
       if (typeof requestHandover !== 'function') {
         upsertAssistedAtsQueueItems(ledgerPath, [{
           key: job.key,
@@ -238,6 +467,7 @@ export async function run({
         ats_mode: atsMode,
         allow_account_creation: allowAccountCreation,
         shared_profile_asset: false,
+        tailored_resume: tailoredResumeMeta,
         simplify_detected: simplifyCheck.detected,
         simplify_ready: simplifyCheck.ready,
         simplify: toPublicSimplifyReport({
@@ -409,6 +639,7 @@ export async function run({
             expectedTitle: command.expectedTitle,
             resumeFileName: resumeUpload?.fileName || basename(resume.path),
             resumeSha256: resume.sha256,
+            tailoredResume: tailoredResumeMeta,
             filledFields: filledSummary,
             skippedOptional,
             extensionOverlayDetected: anySimplifyDetected,
@@ -431,6 +662,7 @@ export async function run({
               filled_fields: filledSummary,
               skipped_optional: skippedOptional,
               resume_upload: resumeUpload,
+              tailored_resume: tailoredResumeMeta,
             };
           }
         }
@@ -496,6 +728,7 @@ export async function run({
             simplify: simplifyReport,
             autoapply: autoapplyReport,
             resume_upload: resumeUpload,
+            tailored_resume: tailoredResumeMeta,
             shared_profile_asset: false,
             filled_fields: filledSummary,
             skipped_optional: skippedOptional,
@@ -522,6 +755,7 @@ export async function run({
             simplify: simplifyReport,
             autoapply: autoapplyReport,
             resume_upload: resumeUpload,
+            tailored_resume: tailoredResumeMeta,
             filled_fields: filledSummary,
             skipped_optional: skippedOptional,
             confirmation,
@@ -543,6 +777,7 @@ export async function run({
             simplify: simplifyReport,
             autoapply: autoapplyReport,
             resume_upload: resumeUpload,
+            tailored_resume: tailoredResumeMeta,
             shared_profile_asset: false,
             filled_fields: filledSummary,
             skipped_optional: skippedOptional,

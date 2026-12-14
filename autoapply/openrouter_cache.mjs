@@ -38,6 +38,35 @@ export function computeFactKeysHash(facts) {
   return sha256Memo(keys.join('|'));
 }
 
+function serializeFactValueForHash(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map(v => normalizeSpaces(v).toLowerCase()).join(',');
+  }
+  if (raw && typeof raw === 'object') {
+    const entries = Object.keys(raw)
+      .sort()
+      .map(subKey => `${subKey}:${serializeFactValueForHash(raw[subKey])}`);
+    return `{${entries.join(',')}}`;
+  }
+  return normalizeSpaces(raw).toLowerCase();
+}
+
+/**
+ * Computes a deterministic SHA-256 hex digest of sorted `keys` with their
+ * normalized values in `facts` (`k=normalizedVal`).
+ */
+export function computeGroundedFactHash(facts, keys) {
+  const safeFacts = facts && typeof facts === 'object' && !Array.isArray(facts) ? facts : {};
+  const uniqueKeys = Array.isArray(keys)
+    ? [...new Set(keys.filter(k => typeof k === 'string' && k.trim().length > 0).map(k => k.trim()))].sort()
+    : [];
+  const pairs = uniqueKeys.map(k => {
+    const raw = Object.hasOwn(safeFacts, k) ? safeFacts[k] : '';
+    return `${k}=${serializeFactValueForHash(raw)}`;
+  });
+  return sha256Memo(pairs.join('|'));
+}
+
 /**
  * Computes a deterministic SHA-256 hex digest of normalized, sorted option labels,
  * or `''` when options are empty or not an array.
@@ -99,8 +128,10 @@ function buildCacheIndex(cacheEntries) {
   for (let i = 0; i < cacheEntries.length; i += 1) {
     const entry = cacheEntries[i];
     if (!entry || typeof entry !== 'object') continue;
-    const isPos = entry.fact_id !== null && entry.fact_id !== undefined;
-    if (isPos && typeof entry.fact_id !== 'string') continue;
+    const isOptionSelectPos = typeof entry.selected_option === 'string' && entry.selected_option.trim().length > 0;
+    const isFactPos = entry.fact_id !== null && entry.fact_id !== undefined;
+    if (isFactPos && typeof entry.fact_id !== 'string') continue;
+    const isPos = isFactPos || isOptionSelectPos;
     if (!isPos && entry.fact_id !== null) continue;
 
     const purposeLower = String(entry.purpose ?? 'facts').toLowerCase();
@@ -122,6 +153,7 @@ function buildCacheIndex(cacheEntries) {
     prepared.push({
       entry,
       isPos,
+      isOptionSelectPos,
       factId: entry.fact_id,
       factKeysHash: entry.fact_keys_hash,
       purposeLower,
@@ -264,6 +296,12 @@ export function lookupCachedFactMapping(cacheEntries, {
     if (item.controlLower !== 'any' && item.controlLower !== controlLower) return false;
     if (item.optionsSig !== targetOptionsSig) return false;
     if (item.isPos) {
+      if (item.isOptionSelectPos) {
+        if (item.entry.grounded_fact_hash && Array.isArray(item.entry.grounded_fact_keys)) {
+          return computeGroundedFactHash(safeFacts, item.entry.grounded_fact_keys) === item.entry.grounded_fact_hash;
+        }
+        return true;
+      }
       return Object.hasOwn(safeFacts, item.factId);
     }
     if (factKeysHash === null) factKeysHash = computeFactKeysHash(safeFacts);
@@ -278,8 +316,10 @@ export function lookupCachedFactMapping(cacheEntries, {
     hit: true,
     id: item.entry.id,
     factId: item.entry.fact_id,
+    selectedOption: item.entry.selected_option ?? null,
+    groundedFactKeys: Array.isArray(item.entry.grounded_fact_keys) ? item.entry.grounded_fact_keys : [],
     matchType,
-    negative: item.entry.fact_id === null,
+    negative: !item.isPos,
     score,
     entry: item.entry,
   });

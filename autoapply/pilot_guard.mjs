@@ -76,6 +76,89 @@ export const MAX_BATCH_SITE_LIMIT = 25;
 const LOCK_RETRY_DELAYS_MS = [15, 18, 20, 20, 22, 25];
 const LOCK_WAIT_SAB = new Int32Array(new SharedArrayBuffer(4));
 
+function isFileLockStale(lockPath, staleMs = 30000) {
+  try {
+    const st = statSync(lockPath);
+    return (Date.now() - st.mtimeMs) > staleMs;
+  } catch {
+    return false;
+  }
+}
+
+export function acquireFileLock(lockPath, { timeoutMs = 5000, staleMs = 30000 } = {}) {
+  const resolvedLockPath = resolve(lockPath);
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+  let delayMs = 15;
+  while (true) {
+    try {
+      const fd = openSync(resolvedLockPath, 'wx', 0o600);
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, created_at: Date.now() }));
+      } catch {}
+      return { fd, lockPath: resolvedLockPath };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      if (isFileLockStale(resolvedLockPath, staleMs)) {
+        try {
+          unlinkSync(resolvedLockPath);
+          continue;
+        } catch (unlinkErr) {
+          if (unlinkErr?.code === 'ENOENT') continue;
+        }
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw Error('Pilot ledger is locked; reconcile before continuing');
+      }
+      Atomics.wait(LOCK_WAIT_SAB, 0, 0, Math.min(delayMs, remaining));
+      delayMs = Math.min(50, delayMs + 5);
+    }
+  }
+}
+
+export function releaseFileLock(handle) {
+  if (!handle || typeof handle !== 'object') return;
+  if (handle.fd !== undefined && handle.fd !== null) {
+    try { closeSync(handle.fd); } catch {}
+  }
+  if (typeof handle.lockPath === 'string' && handle.lockPath) {
+    try { unlinkSync(handle.lockPath); } catch {}
+  }
+}
+
+export function isHostAllowedForSite(urlString, site, { directOnly = false, allowedHosts = null } = {}) {
+  if (typeof urlString !== 'string' || !urlString.trim()) {
+    return { allowed: false, host: null, reason: 'invalid_url' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(urlString.trim());
+  } catch {
+    return { allowed: false, host: null, reason: 'invalid_url' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { allowed: false, host: null, reason: 'invalid_url' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return { allowed: false, host: null, reason: 'invalid_url' };
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+    return { allowed: true, host, reason: 'loopback_allowed' };
+  }
+  const explicitList = Array.isArray(allowedHosts)
+    ? allowedHosts.map(d => String(d ?? '').trim().toLowerCase().replace(/^\.+/, '')).filter(Boolean)
+    : [];
+  if (explicitList.length > 0) {
+    const matched = explicitList.some(d => host === d || host.endsWith(`.${d}`));
+    return { allowed: matched, host, reason: matched ? 'allowed_portal_host' : 'external_host_blocked' };
+  }
+  if (directOnly !== true) {
+    return { allowed: true, host, reason: 'unrestricted' };
+  }
+  const siteKey = String(site ?? '').trim().toLowerCase();
+  const allowed = isAllowedCanonicalHost(siteKey, host);
+  return { allowed, host, reason: allowed ? 'allowed_portal_host' : 'external_host_blocked' };
+}
+
 function isAllowedCanonicalHost(site, hostname) {
   const lower = String(hostname ?? '').toLowerCase();
   if (site === 'workday') {
@@ -2256,5 +2339,393 @@ export function readLedgerStatus(ledgerPath) {
     reconciled_count: Array.isArray(ledger.reconciliations) ? ledger.reconciliations.length : 0,
     blocked_keys: blockedKeys,
     total_attempts: attempts.length,
+  };
+}
+
+function createEmptyCrystallizationMetrics() {
+  return {
+    tier1_count: 0,
+    tier2_count: 0,
+    tier3_count: 0,
+    total_fields: 0,
+    llm_calls: 0,
+    estimated_cost_usd: 0,
+    promotion_count: 0,
+    demotion_count: 0,
+    readback_attempts: 0,
+    readback_failures: 0,
+    user_overrides: 0,
+    shadow_agreements: 0,
+    shadow_divergences: 0,
+    by_site: {},
+    updated_at: null,
+  };
+}
+
+function ensureCrystallizationMetrics(ledger) {
+  const base = createEmptyCrystallizationMetrics();
+  if (!ledger.crystallization_metrics || typeof ledger.crystallization_metrics !== 'object' || Array.isArray(ledger.crystallization_metrics)) {
+    ledger.crystallization_metrics = base;
+  } else {
+    ledger.crystallization_metrics = {
+      ...base,
+      ...ledger.crystallization_metrics,
+      by_site: ledger.crystallization_metrics.by_site && typeof ledger.crystallization_metrics.by_site === 'object'
+        ? ledger.crystallization_metrics.by_site
+        : {},
+    };
+  }
+  return ledger.crystallization_metrics;
+}
+
+function computeDerivedCrystallizationMetrics(raw) {
+  const m = { ...createEmptyCrystallizationMetrics(), ...(raw || {}) };
+  const total = m.total_fields || 0;
+  const readbackAttempts = m.readback_attempts || 0;
+  return {
+    tier1_count: m.tier1_count,
+    tier2_count: m.tier2_count,
+    tier3_count: m.tier3_count,
+    total_fields: total,
+    tier1_share: total > 0 ? Number((m.tier1_count / total).toFixed(4)) : 0,
+    tier2_share: total > 0 ? Number((m.tier2_count / total).toFixed(4)) : 0,
+    tier3_share: total > 0 ? Number((m.tier3_count / total).toFixed(4)) : 0,
+    llm_calls: m.llm_calls,
+    estimated_cost_usd: m.estimated_cost_usd,
+    promotion_count: m.promotion_count,
+    demotion_count: m.demotion_count,
+    readback_attempts: readbackAttempts,
+    readback_failures: m.readback_failures,
+    readback_integrity_rate: readbackAttempts > 0
+      ? Number(((readbackAttempts - m.readback_failures) / readbackAttempts).toFixed(4))
+      : 1,
+    user_overrides: m.user_overrides,
+    shadow_agreements: m.shadow_agreements,
+    shadow_divergences: m.shadow_divergences,
+    by_site: structuredClone(m.by_site || {}),
+    updated_at: m.updated_at,
+  };
+}
+
+export function upsertCrystallizedRule(ledgerPath, rule = {}, { now = new Date().toISOString() } = {}) {
+  return mutate(ledgerPath, (ledger) => {
+    if (!Array.isArray(ledger.crystallized_rules)) ledger.crystallized_rules = [];
+    const list = ledger.crystallized_rules;
+
+    let existing = rule.id ? list.find((item) => item && item.id === rule.id) : null;
+    const normalized_question = rule.normalized_question
+      || (rule.question_sample || rule.question ? normalizeQuestionKey(rule.question_sample || rule.question) : '')
+      || existing?.normalized_question
+      || '';
+    const options_signature = rule.options_signature ?? existing?.options_signature ?? '';
+    const site = rule.site ?? existing?.site ?? 'all';
+    const purpose = rule.purpose ?? existing?.purpose ?? 'option_select';
+    const control_type = rule.control_type ?? existing?.control_type ?? 'select';
+
+    if (!existing) {
+      existing = list.find((item) =>
+        item
+        && item.normalized_question === normalized_question
+        && (item.options_signature ?? '') === options_signature
+        && (item.site || 'all') === site
+        && (item.control_type || 'select') === control_type);
+    }
+
+    const sanitized = {
+      id: existing?.id || rule.id || randomUUID(),
+      question_sample: rule.question_sample || rule.question || existing?.question_sample || normalized_question,
+      normalized_question,
+      aliases: Array.isArray(rule.aliases) ? [...new Set(rule.aliases)] : (existing?.aliases || []),
+      control_type,
+      options_signature,
+      site,
+      purpose,
+      fact_id: rule.fact_id ?? existing?.fact_id ?? null,
+      selected_option: rule.selected_option ?? existing?.selected_option ?? null,
+      grounded_fact_keys: Array.isArray(rule.grounded_fact_keys) ? [...rule.grounded_fact_keys] : (existing?.grounded_fact_keys || []),
+      grounded_fact_hash: rule.grounded_fact_hash ?? existing?.grounded_fact_hash ?? '',
+      question_entities: Array.isArray(rule.question_entities)
+        ? [...new Set(rule.question_entities)]
+        : (Array.isArray(existing?.question_entities) ? [...existing.question_entities] : []),
+      execution_tier: rule.execution_tier ?? existing?.execution_tier ?? 'type1',
+      hit_count: Number.isFinite(rule.hit_count) ? rule.hit_count : (existing?.hit_count ?? 1),
+      conflict_count: Number.isFinite(rule.conflict_count) ? rule.conflict_count : (existing?.conflict_count ?? 0),
+      user_override_count: Number.isFinite(rule.user_override_count) ? rule.user_override_count : (existing?.user_override_count ?? 0),
+      shadow_agreements: Number.isFinite(rule.shadow_agreements) ? rule.shadow_agreements : (existing?.shadow_agreements ?? 0),
+      shadow_divergences: Number.isFinite(rule.shadow_divergences) ? rule.shadow_divergences : (existing?.shadow_divergences ?? 0),
+      demoted_at: rule.demoted_at !== undefined ? rule.demoted_at : (existing?.demoted_at ?? null),
+      pinned: rule.pinned !== undefined ? Boolean(rule.pinned) : Boolean(existing?.pinned),
+      source: existing?.source || rule.source || 'crystallized_openrouter',
+      updated_at: now,
+    };
+
+    if (existing) {
+      Object.assign(existing, sanitized);
+    } else {
+      list.push(sanitized);
+    }
+    if (list.length > 500) {
+      list.sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0));
+      ledger.crystallized_rules = list.slice(0, 500);
+    }
+    return structuredClone(sanitized);
+  });
+}
+
+export function demoteCrystallizedRule(ledgerPath, ruleId, {
+  reason = 'readback_failure',
+  isUserOverride = false,
+  now = new Date().toISOString(),
+} = {}) {
+  if (typeof ruleId !== 'string' || !ruleId.trim()) return null;
+  return mutate(ledgerPath, (ledger) => {
+    const list = Array.isArray(ledger.crystallized_rules) ? ledger.crystallized_rules : [];
+    const rule = list.find((item) => item && item.id === ruleId);
+    if (!rule) return null;
+
+    rule.execution_tier = 'type2';
+    rule.demoted_at = now;
+    rule.demote_reason = String(reason || 'readback_failure');
+    rule.conflict_count = (Number(rule.conflict_count) || 0) + 1;
+    if (isUserOverride) {
+      rule.user_override_count = (Number(rule.user_override_count) || 0) + 1;
+    }
+    rule.updated_at = now;
+
+    const metrics = ensureCrystallizationMetrics(ledger);
+    metrics.demotion_count += 1;
+    if (isUserOverride) metrics.user_overrides += 1;
+    metrics.updated_at = now;
+
+    return structuredClone(rule);
+  });
+}
+
+export function recordCrystallizationOutcome(ledgerPath, {
+  ruleId = null,
+  site = null,
+  tier = null,
+  agreed = undefined,
+  overridden = false,
+  readbackFailed = undefined,
+  llmCalls = 0,
+  estimatedCostUsd = 0,
+  promoted = false,
+  demoted = false,
+  now = new Date().toISOString(),
+} = {}) {
+  return mutate(ledgerPath, (ledger) => {
+    const metrics = ensureCrystallizationMetrics(ledger);
+    if (tier === 'type1') {
+      metrics.tier1_count += 1;
+      metrics.total_fields += 1;
+    } else if (tier === 'type2') {
+      metrics.tier2_count += 1;
+      metrics.total_fields += 1;
+    } else if (tier === 'type3') {
+      metrics.tier3_count += 1;
+      metrics.total_fields += 1;
+    }
+
+    if (Number.isFinite(llmCalls) && llmCalls > 0) metrics.llm_calls += llmCalls;
+    if (Number.isFinite(estimatedCostUsd) && estimatedCostUsd > 0) {
+      metrics.estimated_cost_usd = Number((metrics.estimated_cost_usd + estimatedCostUsd).toFixed(6));
+    }
+    if (promoted) metrics.promotion_count += 1;
+    if (demoted) metrics.demotion_count += 1;
+    if (readbackFailed !== undefined) {
+      metrics.readback_attempts += 1;
+      if (readbackFailed) metrics.readback_failures += 1;
+    }
+    if (overridden) metrics.user_overrides += 1;
+    if (agreed === true) metrics.shadow_agreements += 1;
+    if (agreed === false) metrics.shadow_divergences += 1;
+
+    if (typeof site === 'string' && site.trim() && Object.hasOwn(hosts, site.trim().toLowerCase())) {
+      const siteKey = site.trim().toLowerCase();
+      const current = metrics.by_site[siteKey] || {
+        tier1_count: 0,
+        tier2_count: 0,
+        tier3_count: 0,
+        llm_calls: 0,
+        estimated_cost_usd: 0,
+      };
+      if (tier === 'type1') current.tier1_count += 1;
+      if (tier === 'type2') current.tier2_count += 1;
+      if (tier === 'type3') current.tier3_count += 1;
+      if (Number.isFinite(llmCalls) && llmCalls > 0) current.llm_calls += llmCalls;
+      if (Number.isFinite(estimatedCostUsd) && estimatedCostUsd > 0) {
+        current.estimated_cost_usd = Number((current.estimated_cost_usd + estimatedCostUsd).toFixed(6));
+      }
+      metrics.by_site[siteKey] = current;
+    }
+
+    if (typeof ruleId === 'string' && ruleId.trim() && agreed !== undefined) {
+      const list = Array.isArray(ledger.crystallized_rules) ? ledger.crystallized_rules : [];
+      const rule = list.find((item) => item && item.id === ruleId);
+      if (rule) {
+        if (agreed === true) rule.shadow_agreements = (Number(rule.shadow_agreements) || 0) + 1;
+        if (agreed === false) rule.shadow_divergences = (Number(rule.shadow_divergences) || 0) + 1;
+        rule.updated_at = now;
+      }
+    }
+
+    metrics.updated_at = now;
+    return computeDerivedCrystallizationMetrics(metrics);
+  });
+}
+
+export function getCrystallizationMetrics(ledgerPath) {
+  try {
+    const ledger = JSON.parse(readFileSync(resolve(ledgerPath), 'utf8'));
+    return computeDerivedCrystallizationMetrics(ledger?.crystallization_metrics);
+  } catch {
+    return computeDerivedCrystallizationMetrics(null);
+  }
+}
+
+export function normalizeDateToIso(value) {
+  if (typeof value !== 'string') return null;
+  const s = value.trim();
+  if (!s) return null;
+  const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s);
+  if (iso) {
+    const y = Number(iso[1]), m = Number(iso[2]), d = Number(iso[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+    return null;
+  }
+  const dmy = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/.exec(s);
+  if (dmy) {
+    const d = Number(dmy[1]), m = Number(dmy[2]), y = Number(dmy[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+    return null;
+  }
+  const parsed = Date.parse(s);
+  if (!Number.isFinite(parsed)) return null;
+  const dt = new Date(parsed);
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+}
+
+const DEFAULT_READINESS_SITES = Object.freeze(['naukri', 'cutshort', 'hirist', 'instahyre', 'ats']);
+
+function _hasFactValue(val) {
+  if (val === null || val === undefined) return false;
+  if (typeof val === 'number') return Number.isFinite(val);
+  if (typeof val === 'boolean') return true;
+  if (typeof val === 'string') return val.trim().length > 0;
+  if (Array.isArray(val)) return val.some(item => _hasFactValue(item));
+  if (typeof val === 'object') return Object.keys(val).length > 0;
+  return false;
+}
+
+function _isAffirmative(val) {
+  if (val === true) return true;
+  if (typeof val !== 'string') return false;
+  return /^(?:yes|y|true|1)$/i.test(val.trim());
+}
+
+export function computePortalReadiness(ledger, sites = DEFAULT_READINESS_SITES) {
+  const safeLedger = ledger && typeof ledger === 'object' && !Array.isArray(ledger) ? ledger : {};
+  const facts = safeLedger.candidate_facts && typeof safeLedger.candidate_facts === 'object' && !Array.isArray(safeLedger.candidate_facts)
+    ? safeLedger.candidate_facts
+    : {};
+  const cutshort = safeLedger.sites?.cutshort && typeof safeLedger.sites.cutshort === 'object' && !Array.isArray(safeLedger.sites.cutshort)
+    ? safeLedger.sites.cutshort
+    : {};
+
+  const siteList = Array.isArray(sites) && sites.length > 0
+    ? [...new Set(sites.map(s => String(s ?? '').trim().toLowerCase()).filter(Boolean))]
+    : [...DEFAULT_READINESS_SITES];
+
+  const servingNotice = _isAffirmative(facts.serving_notice);
+  const willingRelocate = _isAffirmative(facts.willing_to_relocate);
+  const hasNoticeEndDate = Boolean(
+    normalizeDateToIso(facts.notice_end_date) || normalizeDateToIso(cutshort.notice_end_date),
+  );
+  const hasNoticeDaysOrLabel =
+    _hasFactValue(facts.notice_days) ||
+    _hasFactValue(facts.notice_period_label) ||
+    _hasFactValue(cutshort.notice_period_days) ||
+    _hasFactValue(cutshort.notice_period_label);
+
+  const checkFact = key => {
+    switch (key) {
+      case 'candidate': return _hasFactValue(safeLedger.candidate);
+      case 'email': return _hasFactValue(safeLedger.email);
+      case 'current_ctc_lpa': return _hasFactValue(facts.current_ctc_lpa) || _hasFactValue(cutshort.current_salary_lpa);
+      case 'fixed_ctc_lpa': return _hasFactValue(facts.fixed_ctc_lpa);
+      case 'expected_ctc_lpa': return _hasFactValue(facts.expected_ctc_lpa) || _hasFactValue(cutshort.desired_salary_lpa);
+      case 'notice_end_date': return hasNoticeEndDate;
+      case 'notice_days': return hasNoticeDaysOrLabel;
+      case 'city': return _hasFactValue(facts.city) || _hasFactValue(cutshort.current_city);
+      case 'experience_years': return _hasFactValue(facts.experience_years) || _hasFactValue(facts.total_experience_years);
+      case 'employment_status': return _hasFactValue(facts.employment_status) || _hasFactValue(cutshort.employment_status);
+      case 'cutshort.profile_accuracy_user_confirmed': return cutshort.profile_accuracy_user_confirmed === true;
+      case 'phone': return _hasFactValue(facts.phone) || _hasFactValue(facts.mobile);
+      case 'linkedin_url': return _hasFactValue(facts.linkedin_url) || _hasFactValue(cutshort.linkedin_url);
+      case 'current_company': return _hasFactValue(facts.current_company) || _hasFactValue(facts.current_employer);
+      case 'current_title': return _hasFactValue(facts.current_title) || _hasFactValue(facts.current_role);
+      case 'preferred_locations': return _hasFactValue(facts.preferred_locations);
+      case 'willing_to_relocate': return _hasFactValue(facts.willing_to_relocate);
+      case 'relocation_cities': return _hasFactValue(facts.relocation_cities);
+      case 'work_mode': return _hasFactValue(facts.work_mode);
+      case 'skill_experience_years': return _hasFactValue(facts.skill_experience_years);
+      case 'highest_degree': return _hasFactValue(facts.highest_degree);
+      case 'work_authorization': return _hasFactValue(facts.work_authorization);
+      case 'requires_sponsorship': return _hasFactValue(facts.requires_sponsorship);
+      default: return _hasFactValue(facts[key]);
+    }
+  };
+
+  const baseCritical = [
+    'candidate', 'email', 'current_ctc_lpa', 'fixed_ctc_lpa', 'expected_ctc_lpa',
+    servingNotice ? 'notice_end_date' : 'notice_days', 'city', 'experience_years',
+  ];
+  const baseRecommended = [
+    'phone', 'current_company', 'current_title', 'preferred_locations', 'willing_to_relocate',
+    ...(willingRelocate ? ['relocation_cities'] : []),
+    'work_mode', 'skill_experience_years', 'linkedin_url', 'highest_degree', 'work_authorization', 'requires_sponsorship',
+  ];
+
+  const portals = {};
+  const missingCriticalSet = new Set();
+  const missingRecommendedSet = new Set();
+  let sumScores = 0;
+
+  for (const site of siteList) {
+    const extraCritical = [];
+    if (site === 'cutshort') {
+      extraCritical.push('cutshort.profile_accuracy_user_confirmed', 'employment_status');
+    } else if (site === 'ats' || site === 'greenhouse' || site === 'lever' || site === 'ashby' || site === 'workday') {
+      extraCritical.push('phone', 'linkedin_url');
+    }
+    const criticalKeys = [...new Set([...baseCritical, ...extraCritical])];
+    const criticalSet = new Set(criticalKeys);
+    const recommendedKeys = baseRecommended.filter(k => !criticalSet.has(k));
+    const missing_critical = criticalKeys.filter(k => !checkFact(k));
+    const missing_recommended = recommendedKeys.filter(k => !checkFact(k));
+    for (const k of missing_critical) missingCriticalSet.add(k);
+    for (const k of missing_recommended) missingRecommendedSet.add(k);
+    const critRatio = criticalKeys.length > 0 ? (criticalKeys.length - missing_critical.length) / criticalKeys.length : 1;
+    const recRatio = recommendedKeys.length > 0 ? (recommendedKeys.length - missing_recommended.length) / recommendedKeys.length : 1;
+    const score_pct = Math.round((critRatio * 0.75 + recRatio * 0.25) * 100);
+    sumScores += score_pct;
+    portals[site] = { score_pct, ready: missing_critical.length === 0, missing_critical, missing_recommended };
+  }
+
+  const missing_critical_all = [...missingCriticalSet];
+  const missing_recommended_all = [...missingRecommendedSet].filter(k => !missingCriticalSet.has(k));
+  const overall_pct = siteList.length > 0 ? Math.round(sumScores / siteList.length) : 100;
+  return {
+    overall_pct,
+    onboarding_completed: _hasFactValue(facts.onboarding_completed_at),
+    is_ready_for_run: missing_critical_all.length === 0,
+    portals,
+    missing_critical_all,
+    missing_recommended_all,
   };
 }

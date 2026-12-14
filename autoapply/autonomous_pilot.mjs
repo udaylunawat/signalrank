@@ -1,6 +1,6 @@
 import os from 'node:os';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { runPlaybook } from './runtime/playbook_runner.mjs';
 import * as axPrimitives from './runtime/ax_primitives.mjs';
 import * as circuitBreaker from './runtime/circuit_breaker.mjs';
@@ -21,6 +21,7 @@ import {
 import { PilotBenchmark } from './pilot_benchmark.mjs';
 import { attachSafeTrackerTrimming, normalize } from './pilot_adapters/_shared.mjs';
 import { buildHiringCafeSearchUrl, discoverHiringCafeJobs } from './pilot_adapters/hiringcafe.mjs';
+import { discoverOpeningsFirstJobs, loadExternalTargetsFile } from './pilot_adapters/openingsfirst.mjs';
 import { matchesJobFilters } from './form_answers.mjs';
 import { PortalRateGovernor } from './rate_governor.mjs';
 
@@ -1679,6 +1680,86 @@ export async function runAutonomousBatch({
     }
   }
 
+  // Optional OpeningsFirst discovery aggregator (routes Tier-1 ATS + Workday jobs)
+  if (siteBudgets.has('openingsfirst')) {
+    const ofBudget = siteBudgets.get('openingsfirst') ?? 5;
+    siteBudgets.delete('openingsfirst');
+    try {
+      const ofPage = await context.newPage();
+      try {
+        if (command.trimTrackers === true) await attachSafeTrackerTrimming(ofPage);
+        const ofReport = await benchmark.measure('discover.openingsfirst', () => discoverOpeningsFirstJobs({
+          page: ofPage,
+          searchUrl: command.searchUrls?.openingsfirst,
+          query: command.openingsFirstQuery || command.query,
+          location: command.openingsFirstLocation || command.location,
+          ledgerPath,
+          limit: ofBudget,
+          enableAts: command.enableAts !== false,
+          enabledAtsSites: command.enabledAtsSites,
+          promoteWorkdayToAutomated: true,
+          allowLoopback: command.allowLoopback === true,
+          persistAssistedQueue: true,
+        }), { category: 'setup' });
+        discoveryReports.push({ site: 'openingsfirst', ...ofReport });
+        if (Array.isArray(ofReport.assistedQueue)) assistedAtsQueue.push(...ofReport.assistedQueue);
+        for (const job of ofReport.tier1Jobs ?? []) {
+          discoveredCount += 1;
+          const destSite = job.ats || job.site;
+          if (!targetsBySite.has(destSite)) targetsBySite.set(destSite, []);
+          targetsBySite.get(destSite).push({
+            site: destSite,
+            jobUrl: job.applyUrl || job.url,
+            expectedTitle: job.title || job.expectedTitle || '',
+            source: 'openingsfirst',
+            source_key: job.key ?? job.source_key ?? null,
+          });
+        }
+      } finally {
+        await ofPage.close().catch(() => null);
+      }
+    } catch (error) {
+      blockedCount += 1;
+      portalStatuses.openingsfirst = {
+        status: 'blocked',
+        paused: false,
+        pause_reason: null,
+        error_type: error?.name ?? 'Error',
+        error_message: String(error?.message ?? error ?? '').slice(0, 200),
+        processed: 0,
+        submitted: 0,
+        draft_aborted: 0,
+        unconfirmed: 0,
+        blocked: 1,
+      };
+    }
+  }
+
+  // Optional external targets file (.json / .jsonl) ingestion (OpeningsFirst / MCP exports)
+  if (command.targetsFile) {
+    const extReport = loadExternalTargetsFile(command.targetsFile, {
+      ledgerPath,
+      enableAts: command.enableAts !== false,
+      enabledAtsSites: command.enabledAtsSites,
+      promoteWorkdayToAutomated: true,
+      persistAssistedQueue: true,
+    });
+    discoveryReports.push({ site: 'targets_file', ...extReport });
+    if (Array.isArray(extReport.assistedQueue)) assistedAtsQueue.push(...extReport.assistedQueue);
+    for (const job of extReport.tier1Jobs ?? []) {
+      discoveredCount += 1;
+      const destSite = job.ats || job.site;
+      if (!targetsBySite.has(destSite)) targetsBySite.set(destSite, []);
+      targetsBySite.get(destSite).push({
+        site: destSite,
+        jobUrl: job.applyUrl || job.url,
+        expectedTitle: job.title || job.expectedTitle || '',
+        source: 'targets_file',
+        source_key: job.key ?? job.source_key ?? null,
+      });
+    }
+  }
+
   const effectiveActiveSites = [...new Set([...targetsBySite.keys(), ...siteBudgets.keys()])];
   const concurrency = computeSafeConcurrency({
     requestedConcurrency: command.maxConcurrentPages ?? command.concurrency ?? null,
@@ -1776,6 +1857,13 @@ export async function runAutonomousBatch({
           ...(sourceKey != null ? { sourceKey } : {}),
           resumePath: resumeSpec.resumePath,
           resumeSha256: resumeSpec.resumeSha256,
+          pilotDir: dirname(resolve(ledgerPath)),
+          tailorResume: command.tailorResume !== false,
+          ...(command.resumeProfilePath ? { resumeProfilePath: command.resumeProfilePath } : {}),
+          ...(command.resumeProfile ? { resumeProfile: command.resumeProfile } : {}),
+          ...(item.description || item.bodySnippet || item.jdText
+            ? { jobDescription: item.description ?? item.bodySnippet ?? item.jdText }
+            : {}),
           allowIncompleteOnboarding: command.allowIncompleteOnboarding,
           allowMixedProfile: command.allowMixedProfile,
           skipDashboardResumeUpload: command.skipDashboardResumeUpload,
@@ -1986,6 +2074,8 @@ export async function runAutonomousBatch({
     jobs_unconfirmed: unconfirmedCount,
     jobs_blocked: blockedCount,
     external_portal_hops: externalPortalHops,
+    simplify_detected: Boolean(simplifyTotals?.detected_count > 0 || simplifyTotals?.simplify_detected),
+    simplify_assisted_count: Number(simplifyTotals?.simplify_filled_fields ?? 0),
     simplify_summary: simplifyTotals,
     portal_statuses: portalStatuses,
     rate_telemetry: typeof rateGovernor.snapshot === 'function' ? rateGovernor.snapshot() : {},

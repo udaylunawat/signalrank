@@ -1,6 +1,6 @@
 import {chmodSync,existsSync,mkdirSync,readdirSync,readFileSync,unlinkSync,writeFileSync} from 'node:fs';
 import {spawn} from 'node:child_process';
-import {homedir} from 'node:os';
+import {freemem,homedir,totalmem} from 'node:os';
 import {join,resolve} from 'node:path';
 
 export const SIMPLIFY_EXTENSION_ID='pbanhockgagggenencehbnadejlgchfc';
@@ -204,9 +204,19 @@ export async function getDedicatedChromeStatus({
  const cdp=checkCdpFn
   ?await checkCdpFn(`http://127.0.0.1:${port}`)
   :{reachable:false,mode:'unreachable'};
- const simplifyCopilot=probeSimplifyFn
-  ?await probeSimplifyFn({cdpUrl:`ws://127.0.0.1:${port}/devtools/browser`,timeoutMs:1200})
-  :{installed:false,activeInCdp:false};
+ const relayPort=Number(process.env.AUTOAPPLY_CDP_RELAY_PORT||9228)||9228;
+ let relayRunning=false;
+ if(cdp?.mode==='chrome_136_ws_only'&&checkCdpFn){
+  const relayProbe=await checkCdpFn(`http://127.0.0.1:${relayPort}`).catch(()=>null);
+  relayRunning=Boolean(relayProbe?.reachable&&relayProbe?.mode==='cdp_http');
+ }
+ const shouldSkipRawWsProbe=cdp?.mode==='chrome_136_ws_only'&&!relayRunning;
+ const probeTargetUrl=relayRunning
+  ?`http://127.0.0.1:${relayPort}`
+  :`ws://127.0.0.1:${port}/devtools/browser`;
+ const simplifyCopilot=(probeSimplifyFn&&!shouldSkipRawWsProbe)
+  ?await probeSimplifyFn({cdpUrl:probeTargetUrl,timeoutMs:1200})
+  :{installed:false,activeInCdp:false,cdpReachable:Boolean(cdp?.reachable)};
  const running=Boolean(cdp?.reachable)||pidAlive;
  return {
   running,
@@ -214,8 +224,9 @@ export async function getDedicatedChromeStatus({
   profile_dir:profileDir,
   port,
   cdp,
+  persistent_relay:relayRunning?{running:true,port:relayPort}:{running:false,port:relayPort},
   simplify_copilot:simplifyCopilot,
-  approval_prompt_expected:cdp?.mode==='chrome_136_ws_only',
+  approval_prompt_expected:cdp?.mode==='chrome_136_ws_only'&&!relayRunning,
  };
 }
 
@@ -363,4 +374,44 @@ export function stopDedicatedChrome({pilotDir,killFn=process.kill,isPidAliveFn=d
   }catch{}
  }
  return {status,pid};
+}
+
+const LOW_MEMORY_RAM_THRESHOLD_BYTES = 8.5 * (1024 ** 3);
+const LOW_MEMORY_FREE_RAM_THRESHOLD_BYTES = 2 * (1024 ** 3);
+
+export function resolveLowMemoryMode({ lowMemory, env = process.env, totalMemBytes, freeMemBytes } = {}) {
+  const effectiveTotal = totalMemBytes !== undefined ? Number(totalMemBytes) : totalmem();
+  const effectiveFree = freeMemBytes !== undefined
+    ? Number(freeMemBytes)
+    : (totalMemBytes !== undefined ? effectiveTotal : freemem());
+  const totalRamGb = Number.isFinite(effectiveTotal) && effectiveTotal > 0
+    ? Math.round((effectiveTotal / (1024 ** 3)) * 10) / 10
+    : 0;
+  const freeRamGb = Number.isFinite(effectiveFree) && effectiveFree >= 0
+    ? Math.round((effectiveFree / (1024 ** 3)) * 100) / 100
+    : 0;
+  if (typeof lowMemory === 'boolean') {
+    return { enabled: lowMemory, reason: 'explicit', totalRamGb, freeRamGb };
+  }
+  const rawEnv = env?.AUTOAPPLY_LOW_MEMORY;
+  if (typeof rawEnv === 'string' && rawEnv.trim() !== '') {
+    const normalized = rawEnv.trim().toLowerCase();
+    if (['1', 'true', 'on'].includes(normalized)) return { enabled: true, reason: 'env', totalRamGb, freeRamGb };
+    if (['0', 'false', 'off'].includes(normalized)) return { enabled: false, reason: 'env', totalRamGb, freeRamGb };
+  }
+  const lowTotal = Number.isFinite(effectiveTotal) && effectiveTotal > 0 && effectiveTotal <= LOW_MEMORY_RAM_THRESHOLD_BYTES;
+  const lowFree = Number.isFinite(effectiveFree) && effectiveFree >= 0 && effectiveFree < LOW_MEMORY_FREE_RAM_THRESHOLD_BYTES;
+  if (lowTotal || lowFree) {
+    return { enabled: true, reason: 'auto_ram', totalRamGb, freeRamGb };
+  }
+  return { enabled: false, reason: 'disabled', totalRamGb, freeRamGb };
+}
+
+export function getLowMemoryChromiumArgs() {
+  return [
+    '--renderer-process-limit=2',
+    '--disable-background-networking',
+    '--disable-dev-shm-usage',
+    '--disable-extensions-http-throttling',
+  ];
 }

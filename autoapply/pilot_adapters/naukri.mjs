@@ -9,6 +9,7 @@ import {
   upsertOpenRouterMapping, upsertSavedFormAnswer,
 } from '../pilot_guard.mjs';
 import { computeFactKeysHash } from '../openrouter_cache.mjs';
+import { prepareTailoredResumeForJob } from '../resume_tailor.mjs';
 import {
   EXTERNAL_APPLY_TEXT_RE,
   assertPageJobSuitability,
@@ -952,7 +953,7 @@ export async function run({
   rateGovernor = null,
 }) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'naukri', command);
-  const resume = reviewedResume(command);
+  let resume = reviewedResume(command);
   const ownPage = !reusedPage;
   const page = reusedPage ?? await context.newPage();
   if (ownPage) page.setDefaultTimeout(15000);
@@ -1131,6 +1132,19 @@ export async function run({
       site: 'naukri', expectedTitle: command.expectedTitle, ledger, command,
       ...(jdBodyText ? { pageText: jdBodyText } : {}),
     });
+    const tailoredOutcome = await prepareTailoredResumeForJob({
+      page,
+      site: 'naukri',
+      jobKey: job.key,
+      jobTitle: command.expectedTitle,
+      ledgerPath,
+      ledger,
+      command: jdBodyText && !command.jobDescription ? { ...command, jobDescription: jdBodyText } : command,
+      baseResume: resume,
+    });
+    resume = tailoredOutcome.resume;
+    evidence.tailored_resume = tailoredOutcome.tailored_resume;
+    evidence.resume_sha256 = resume.sha256;
     evidence.job_capture = await capture(page, 'naukri-job-preflight');
 
     if (classification.status === 'employer_redirect_entry') {

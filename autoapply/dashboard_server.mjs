@@ -619,6 +619,7 @@ export async function startDashboardServer({
   probeSimplify = null,
   spawnRunnerFn = null,
   promoteFn = null,
+  onControl = null,
   enableManagedRunner = true,
 } = {}) {
   const safeHost = assertLoopbackHost(host);
@@ -637,6 +638,8 @@ export async function startDashboardServer({
 
   const handoverStore = createHandoverStore();
   const sseClients = new Set();
+  const controlSubscribers = new Set();
+  if (typeof onControl === 'function') controlSubscribers.add(onControl);
   const rateTelemetry = new Map();
   let latestSimplifyStatus = {
     installed: false,
@@ -1000,6 +1003,24 @@ export async function startDashboardServer({
         const action = String(body?.action || '').trim();
         if (!ALLOWED_CONTROL_ACTIONS.has(action)) {
           sendJson(res, 400, { error: `Unsupported control action "${action}"` });
+          return;
+        }
+        const payload = body?.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+          ? body.payload
+          : {};
+        if (controlSubscribers.size > 0) {
+          const item = {
+            id: randomUUID(),
+            action,
+            payload,
+            created_at: new Date().toISOString(),
+          };
+          broadcast('control_queued', { control: item });
+          broadcast('state_changed', { reason: 'control_queued', action: item.action, id: item.id });
+          sendJson(res, 201, { ok: true, control: item });
+          for (const sub of [...controlSubscribers]) {
+            Promise.resolve(sub(item)).catch(() => {});
+          }
           return;
         }
         const runnerArgs = buildRunnerArgs(action, resolvedPilotDir);
@@ -1421,7 +1442,13 @@ export async function startDashboardServer({
     server.close(() => resolveClose());
   });
 
-  return { server, url, port: actualPort, close, handoverStore };
+  const registerControlSubscriber = (fn) => {
+    if (typeof fn !== 'function') return () => {};
+    controlSubscribers.add(fn);
+    return () => { controlSubscribers.delete(fn); };
+  };
+
+  return { server, url, port: actualPort, close, handoverStore, broadcast, onControl: registerControlSubscriber };
 }
 
 export const createDashboardServer = startDashboardServer;

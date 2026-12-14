@@ -135,8 +135,19 @@ export async function captureUrlToSanitizedFixture({
   }
 
   if (attachExisting) {
+    let effectiveCdpUrl = cdpUrl;
+    try {
+      const { probePersistentCdpRelay, ensurePersistentCdpRelay } = await import('../../../../autoapply/cdp_relay.mjs');
+      const running = await probePersistentCdpRelay(9228).catch(() => null);
+      if (running?.wsEndpoint) {
+        effectiveCdpUrl = running.wsEndpoint;
+      } else {
+        const relay = await ensurePersistentCdpRelay({ upstreamUrl: cdpUrl, relayPort: 9228 }).catch(() => null);
+        if (relay?.wsEndpoint) effectiveCdpUrl = relay.wsEndpoint;
+      }
+    } catch {}
     const bridge = await openApprovedCdpBridge({
-      cdpUrl,
+      cdpUrl: effectiveCdpUrl,
       allowedHosts: [...DEFAULT_ALLOWED_HOSTS, ...ATS_ALLOWED_HOSTS, '127.0.0.1', 'localhost'],
     });
     try {

@@ -4,9 +4,10 @@ import {resolve,dirname,sep} from 'node:path';
 import {chromium} from './browser_runtime.mjs';
 import {browserOptions} from './browser_config.mjs';
 
-export function privateProfile(profileDir='private/naukri-playwright-profile'){
- const root=resolve('private');mkdirSync(root,{recursive:true,mode:0o700});const actualRoot=realpathSync(root);
- const target=resolve(profileDir);
+export function privateProfile(profileDir='private/naukri-playwright-profile', { rootDir = process.cwd() } = {}){
+ const base=resolve(rootDir);
+ const root=resolve(base,'private');mkdirSync(root,{recursive:true,mode:0o700});const actualRoot=realpathSync(root);
+ const target=resolve(base,profileDir);
  if(!target.startsWith(root+sep))throw Error('Browser profile must be under project private/');
  let parent=target;while(!existsSync(parent))parent=dirname(parent);
  const actualParent=realpathSync(parent);

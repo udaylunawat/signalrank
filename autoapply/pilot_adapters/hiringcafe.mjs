@@ -83,7 +83,8 @@ export function buildHiringCafeSearchUrl({
 /**
  * Classify an external job apply URL into Tier-1 (automated ATS) vs Tier-2 (assisted queue).
  */
-export function classifyAtsDestination(rawUrl, { includeWorkdayInTier1 = false } = {}) {
+export function classifyAtsDestination(rawUrl, { includeWorkdayInTier1 = false, promoteWorkdayToAutomated = false } = {}) {
+  const promoteWorkday = includeWorkdayInTier1 || promoteWorkdayToAutomated;
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     return { ats: 'unknown', tier: 2, canonicalKey: null, canonicalUrl: null, applyUrl: '', reason: 'missing_apply_url' };
   }
@@ -102,7 +103,7 @@ export function classifyAtsDestination(rawUrl, { includeWorkdayInTier1 = false }
 
   const host = parsed.hostname.toLowerCase();
   const tier1Match = TIER1_HOST_PATTERNS.find(entry => entry.re.test(host))
-    ?? (includeWorkdayInTier1 && WORKDAY_HOST_RE.test(host) ? { ats: 'workday' } : null);
+    ?? (promoteWorkday && WORKDAY_HOST_RE.test(host) ? { ats: 'workday' } : null);
   if (tier1Match) {
     const tier1Ats = tier1Match.ats;
     try {
@@ -268,7 +269,34 @@ function extractJobsArrayFromApiPayload(payload) {
   return [];
 }
 
-function seenKeysFromLedger(ledger) {
+export function normalizeApplyUrl(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    u.hash = '';
+    return u.toString().replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return s.replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+export function closedAssistedFromLedger(ledger) {
+  const closedKeys = new Set();
+  const closedUrls = new Set();
+  if (Array.isArray(ledger?.assisted_ats_queue)) {
+    for (const entry of ledger.assisted_ats_queue) {
+      if (entry?.status === 'applied_manual' || entry?.status === 'dismissed') {
+        if (entry.key) closedKeys.add(String(entry.key));
+        const normUrl = normalizeApplyUrl(entry.apply_url);
+        if (normUrl) closedUrls.add(normUrl);
+      }
+    }
+  }
+  return { closedKeys, closedUrls };
+}
+
+export function seenKeysFromLedger(ledger) {
   const seen = new Set();
   if (!ledger) return seen;
   for (const attempt of ledger.playwright_attempts ?? []) {

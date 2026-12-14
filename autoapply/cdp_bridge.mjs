@@ -97,6 +97,7 @@ export function inspectSimplifyTargets(targetInfos = []) {
 
 export async function probeSimplifyExtension({
   cdpUrl = 'ws://127.0.0.1:9222/devtools/browser',
+  relayPort = Number(process.env.AUTOAPPLY_CDP_RELAY_PORT || 9228) || 9228,
   timeoutMs = 2500,
   platform = process.platform,
   env = process.env,
@@ -123,8 +124,33 @@ export async function probeSimplifyExtension({
   };
   let totalTargets = 0;
 
-  if (cdpUrl) {
-    const parsed = new URL(assertLoopbackEndpoint(cdpUrl, ['ws:', 'wss:', 'http:', 'https:']));
+  // If the persistent CDP relay is running on loopback, probe it over HTTP (/json/version + /json/list)
+  // so we never open a new WebSocket to Chrome 136+ (which would trigger an "Allow remote debugging?" dialog).
+  let effectiveProbeUrl = cdpUrl;
+  if (effectiveProbeUrl && relayPort > 0) {
+    try {
+      const parsedInput = new URL(effectiveProbeUrl);
+      const isRawLoopbackWs = (parsedInput.protocol === 'ws:' || parsedInput.protocol === 'wss:')
+        && loopbackHosts.has(parsedInput.hostname.toLowerCase())
+        && parsedInput.port !== String(relayPort);
+      if (isRawLoopbackWs) {
+        const relayVer = await fetcher(`http://127.0.0.1:${relayPort}/json/version`, {
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 500)),
+        }).catch(() => null);
+        if (relayVer?.ok) {
+          const verJson = await relayVer.json().catch(() => null);
+          if (verJson?.autoapply_persistent_relay === true) {
+            effectiveProbeUrl = `http://127.0.0.1:${relayPort}`;
+          }
+        }
+      }
+    } catch {
+      // ignore invalid URL or relay probe failure
+    }
+  }
+
+  if (effectiveProbeUrl) {
+    const parsed = new URL(assertLoopbackEndpoint(effectiveProbeUrl, ['ws:', 'wss:', 'http:', 'https:']));
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
       try {
         const origin = parsed.origin;

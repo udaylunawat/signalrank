@@ -452,14 +452,23 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
     ? readdirSync(capturedDir).filter(name => !name.startsWith('.'))
     : [];
   const cdp = await checkCdpReachable(cdpUrl);
+  const relayPort = Number(process.env.AUTOAPPLY_CDP_RELAY_PORT ?? 9228) || 9228;
+  let relayProbe = null;
+  if (cdp.mode === 'chrome_136_ws_only') {
+    const { probePersistentCdpRelay } = await import('../../../../autoapply/cdp_relay.mjs');
+    relayProbe = await probePersistentCdpRelay(relayPort).catch(() => null);
+  }
+  const relayActive = Boolean(relayProbe?.wsEndpoint);
   // Avoid triggering Chrome 136+'s interactive "Allow remote debugging?" dialog on read-only doctor checks.
-  const simplifyProbeUrl = cdp.mode === 'chrome_136_ws_only' ? null : cdpUrl;
+  const simplifyProbeUrl = relayActive
+    ? `http://127.0.0.1:${relayPort}`
+    : (cdp.mode === 'chrome_136_ws_only' ? null : cdpUrl);
   const rawSimplify = await probeSimplify({ cdpUrl: simplifyProbeUrl, timeoutMs: 1200 }).catch(() => ({
     installed: false,
     activeInCdp: false,
     cdpReachable: Boolean(cdp.reachable),
   }));
-  const simplifyCopilot = cdp.mode === 'chrome_136_ws_only'
+  const simplifyCopilot = (cdp.mode === 'chrome_136_ws_only' && !relayActive)
     ? { ...rawSimplify, cdpReachable: true }
     : rawSimplify;
 
@@ -484,8 +493,8 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
   if (!cdp.reachable) {
     recommendations.push('Start Chrome with `--remote-debugging-port=9222` so `apply.mjs go` auto-attaches with your Simplify Copilot extension.');
     nextActions.push({ command: `apply.mjs browser start --pilot-dir ${pilotDir}`, reason: 'Start dedicated Chrome with CDP', priority: 'high' });
-  } else if (cdp.mode === 'chrome_136_ws_only') {
-    recommendations.push(`Chrome is running in \`chrome_136_ws_only\` mode (which triggers interactive approval prompts). Run \`apply.mjs browser start --pilot-dir ${pilotDir}\` for zero-prompt CDP + Simplify Copilot.`);
+  } else if (cdp.mode === 'chrome_136_ws_only' && !relayActive) {
+    recommendations.push(`Chrome is running in \`chrome_136_ws_only\` mode (click "Allow" once on the first run; the persistent CDP relay on 127.0.0.1:${relayPort} will reuse it across future runs). Or run \`apply.mjs browser start --pilot-dir ${pilotDir}\` for a dedicated profile.`);
     nextActions.push({ command: `apply.mjs browser start --pilot-dir ${pilotDir}`, reason: 'Avoid Chrome 136+ interactive CDP prompt', priority: 'medium' });
   } else if (!simplifyCopilot?.installed && !simplifyCopilot?.activeInCdp) {
     recommendations.push('Install or enable the Simplify Copilot Chrome extension for fastest Simplify-first autofill (AutoApply will still fill 100% cleanly as fallback).');
@@ -537,7 +546,11 @@ export async function runDoctor({ pilotDir, ledgerPath, queuePath, cdpUrl = DEFA
     queue_summary: queueSummary,
     pending_captured_fixtures: pendingFixtures,
     ...(compact ? {} : { supported_sites: ALL_SUPPORTED_SITES }),
-    cdp,
+    cdp: {
+      ...cdp,
+      persistent_relay: relayActive ? { running: true, port: relayPort, ws_url: relayProbe.wsEndpoint } : { running: false, port: relayPort },
+      ...(cdp.mode === 'chrome_136_ws_only' ? { approval_prompt_expected: !relayActive } : {}),
+    },
     simplify_copilot: simplifyCopilot,
     ready_for_go: Boolean(ledgerExists && !existsSync(lockPath) && resumeReady),
     next_actions: nextActions,
@@ -567,8 +580,40 @@ async function openBrowserContext(flags, { enableAts = false, autoAttach = false
     : [...new Set([...baseHosts, ...extraHosts.filter(Boolean)])];
 
   if (attachExisting) {
-    const connectWsUrl = detectedCdp?.ws_url || cdpUrl;
-    if (detectedCdp?.mode === 'chrome_136_ws_only') {
+    let connectWsUrl = detectedCdp?.ws_url || cdpUrl;
+    const persistentCdpEnabled = flags['no-persistent-cdp'] !== true && env.AUTOAPPLY_NO_PERSISTENT_CDP !== '1';
+    const relayPort = Number(flags['cdp-relay-port'] ?? env.AUTOAPPLY_CDP_RELAY_PORT ?? 9228) || 9228;
+    const targetPort = (() => {
+      try { return new URL(connectWsUrl).port; } catch { return ''; }
+    })();
+
+    if (persistentCdpEnabled && targetPort !== String(relayPort)) {
+      const {
+        probePersistentCdpRelay,
+        ensurePersistentCdpRelay,
+      } = await import('../../../../autoapply/cdp_relay.mjs');
+      const runningRelay = await probePersistentCdpRelay(relayPort).catch(() => null);
+      if (runningRelay?.wsEndpoint) {
+        connectWsUrl = runningRelay.wsEndpoint;
+        process.stderr.write(`[autoapply] Reusing persistent Chrome CDP relay on 127.0.0.1:${relayPort} (no Allow prompt needed).\n`);
+      } else {
+        if (detectedCdp?.mode === 'chrome_136_ws_only') {
+          process.stderr.write(`[autoapply] Starting allow-once Chrome CDP relay on 127.0.0.1:${relayPort} — click "Allow" in Chrome once (future runs reuse this session).\n`);
+        }
+        try {
+          const relay = await ensurePersistentCdpRelay({
+            upstreamUrl: connectWsUrl,
+            relayPort,
+            pilotDir: pilotDir || undefined,
+          });
+          if (relay?.wsEndpoint) {
+            connectWsUrl = relay.wsEndpoint;
+          }
+        } catch (relayErr) {
+          process.stderr.write(`[autoapply] Persistent CDP relay unavailable (${relayErr?.message || relayErr}); falling back to direct CDP.\n`);
+        }
+      }
+    } else if (detectedCdp?.mode === 'chrome_136_ws_only') {
       process.stderr.write(`[autoapply] Connecting to Chrome remote debugging (${connectWsUrl}) — click "Allow" in Chrome if prompted.\n`);
     }
     const [{ openApprovedCdpBridge }, { chromium }] = await Promise.all([
@@ -733,7 +778,20 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
     if (sub === 'stop') {
       const stopFn = deps.stopDedicatedChrome ?? stopDedicatedChrome;
       const result = stopFn({ pilotDir });
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      const stopRelayFn = deps.stopPersistentCdpRelay ?? (
+        deps.stopDedicatedChrome
+          ? null
+          : (await import('../../../../autoapply/cdp_relay.mjs')).stopPersistentCdpRelay
+      );
+      if (stopRelayFn) {
+        const relayStop = await stopRelayFn({
+          pilotDir,
+          relayPort: Number(flags['cdp-relay-port'] ?? env.AUTOAPPLY_CDP_RELAY_PORT ?? 9228) || 9228,
+        }).catch(() => ({ stopped: false, pid: null }));
+        process.stdout.write(`${JSON.stringify({ ...result, persistent_relay: relayStop }, null, 2)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      }
       return 0;
     }
     if (sub === 'status') {
@@ -1201,6 +1259,14 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, de
               sourceKey: target.source_key ?? target.key,
               resumePath,
               resumeSha256,
+              pilotDir,
+              tailorResume: !flags['no-tailor'],
+              ...(typeof flags['resume-profile'] === 'string' && flags['resume-profile'].trim()
+                ? { resumeProfilePath: flags['resume-profile'].trim() }
+                : {}),
+              ...(target.description || target.bodySnippet || target.jdText
+                ? { jobDescription: target.description ?? target.bodySnippet ?? target.jdText }
+                : {}),
               simplifyFirst,
               allowExternalRedirect,
               allowAccountCreation,

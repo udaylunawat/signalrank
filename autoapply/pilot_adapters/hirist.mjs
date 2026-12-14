@@ -11,6 +11,7 @@ import {
   resolveExtendedDeterministicFact,
   resolveExtendedOptionSelection,
 } from '../form_answers.mjs';
+import { prepareTailoredResumeForJob } from '../resume_tailor.mjs';
 import {
   assertPageJobSuitability,
   attachSafeTrackerTrimming,
@@ -715,7 +716,7 @@ export async function run({
   rateGovernor = null,
 }) {
   const { ledger, job } = validatePilotRun(ledgerPath, 'hirist', command);
-  const resume = reviewedResume(command);
+  let resume = reviewedResume(command);
   const ownPage = !reusedPage;
   const page = reusedPage ?? await context.newPage();
   if (ownPage) page.setDefaultTimeout(15000);
@@ -805,6 +806,19 @@ export async function run({
     evidence.suitability = await assertPageJobSuitability(page, {
       site: 'hirist', expectedTitle: command.expectedTitle, ledger, command,
     });
+    const tailoredOutcome = await prepareTailoredResumeForJob({
+      page,
+      site: 'hirist',
+      jobKey: job.key,
+      jobTitle: command.expectedTitle,
+      ledgerPath,
+      ledger,
+      command,
+      baseResume: resume,
+    });
+    resume = tailoredOutcome.resume;
+    evidence.tailored_resume = tailoredOutcome.tailored_resume;
+    evidence.resume_sha256 = resume.sha256;
     evidence.job_capture = await capture(page, 'hirist-job-preflight');
 
     if (verifiedJob?.mode === 'external_redirect') {

@@ -949,6 +949,46 @@ export function resolveExtendedOptionSelection(questionText, optionLabels, facts
   // Yes/No for serving notice or shift flexibility
   const hasYes = normalizedOptions.find(o => /^yes$/i.test(o));
   const hasNo = normalizedOptions.find(o => /^no$/i.test(o));
+
+  // Indian Rupee (₹) annual salary range matching
+  if (/\b(?:salary|compensation|ctc|pay)\b/i.test(q) &&
+      !/\bnegotiab/i.test(q) &&
+      !(normalizedOptions.length === 2 && hasYes && hasNo)) {
+    const isExpected = /\b(?:expected|expectation|desired|target|new\s+opportunity)\b/i.test(q);
+    const isCurrent = /\b(?:current|present|last)\b/i.test(q) && !isExpected;
+    const rawTarget = isExpected
+      ? facts.expected_ctc_lpa
+      : (isCurrent ? facts.current_ctc_lpa : (facts.expected_ctc_lpa ?? facts.current_ctc_lpa));
+    const targetLpa = Number(rawTarget);
+    if (Number.isFinite(targetLpa) && targetLpa > 0) {
+      for (const opt of normalizedOptions) {
+        if (!/(?:₹|\brs\.?|\binr\b)/i.test(opt)) continue;
+        if (/\b(?:per\s+month|\/month|\/mo|monthly|per\s+hour|\/hr|hourly)\b/i.test(opt)) continue;
+        const parsedLpa = [];
+        for (const m of opt.matchAll(/(?:(?:₹|\brs\.?|\binr\b)\s*)?(\d[\d,]*(?:\.\d+)?)(?:\s*(lpa|lakhs?|lacs?|l\b|cr(?:ores?)?|k\b))?/gi)) {
+          const rawNum = Number(m[1].replace(/,/g, ''));
+          if (!Number.isFinite(rawNum) || rawNum <= 0) continue;
+          const unit = (m[2] || '').toLowerCase();
+          if (unit) {
+            if (/^(?:lpa|lakhs?|lacs?|l)$/.test(unit)) parsedLpa.push(rawNum);
+            else if (/^cr/.test(unit)) parsedLpa.push(rawNum * 100);
+            else if (unit === 'k') parsedLpa.push((rawNum * 1000) / 100000);
+          } else if (rawNum >= 10000) {
+            parsedLpa.push(rawNum / 100000);
+          }
+        }
+        if (parsedLpa.length >= 2) {
+          const minLpa = Math.min(parsedLpa[0], parsedLpa[1]);
+          const maxLpa = Math.max(parsedLpa[0], parsedLpa[1]);
+          if (targetLpa >= minLpa && targetLpa <= maxLpa) return [opt];
+        } else if (parsedLpa.length === 1) {
+          const valLpa = parsedLpa[0];
+          if (/\b(?:up\s+to|below|under|less\s+than)\b/i.test(opt) && targetLpa <= valLpa) return [opt];
+          if (/(?:\+|\b(?:above|over|more\s+than|at\s+least)\b)/i.test(opt) && targetLpa >= valLpa) return [opt];
+        }
+      }
+    }
+  }
   if (normalizedOptions.length === 2 && hasYes && hasNo) {
     if (/\b(?:serving\s*notice|resigned)\b/i.test(q) && facts.serving_notice != null) {
       const yn = parseExplicitYesNo(facts.serving_notice);
